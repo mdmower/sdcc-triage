@@ -1,0 +1,599 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 25 Nov 2026 13:57:33 -0800
+Subject: [PATCH] [local #0028] Take the size of void as 1 in pointer
+ arithmetic and in sizeof
+
+The front end took the size of void as 0. The addition and the
+subtraction of an integer left a pointer to void unchanged, and so did
++=, -=, ++, and --, each with warning 178 (size of void is zero):
+
+    void *p;
+
+    p = p + 2;      /* p kept its value */
+    p++;            /* p kept its value */
+
+sizeof (void) and sizeof of an expression of type void were 0, and the
+compiler did not give a diagnostic. ISO C does not allow these
+constructs (C11 6.5.6 and 6.5.3.4). GNU C takes the size of void as 1
+for them, and sources that are written for GCC rely on that.
+
+The size is now 1 in these places:
+
+- geniCodeAdd(), geniCodeSubtract(), geniCodePostInc(),
+  geniCodePreInc(), geniCodePostDec(), and geniCodePreDec() for the
+  arithmetic.
+- valForCastAggr() for the initializer of an object with static
+  storage duration, as in void *q = (void *) &obj + 3. The value of
+  this initializer was the address of obj, and the compiler did not
+  give a warning.
+- The SIZEOF case of decorateType() and sizeofOp() for sizeof.
+
+Each of these functions raises warning 178, and the text of the warning
+is now "size of void is taken as 1". The difference of two pointers to
+void already was the number of bytes, and it does not change.
+
+Adds tests/void-size.c to the regression tests and to the valdiag
+tests.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCast.c                        |  17 +-
+ src/SDCCerr.c                        |   2 +-
+ src/SDCCerr.h                        |   2 +-
+ src/SDCCicode.c                      |  40 +++-
+ src/SDCCval.c                        |  10 +-
+ support/regression/tests/bug-2710.c  |   2 +-
+ support/regression/tests/void-size.c | 272 +++++++++++++++++++++++++++
+ support/valdiag/tests/void-size.c    |  43 +++++
+ 8 files changed, 371 insertions(+), 17 deletions(-)
+ create mode 100644 support/regression/tests/void-size.c
+ create mode 100644 support/valdiag/tests/void-size.c
+
+diff --git a/src/SDCCast.c b/src/SDCCast.c
+index 221c99108..8685fa8e3 100644
+--- a/src/SDCCast.c
++++ b/src/SDCCast.c
+@@ -6378,11 +6378,16 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+         struct dbuf_s dbuf;
+         int size = getSize (tree->right->ftype);
+ 
++        if (IS_VOID (tree->right->ftype))
++          {
++            werrorfl (tree->filename, tree->lineno, W_SIZEOF_VOID);
++            size = 1; /* the size of void in GNU C */
++          }
+         dbuf_init (&dbuf, 128);
+         dbuf_printf (&dbuf, "%d", size);
+         if (IS_FUNC (tree->right->ftype))
+           werrorfl (tree->filename, tree->lineno, E_SIZEOF_FUNCTION);
+-        else if (!size && !IS_VOID (tree->right->ftype))
++        else if (!size)
+           werrorfl (tree->filename, tree->lineno, E_SIZEOF_INCOMPLETE_TYPE);
+         if (IS_BITFIELD (tree->right->ftype))
+           werror (E_SIZEOF_BITFLD);
+@@ -7118,11 +7123,17 @@ sizeofOp (sym_link *type)
+   checkTypeSanity (type, "(sizeof)");
+ 
+   /* get the size and convert it to character  */
++  size = getSize (type);
++  if (IS_VOID (type))
++    {
++      werror (W_SIZEOF_VOID);
++      size = 1; /* the size of void in GNU C */
++    }
+   dbuf_init (&dbuf, 128);
+-  dbuf_printf (&dbuf, "%d", size = getSize (type));
++  dbuf_printf (&dbuf, "%d", size);
+   if (IS_FUNC (type))
+     werror (E_SIZEOF_FUNCTION);
+-  else if (!size && !IS_VOID (type))
++  else if (!size)
+     werror (E_SIZEOF_INCOMPLETE_TYPE);
+   if (IS_BITFIELD (type))
+     werror (E_SIZEOF_BITFLD);
+diff --git a/src/SDCCerr.c b/src/SDCCerr.c
+index 1980fbec6..bb1514df7 100644
+--- a/src/SDCCerr.c
++++ b/src/SDCCerr.c
+@@ -418,7 +418,7 @@ struct
+   { E_PREVIOUS_DEF, ERROR_LEVEL_ERROR,
+      "previously defined here", 0 },
+   { W_SIZEOF_VOID, ERROR_LEVEL_WARNING,
+-     "size of void is zero", 0 },
++     "size of void is taken as 1", 0 },
+   { W_POSSBUG2, ERROR_LEVEL_WARNING,
+      "possible code generation error at %s line %d,\n"
+      " please report problem and send source code at sdcc-user list on sourceforge.net"},
+diff --git a/src/SDCCerr.h b/src/SDCCerr.h
+index 6069b6bbd..b9332f516 100644
+--- a/src/SDCCerr.h
++++ b/src/SDCCerr.h
+@@ -205,7 +205,7 @@ enum {
+   W_DEPRECATED_PRAGMA           = 175, /* deprecated pragma */
+   E_SIZEOF_INCOMPLETE_TYPE      = 176, /* sizeof applied to an incomplete type */
+   E_PREVIOUS_DEF                = 177, /* previously defined here */
+-  W_SIZEOF_VOID                 = 178, /* size of void is zero */
++  W_SIZEOF_VOID                 = 178, /* size of void is taken as 1 */
+   W_POSSBUG2                    = 179, /* possible bug, new format */
+   W_COMPLEMENT                  = 180, /* ~bit can give unexpected results */
+   E_SHADOWREGS_NO_ISR           = 181, /* shadowregs keyword following non-ISR function */
+diff --git a/src/SDCCicode.c b/src/SDCCicode.c
+index db062ff3e..ba72208fb 100644
+--- a/src/SDCCicode.c
++++ b/src/SDCCicode.c
+@@ -2457,18 +2457,23 @@ geniCodeSubtract (operand * left, operand * right, RESULT_TYPE resultType)
+   /* if left is an array or pointer */
+   if (IS_PTR (ltype) || IS_ARRAY (ltype))
+     {
+-      if (!getSize (ltype->next))
++      unsigned int nBytes = getSize (ltype->next);
++
++      if (!nBytes)
+         {
+           if (!IS_VOID (ltype->next))
+             werror (E_UNKNOWN_SIZE, IS_SYMOP (left) ? OP_SYMBOL (left)->name : "<no name>");
+           else
+-            werror (W_SIZEOF_VOID);
++            {
++              werror (W_SIZEOF_VOID);
++              nBytes = 1; /* the size of void in GNU C */
++            }
+         }
+ 
+       isarray = left->isaddr;
+       
+       right = geniCodeMultiply (right,
+-                                operandFromLit (getSize (ltype->next)),
++                                operandFromLit (nBytes),
+                                 (getArraySizePtr (left) >= INTSIZE) ? RESULT_TYPE_INT : RESULT_TYPE_CHAR);
+       resType = copyLinkChain (IS_ARRAY (ltype) ? ltype->next : ltype);
+       if (IS_SPEC (resType->next))
+@@ -2502,7 +2507,7 @@ geniCodeAdd (operand *left, operand *right, RESULT_TYPE resultType, int lvl)
+ {
+   iCode *ic;
+   sym_link *resType;
+-  unsigned int nBytes;
++  unsigned int nBytes = 0;
+   operand *size;
+   int isarray = 0;
+   bool indexUnsigned;
+@@ -2542,7 +2547,10 @@ geniCodeAdd (operand *left, operand *right, RESULT_TYPE resultType, int lvl)
+           if (!IS_VOID (ltype->next))
+             werror (E_UNKNOWN_SIZE, IS_SYMOP (left) ? OP_SYMBOL (left)->name : "<no name>");
+           else
+-            werror (W_SIZEOF_VOID);
++            {
++              werror (W_SIZEOF_VOID);
++              nBytes = 1; /* the size of void in GNU C */
++            }
+         }
+       // there is no need to multiply with 1
+       if (nBytes != 1)
+@@ -2599,7 +2607,7 @@ geniCodeAdd (operand *left, operand *right, RESULT_TYPE resultType, int lvl)
+     {
+       value *scaledRight = valFromType (rtype);
+       if (IS_PTR (ltype))
+-        scaledRight = valMult (scaledRight, valueFromLit (getSize (ltype->next)), true);
++        scaledRight = valMult (scaledRight, valueFromLit (nBytes), true);
+       return operandFromValue (valPlus (valFromType (ltype), scaledRight, true), false);
+     }
+ 
+@@ -2850,7 +2858,10 @@ geniCodePostInc (operand * op)
+       if (!IS_VOID (rvtype->next))
+         werror (E_UNKNOWN_SIZE, IS_SYMOP (rv) ? OP_SYMBOL (rv)->name : "<no name>");
+       else
+-        werror (W_SIZEOF_VOID);
++        {
++          werror (W_SIZEOF_VOID);
++          size = 1; /* the size of void in GNU C */
++        }
+     }
+   recordPointerCheck (srcOp, NULL, POINTER_ARITHMETIC);
+ 
+@@ -2898,7 +2909,10 @@ geniCodePreInc (operand * op, bool lvalue)
+       if (!IS_VOID (roptype->next))
+         werror (E_UNKNOWN_SIZE, IS_SYMOP (rop) ? OP_SYMBOL (rop)->name : "<no name>");
+       else
+-        werror (W_SIZEOF_VOID);
++        {
++          werror (W_SIZEOF_VOID);
++          size = 1; /* the size of void in GNU C */
++        }
+     }
+   recordPointerCheck (rop, NULL, POINTER_ARITHMETIC);
+ 
+@@ -2963,7 +2977,10 @@ geniCodePostDec (operand * op)
+       if (!IS_VOID (rvtype->next))
+         werror (E_UNKNOWN_SIZE, IS_SYMOP (rv) ? OP_SYMBOL (rv)->name : "<no name>");
+       else
+-        werror (W_SIZEOF_VOID);
++        {
++          werror (W_SIZEOF_VOID);
++          size = 1; /* the size of void in GNU C */
++        }
+     }
+   recordPointerCheck (srcOp, NULL, POINTER_ARITHMETIC);
+ 
+@@ -3011,7 +3028,10 @@ geniCodePreDec (operand * op, bool lvalue)
+       if (!IS_VOID (roptype->next))
+         werror (E_UNKNOWN_SIZE, IS_SYMOP (rop) ? OP_SYMBOL (rop)->name : "<no name>");
+       else
+-        werror (W_SIZEOF_VOID);
++        {
++          werror (W_SIZEOF_VOID);
++          size = 1; /* the size of void in GNU C */
++        }
+     }
+   recordPointerCheck (rop, NULL, POINTER_ARITHMETIC);
+ 
+diff --git a/src/SDCCval.c b/src/SDCCval.c
+index 32957539c..7a77182a9 100644
+--- a/src/SDCCval.c
++++ b/src/SDCCval.c
+@@ -3831,16 +3831,24 @@ value *
+ valForCastAggr (ast * aexpr, sym_link * type, ast * cnst, int op)
+ {
+   value *val;
++  unsigned int size;
+ 
+   if (!IS_AST_SYM_VALUE (aexpr))
+     return NULL;
+   if (!IS_AST_LIT_VALUE (cnst))
+     return NULL;
+ 
++  size = getSize (type->next);
++  if (IS_VOID (type->next))
++    {
++      werror (W_SIZEOF_VOID);
++      size = 1; /* the size of void in GNU C */
++    }
++
+   val = newValue ();
+ 
+   SNPRINTF (val->name, sizeof (val->name), "(%s %c %d)",
+-            AST_SYMBOL (aexpr)->rname, op, getSize (type->next) * AST_ULONG_VALUE (cnst));
++            AST_SYMBOL (aexpr)->rname, op, size * AST_ULONG_VALUE (cnst));
+ 
+   val->type = type;
+   val->etype = getSpec (val->type);
+diff --git a/support/regression/tests/bug-2710.c b/support/regression/tests/bug-2710.c
+index 2b470e9ee..f28b51e3d 100644
+--- a/support/regression/tests/bug-2710.c
++++ b/support/regression/tests/bug-2710.c
+@@ -4,7 +4,7 @@
+    frontend couldn't handle the addition to void * used in comparison.
+ */
+ 
+-/* suppress warning W_SIZEOF_VOID, sizeof(void) == 0 */
++/* suppress warning W_SIZEOF_VOID, arithmetic on a pointer to void */
+ #pragma disable_warning 178
+ 
+ /* Suppress the warning for comparing incompatible unsigned char and void targets. */
+diff --git a/support/regression/tests/void-size.c b/support/regression/tests/void-size.c
+new file mode 100644
+index 000000000..09faf76f6
+--- /dev/null
++++ b/support/regression/tests/void-size.c
+@@ -0,0 +1,272 @@
++/** void-size.c
++    The size of void is 1 in arithmetic on a pointer to void and in
++    sizeof, as in GNU C.
++ */
++
++#include <testfwk.h>
++
++#ifdef __SDCC
++/* SDCC gives warning 178 where it takes the size of void as 1 */
++#pragma disable_warning 178
++/* warning 88 is for the cast of a literal to a generic pointer */
++#pragma disable_warning 88
++#endif
++
++struct s
++{
++  char c;
++  void *p;
++};
++
++static unsigned char buf[8];
++static unsigned char dst[4];
++static unsigned char arr[sizeof (void) + 2];
++
++static void *gp, *gq;
++static struct s gs;
++static unsigned char cn;
++static unsigned int in;
++
++/* arithmetic in the initializers of objects at file scope */
++static void *initAdd = (void *) &buf + 3;
++static void *initSub = (void *) &buf - 2;
++
++#ifdef __SDCC_mcs51
++static __xdata unsigned char xbuf[8];
++static __idata unsigned char ibuf[4];
++static void __xdata *xp;
++static void __idata *ip;
++#endif
++
++void vf (void);
++
++/* the offset of p in buf */
++#define OFF(p) ((unsigned char) ((unsigned char *) (p) - buf))
++
++void
++testGlobal (void)
++{
++  cn = 3;
++  in = 2;
++
++  gp = buf;
++  gq = gp + cn;
++  ASSERT (OFF (gq) == 3);
++  gq = gp + in;
++  ASSERT (OFF (gq) == 2);
++  gq = gp + 1;
++  ASSERT (OFF (gq) == 1);
++  gq = cn + gp;
++  ASSERT (OFF (gq) == 3);
++
++  gp = &buf[6];
++  gq = gp - cn;
++  ASSERT (OFF (gq) == 3);
++  gq = gp - in;
++  ASSERT (OFF (gq) == 4);
++  gq = gp - 2;
++  ASSERT (OFF (gq) == 4);
++
++  gp = &buf[1];
++  gp++;
++  ASSERT (OFF (gp) == 2);
++  ++gp;
++  ASSERT (OFF (gp) == 3);
++  gp--;
++  ASSERT (OFF (gp) == 2);
++  --gp;
++  ASSERT (OFF (gp) == 1);
++  gp += cn;
++  ASSERT (OFF (gp) == 4);
++  gp += 2;
++  ASSERT (OFF (gp) == 6);
++  gp -= in;
++  ASSERT (OFF (gp) == 4);
++  gp -= 3;
++  ASSERT (OFF (gp) == 1);
++
++  gq = gp++;
++  ASSERT (OFF (gq) == 1 && OFF (gp) == 2);
++  gq = ++gp;
++  ASSERT (OFF (gq) == 3 && OFF (gp) == 3);
++  gq = gp--;
++  ASSERT (OFF (gq) == 3 && OFF (gp) == 2);
++  gq = --gp;
++  ASSERT (OFF (gq) == 1 && OFF (gp) == 1);
++}
++
++static void *
++automatic (void *p, unsigned char n, unsigned int m)
++{
++  void *q;
++
++  q = p + n;
++  ASSERT (OFF (q) == 4);
++  q = m + p;
++  ASSERT (OFF (q) == 3);
++  q = q - n;
++  ASSERT (OFF (q) == 0);
++  q = p - 1;
++  ASSERT (OFF (q) == 0);
++
++  p++;
++  ++p;
++  ASSERT (OFF (p) == 3);
++  p--;
++  --p;
++  ASSERT (OFF (p) == 1);
++  p += n;
++  p += 2;
++  ASSERT (OFF (p) == 6);
++  p -= m;
++  p -= 1;
++  ASSERT (OFF (p) == 3);
++
++  q = p++;
++  ASSERT (OFF (q) == 3 && OFF (p) == 4);
++  q = --p;
++  ASSERT (OFF (q) == 3 && OFF (p) == 3);
++
++  return p;
++}
++
++void
++testAuto (void)
++{
++  ASSERT (OFF (automatic (&buf[1], 3, 2)) == 3);
++}
++
++/* the pointer is a member of a structure, and the object that another
++   pointer points to */
++void
++testIndirect (void)
++{
++  struct s *sp = &gs;
++  void **pp = &gs.p;
++
++  cn = 3;
++
++  gs.p = &buf[2];
++  gs.p++;
++  ASSERT (OFF (gs.p) == 3);
++  sp->p += cn;
++  ASSERT (OFF (gs.p) == 6);
++  --*pp;
++  ASSERT (OFF (gs.p) == 5);
++  *pp -= 2;
++  ASSERT (OFF (gs.p) == 3);
++  gq = (*pp)++;
++  ASSERT (OFF (gq) == 3 && OFF (gs.p) == 4);
++  gq = *pp - cn;
++  ASSERT (OFF (gq) == 1);
++}
++
++static void
++copy (void *to, const void *from, unsigned char k)
++{
++  while (k--)
++    *(unsigned char *) to++ = *(const unsigned char *) from++;
++}
++
++void
++testCopy (void)
++{
++  buf[2] = 0x44;
++  buf[3] = 0x45;
++  buf[4] = 0x46;
++  buf[5] = 0x47;
++
++  copy (dst, &buf[2], 4);
++
++  ASSERT (dst[0] == 0x44);
++  ASSERT (dst[1] == 0x45);
++  ASSERT (dst[2] == 0x46);
++  ASSERT (dst[3] == 0x47);
++}
++
++void
++testConstant (void)
++{
++  gp = (void *) buf + 3;
++  ASSERT (OFF (gp) == 3);
++  gp = 3 + (void *) buf;
++  ASSERT (OFF (gp) == 3);
++  gp = (void *) &buf[4] + 3;
++  ASSERT (OFF (gp) == 7);
++  gp = (void *) &buf[4] - 3;
++  ASSERT (OFF (gp) == 1);
++
++  gp = (void *) 0x4000 + 0x100;
++  ASSERT (gp == (void *) 0x4100);
++  gp = (void *) 0x4000 - 0x100;
++  ASSERT (gp == (void *) 0x3f00);
++}
++
++void
++testInit (void)
++{
++  ASSERT (OFF (initAdd) == 3);
++  ASSERT ((unsigned char *) initSub + 2 == buf);
++}
++
++void
++testDifference (void)
++{
++  gp = &buf[1];
++  gq = &buf[6];
++
++  ASSERT (gq - gp == 5);
++  ASSERT (gp - gq == -5);
++}
++
++void
++testSizeof (void)
++{
++  ASSERT (sizeof (void) == 1);
++  ASSERT (sizeof (const void) == 1);
++  ASSERT (sizeof (*gp) == 1);
++  ASSERT (sizeof *gp == 1);
++  ASSERT (sizeof (vf ()) == 1);
++  ASSERT (sizeof ((void) 0) == 1);
++  ASSERT (sizeof (arr) == 3);
++  ASSERT (12 / (sizeof (void) + 1) == 6);
++}
++
++/* pointers of one and two bytes */
++void
++testAddressSpace (void)
++{
++#ifdef __SDCC_mcs51
++  void __xdata *xq;
++  void __idata *iq;
++
++  cn = 3;
++
++  xp = xbuf;
++  xq = xp + cn;
++  ASSERT ((unsigned char __xdata *) xq - xbuf == 3);
++  xp++;
++  ++xp;
++  xp += cn;
++  ASSERT ((unsigned char __xdata *) xp - xbuf == 5);
++  xp--;
++  --xp;
++  xp -= 2;
++  ASSERT ((unsigned char __xdata *) xp - xbuf == 1);
++  xq = xp - 1;
++  ASSERT ((unsigned char __xdata *) xq == xbuf);
++
++  ip = ibuf;
++  iq = ip + cn;
++  ASSERT ((unsigned char __idata *) iq - ibuf == 3);
++  ip++;
++  ++ip;
++  ip += 1;
++  ASSERT ((unsigned char __idata *) ip - ibuf == 3);
++  ip--;
++  --ip;
++  ASSERT ((unsigned char __idata *) ip - ibuf == 1);
++  iq = ip - 1;
++  ASSERT ((unsigned char __idata *) iq == ibuf);
++#endif
++}
+diff --git a/support/valdiag/tests/void-size.c b/support/valdiag/tests/void-size.c
+new file mode 100644
+index 000000000..5eee97a11
+--- /dev/null
++++ b/support/valdiag/tests/void-size.c
+@@ -0,0 +1,43 @@
++/* void-size.c
++
++   The size of void is 1 in sizeof and in arithmetic on a pointer to
++   void, as in GNU C. The compiler gives a warning for each of these
++   expressions.
++ */
++
++#ifdef TEST1
++void vf (void);
++void *p;
++unsigned char d;
++unsigned char arr[sizeof (void) + 2]; /* WARNING */
++
++void f (void)
++{
++  d = sizeof (void); /* WARNING */
++  d = sizeof (const void); /* WARNING */
++  d = sizeof (*p); /* WARNING */
++  d = sizeof *p; /* WARNING */
++  d = sizeof (vf ()); /* WARNING */
++  d = sizeof ((void) 0); /* WARNING */
++}
++#endif
++
++#ifdef TEST2
++void *p, *q;
++unsigned char n;
++
++void f (void)
++{
++  q = p + n; /* WARNING */
++  q = n + p; /* WARNING */
++  q = p - n; /* WARNING */
++  ++p; /* WARNING */
++  --p; /* WARNING */
++}
++#endif
++
++#ifdef TEST3
++unsigned char buf[4];
++void *p = (void *) &buf + 3; /* WARNING */
++void *q = (void *) &buf - 1; /* WARNING */
++#endif

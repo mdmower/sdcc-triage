@@ -1,0 +1,455 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 25 Nov 2026 13:23:42 -0800
+Subject: [PATCH] [local #0022] Emit the designated bit-fields of a later union
+ alternative in initial data
+
+printIvalStruct() writes the initial data of objects at file scope and of
+const objects. For a designated initializer of a bit-field in a union
+alternative other than the first, it wrote the value as an integer of the
+member's type, at bit 0, and it did not write the other bit-fields of the
+list that share the byte. The object
+
+    union { unsigned char raw;
+            struct { unsigned char b0 : 1, b1 : 3, b2 : 4; }; } g = {.b1 = 3};
+
+got the byte 0x03, and C gives 0x06. For an anonymous union in a struct,
+designatedAlternative() did not accept a bit-field, so printIvalStruct()
+wrote the union through its first alternative, which does not have an
+initializer. Behind an unnamed bit-field, the branch for a union took the
+member ahead of the designated one, because the list of reorderIlistIval()
+does not have an entry for an unnamed bit-field. When that member was a
+bit-field of width 0, the output had a .byte directive without an operand,
+which the assembler rejects.
+
+printIvalStruct() now passes such a bit-field to printIvalBitFields(),
+together with the bit-fields that share its bytes. The new bitFieldUnit()
+finds the first of them and its place in the list, and the new
+skipIvalHoles() advances past unnamed bit-fields. designatedAlternative()
+returns a bit-field when the later alternatives do not have a member of
+another type with an initializer.
+
+A bit-field is written this way only for a list for which
+noOtherAlternative() returns true. Such a list does not have an
+initializer for a member of another alternative, and it is not marked
+inexact. For any other list, the bytes of a bit-field are written as
+before.
+
+Adds tests/union-bitfield-init.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCglue.c                                | 119 +++++++++--
+ .../regression/tests/union-bitfield-init.c    | 198 ++++++++++++++++++
+ 2 files changed, 294 insertions(+), 23 deletions(-)
+ create mode 100644 support/regression/tests/union-bitfield-init.c
+
+diff --git a/src/SDCCglue.c b/src/SDCCglue.c
+index b3e2be18a..1374b0f61 100644
+--- a/src/SDCCglue.c
++++ b/src/SDCCglue.c
+@@ -1109,6 +1109,52 @@ fieldHasIval (symbol *field)
+   return !(IS_BITFIELD (field->type) && SPEC_BUNNAMED (field->etype));
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* skipIvalHoles - advance *SFLDS, and *ILOOP, which has the       */
++/*   initializers of the members from *SFLDS on, past the members  */
++/*   whose entry is a hole. Unnamed bit-fields do not have an      */
++/*   entry.                                                        */
++/*-----------------------------------------------------------------*/
++static void
++skipIvalHoles (symbol **sflds, initList **iloop)
++{
++  for (;;)
++    {
++      while (*sflds && !fieldHasIval (*sflds))
++        *sflds = (*sflds)->next;
++      if (!*sflds || !*iloop || (*iloop)->type != INIT_HOLE)
++        break;
++      *iloop = (*iloop)->next;
++      *sflds = (*sflds)->next;
++    }
++}
++
++/*-----------------------------------------------------------------*/
++/* bitFieldUnit - printIvalBitFields() writes the bit-fields that  */
++/*   share bytes in one call, which starts at the first of them.   */
++/*   Return that one for the bit-field FIELD of the members        */
++/*   FIELDS, and in ILIST its place in their initializers ILOOP.   */
++/*-----------------------------------------------------------------*/
++static symbol *
++bitFieldUnit (symbol *fields, initList *iloop, symbol *field, initList **ilist)
++{
++  symbol *unit = NULL;
++
++  for ( ; fields; fields = fields->next)
++    {
++      if (IS_BITFIELD (fields->type) && !SPEC_BSTR (fields->etype))
++        {
++          unit = fields;
++          *ilist = iloop;
++        }
++      if (fields == field)
++        break;
++      if (fieldHasIval (fields))
++        iloop = iloop ? iloop->next : NULL;
++    }
++  return unit;
++}
++
+ /*-----------------------------------------------------------------*/
+ /* anonLast - promoteAnonStructs() replaces an anonymous struct or */
+ /*   union by its members and marks the first and the last of      */
+@@ -1131,6 +1177,8 @@ anonLast (symbol *sflds, int level)
+   return sflds;
+ }
+ 
++static bool noOtherAlternative (symbol *fields, initList *ilist, symbol *field);
++
+ /*-----------------------------------------------------------------*/
+ /* designatedAlternative - an anonymous union is initialized       */
+ /*   through its first alternative, which is what the walk in      */
+@@ -1141,10 +1189,14 @@ anonLast (symbol *sflds, int level)
+ /*   initializer, and the field the union ends before. ISUNION is  */
+ /*   true when SFLDS is the first member of a union type, which is */
+ /*   then searched like an anonymous union that ends with the      */
+-/*   member list. The walk keeps KEPT between the calls.           */
++/*   member list. The walk keeps KEPT between the calls. A         */
++/*   bit-field is that member only when the others that have an    */
++/*   initializer are bit-fields too, and LIST, the list for all    */
++/*   the members FIELDS, does not have an initializer for a member */
++/*   of another alternative.                                       */
+ /*-----------------------------------------------------------------*/
+ static symbol *
+-designatedAlternative (symbol *sflds, bool isunion, initList *iloop, initList **ilist, symbol **after, symbol **kept)
++designatedAlternative (symbol *fields, initList *list, symbol *sflds, bool isunion, initList *iloop, initList **ilist, symbol **after, symbol **kept)
+ {
+   symbol *f, *desig = NULL;
+   initList *desigilist = NULL;
+@@ -1163,8 +1215,12 @@ designatedAlternative (symbol *sflds, bool isunion, initList *iloop, initList **
+         {
+           if (base < 0 || (int) f->offset < base)
+             base = (int) f->offset;
+-          /* only a member whose bytes can be emitted on their own */
+-          if (iloop && iloop->type != INIT_HOLE && !IS_BITFIELD (f->type))
++          /* An unnamed bit-field does not have an initializer. A member
++             that is not a bit-field replaces a bit-field, and a bit-field
++             does not replace it. */
++          if (iloop && iloop->type != INIT_HOLE && fieldHasIval (f) &&
++              (!IS_BITFIELD (f->type) ||
++               ((!desig || IS_BITFIELD (desig->type)) && noOtherAlternative (fields, list, f))))
+             {
+               desig = f;
+               desigilist = iloop;
+@@ -1240,7 +1296,8 @@ designatedAlternative (symbol *sflds, bool isunion, initList *iloop, initList **
+       if (!nother)
+         continue;
+ 
+-      if (!desig && nother == 1 && !nfirst && !IS_BITFIELD (other->type))
++      if (!desig && nother == 1 && !nfirst &&
++          (!IS_BITFIELD (other->type) || noOtherAlternative (fields, list, other)))
+         {
+           *ilist = otherilist;
+           *after = f->next;
+@@ -1337,33 +1394,38 @@ printIvalStruct (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oB
+     {
+       unsigned int written = 0;
+       /* skip past holes, print value */
+-      while (iloop && iloop->type == INIT_HOLE)
+-        {
+-          iloop = iloop->next;
+-          sflds = sflds->next;
+-        }
+-      for (;;)
++      skipIvalHoles (&sflds, &iloop);
++      while (sflds)
+         {
++          /* A bit-field is emitted with the bit-fields that share its bytes
++             when the list does not have an initializer for a member of
++             another alternative. For any other list it is emitted alone,
++             as a member of another type is. */
++          bool bits = IS_BITFIELD (sflds->type) && iloop &&
++            noOtherAlternative (SPEC_STRUCT (type)->fields, ilist, sflds);
++
++          if (bits)
++            sflds = bitFieldUnit (SPEC_STRUCT (type)->fields, ilist->init.deep, sflds, &iloop);
+           /* a member promoted out of an anonymous struct has an offset of
+              its own, so the bytes before it get no initializer */
+           for ( ; written < (unsigned int) sflds->offset; written++)
+             {
+               printIvalPad (oBuf);
+             }
+-          printIval (sym, sflds->type, iloop, oBuf, 1);
+-          written += getSize (sflds->type);
+-          /* advance past holes to find out if there were excess initializers */
+-          do
++          if (bits)
++            written += printIvalBitFields (sym, &sflds, &iloop, oBuf);
++          else
+             {
++              printIval (sym, sflds->type, iloop, oBuf, 1);
++              written += getSize (sflds->type);
++              sflds = sflds->next;
+               iloop = iloop ? iloop->next : NULL;
+-              do
+-                sflds = sflds->next;
+-              while (sflds && !fieldHasIval (sflds));
+             }
+-          while (iloop && iloop->type == INIT_HOLE);
++          /* advance past holes to find out if there were excess initializers */
++          skipIvalHoles (&sflds, &iloop);
+           /* An initializer for another member of the anonymous struct that
+              the designators picked is not in excess. */
+-          if (!iloop || !sflds || IS_BITFIELD (sflds->type) || (unsigned int) sflds->offset < written ||
++          if (!iloop || !sflds || (unsigned int) sflds->offset < written ||
+               !noOtherAlternative (SPEC_STRUCT (type)->fields, ilist, sflds))
+             break;
+         }
+@@ -1389,7 +1451,7 @@ printIvalStruct (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oB
+           unsigned int oldoffset = sflds->offset;
+           initList *desigilist = NULL;
+           symbol *after = NULL;
+-          symbol *desig = designatedAlternative (sflds, isunion, iloop, &desigilist, &after, &kept);
++          symbol *desig = designatedAlternative (SPEC_STRUCT (type)->fields, ilist, sflds, isunion, iloop, &desigilist, &after, &kept);
+ 
+           isunion = false;
+ 
+@@ -1402,20 +1464,31 @@ printIvalStruct (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oB
+               // is an anonymous struct, its other members can have an
+               // initializer as well. Each of them is emitted, unless the list
+               // also has an initializer for a member of another alternative.
+-              for ( ; sflds != after; sflds = sflds->next)
++              // A bit-field is emitted with the bit-fields that share its bytes.
++              while (sflds != after)
+                 {
+                   if (sflds == desig ||
+-                      (iloop && iloop->type != INIT_HOLE && !IS_BITFIELD (sflds->type) &&
++                      (iloop && iloop->type != INIT_HOLE && fieldHasIval (sflds) &&
+                        (unsigned int) sflds->offset >= written &&
+                        noOtherAlternative (SPEC_STRUCT (type)->fields, ilist, sflds)))
+                     {
++                      bool bits = IS_BITFIELD (sflds->type);
++
++                      if (bits)
++                        sflds = bitFieldUnit (SPEC_STRUCT (type)->fields, ilist->init.deep, sflds, &iloop);
+                       for ( ; written < (unsigned int) sflds->offset; written++)
+                         printIvalPad (oBuf);
++                      if (bits)
++                        {
++                          written += printIvalBitFields (sym, &sflds, &iloop, oBuf);
++                          continue;
++                        }
+                       printIval (sym, sflds->type, iloop, oBuf, 1);
+                       written += getSize (sflds->type);
+                     }
+                   if (fieldHasIval (sflds))
+                     iloop = iloop ? iloop->next : NULL;
++                  sflds = sflds->next;
+                 }
+             }
+           else if (IS_BITFIELD (sflds->type))
+diff --git a/support/regression/tests/union-bitfield-init.c b/support/regression/tests/union-bitfield-init.c
+new file mode 100644
+index 000000000..9ccd56a41
+--- /dev/null
++++ b/support/regression/tests/union-bitfield-init.c
+@@ -0,0 +1,198 @@
++/* union-bitfield-init.c
++   Designated initializers for bit-fields in a union alternative other
++   than the first one, in objects that are emitted as data.
++
++   A bit-field shares its bytes with other bit-fields, so the bytes have
++   the values of all of them. An unnamed bit-field does not take an
++   initializer.
++
++   The constant objects are emitted as data, and the others by code or
++   as data, depending on the memory model.
++ */
++
++#include <testfwk.h>
++
++/* the bit-fields are in an anonymous struct, the second alternative */
++union k
++{
++  unsigned char raw;
++  struct
++  {
++    unsigned char b0 : 1;
++    unsigned char b1 : 3;
++    unsigned char b2 : 4;
++  };
++};
++
++/* the bit-fields use two bytes */
++union kc
++{
++  unsigned int raw;
++  struct
++  {
++    unsigned char f0 : 1;
++    unsigned char f1 : 1;
++    unsigned char f2 : 1;
++    unsigned char f3 : 1;
++    unsigned char f4 : 1;
++    unsigned char f5 : 1;
++    unsigned char f6 : 1;
++    unsigned char f7 : 1;
++    unsigned char f8 : 1;
++  };
++};
++
++/* a bit-field wider than a byte */
++union wd
++{
++  unsigned int raw;
++  struct
++  {
++    unsigned int lo : 12;
++    unsigned int hi : 4;
++  };
++};
++
++/* a bit-field is an alternative */
++union d
++{
++  unsigned char raw;
++  unsigned char f : 3;
++};
++
++/* an anonymous union in a struct, with a member after it */
++struct w
++{
++  unsigned char p;
++  union
++  {
++    unsigned char raw;
++    struct
++    {
++      unsigned char b0 : 1;
++      unsigned char b1 : 7;
++    };
++  };
++  unsigned char q;
++};
++
++/* the first alternative is an anonymous struct */
++union fs
++{
++  struct
++  {
++    unsigned char x, y;
++  };
++  struct
++  {
++    unsigned char b0 : 1;
++    unsigned char b1 : 7;
++    unsigned char c;
++  };
++};
++
++/* an unnamed bit-field ahead of the designated member */
++union v
++{
++  unsigned long raw;
++  struct
++  {
++    unsigned char a;
++    unsigned char : 8;
++    unsigned char b;
++    unsigned char c;
++  };
++};
++
++/* a bit-field of width 0 ahead of the designated member */
++union z
++{
++  unsigned int raw;
++  struct
++  {
++    unsigned char a : 3;
++    unsigned char : 0;
++    unsigned char b : 2;
++  };
++};
++
++/* an unnamed bit-field is the first member of the union */
++union lu
++{
++  unsigned char : 4;
++  unsigned char a;
++  unsigned int b;
++};
++
++const union k ck1 = {.b1 = 3};
++const union k ck2 = {.b0 = 1, .b2 = 5};
++const union k ck3[2] = {{.b2 = 5}, {.b1 = 3}};
++const union kc cc1 = {.f7 = 1};
++const union kc cc2 = {.f1 = 1, .f7 = 1, .f8 = 1};
++const union wd cd1 = {.hi = 5};
++const union wd cd2 = {.lo = 0xabc, .hi = 5};
++const union d ce1 = {.f = 5};
++const struct w cw1 = {.b1 = 3};
++const struct w cw2 = {1, .b0 = 1, .b1 = 5, 9};
++const union fs cf1 = {.b1 = 3, .c = 4};
++const union v cv1 = {.b = 2};
++const union z cz1 = {.b = 3};
++const union z cz2 = {.a = 5, .b = 3};
++const union lu cl1 = {.b = 0x1234};
++
++union k gk1 = {.b1 = 3};
++union kc gc2 = {.f1 = 1, .f7 = 1, .f8 = 1};
++struct w gw2 = {1, .b0 = 1, .b1 = 5, 9};
++
++void
++testConst (void)
++{
++  ASSERT (ck1.b0 == 0 && ck1.b1 == 3 && ck1.b2 == 0);
++  ASSERT (ck2.b0 == 1 && ck2.b1 == 0 && ck2.b2 == 5);
++  ASSERT (ck3[0].b0 == 0 && ck3[0].b1 == 0 && ck3[0].b2 == 5);
++  ASSERT (ck3[1].b0 == 0 && ck3[1].b1 == 3 && ck3[1].b2 == 0);
++
++  ASSERT (cc1.f0 == 0 && cc1.f6 == 0 && cc1.f7 == 1 && cc1.f8 == 0);
++  ASSERT (cc2.f0 == 0 && cc2.f1 == 1 && cc2.f7 == 1 && cc2.f8 == 1);
++
++  ASSERT (cd1.lo == 0 && cd1.hi == 5);
++  ASSERT (cd2.lo == 0xabc && cd2.hi == 5);
++
++  ASSERT (ce1.f == 5);
++}
++
++void
++testConstStruct (void)
++{
++  ASSERT (cw1.p == 0 && cw1.b0 == 0 && cw1.b1 == 3 && cw1.q == 0);
++  ASSERT (cw2.p == 1 && cw2.b0 == 1 && cw2.b1 == 5 && cw2.q == 9);
++
++  ASSERT (cf1.b0 == 0 && cf1.b1 == 3 && cf1.c == 4);
++}
++
++void
++testConstUnnamed (void)
++{
++  ASSERT (cv1.a == 0 && cv1.b == 2 && cv1.c == 0);
++
++  ASSERT (cz1.a == 0 && cz1.b == 3);
++  ASSERT (cz2.a == 5 && cz2.b == 3);
++
++  ASSERT (cl1.b == 0x1234);
++}
++
++void
++testGlobal (void)
++{
++  ASSERT (gk1.b0 == 0 && gk1.b1 == 3 && gk1.b2 == 0);
++  ASSERT (gc2.f0 == 0 && gc2.f1 == 1 && gc2.f7 == 1 && gc2.f8 == 1);
++  ASSERT (gw2.p == 1 && gw2.b0 == 1 && gw2.b1 == 5 && gw2.q == 9);
++}
++
++void
++testStatic (void)
++{
++  static const union k sk1 = {.b0 = 1, .b2 = 5};
++
++  ASSERT (sk1.b0 == 1 && sk1.b1 == 0 && sk1.b2 == 5);
++}

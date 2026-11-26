@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 25 Nov 2026 10:26:35 -0800
+Subject: [PATCH] [local #0027] sdld: place a part at the first free address
+ after an absolute area
+
+find_empty_space() searches a bitmap that has one bit for each address,
+in words of 32 bits. When a word of the range has a bit that is set,
+the next start address is the first address of that word plus the
+position after its highest bit that is set. In the loop over the words,
+the function added that position to the start address plus 32 for each
+word before, which is the first address of the word plus the low five
+bits of the start address. A part of an area that sdld moved past an
+absolute area was placed up to 31 bytes above the first free address.
+
+For the last word of the range, the function searched again only when
+the new address was above that sum. When it was not, the function
+returned the new address without a search from there, and the part
+could overlap a second absolute area. sdld then printed "memory
+overlap" and returned exit status 0.
+
+The loop now uses the first address of the word, and the function
+searches again from each new start address.
+
+The function places code and xdata for the 8051 targets and code for
+hc08 and s08.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ sdas/linksrc/lkarea.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/sdas/linksrc/lkarea.c b/sdas/linksrc/lkarea.c
+index 2be0fdbed..cfda72792 100644
+--- a/sdas/linksrc/lkarea.c
++++ b/sdas/linksrc/lkarea.c
+@@ -665,14 +665,14 @@ a_uint find_empty_space(a_uint start, a_uint size, char *id, unsigned long *map,
+                                                 if (map[i] & b)
+                                                         break;
+ 					}
+-                                        start = a + k;
++                                        start = (a & ~0x1F) + k;
+ 					break;
+ 				}
+                                 i++;
+                                 mask = 0xFFFFFFFF;
+                                 a += 32;
+ 			}
+-                        if (start > a)
++                        if (i < j)
+                                 continue;
+ 
+                         mask &= (1 << ((start + size) & 0x1F)) - 1;
+@@ -683,9 +683,9 @@ a_uint find_empty_space(a_uint start, a_uint size, char *id, unsigned long *map,
+                                                 break;
+ 				}
+                                 start = (a & ~0x1F) + k;
++                                continue;
+ 			}
+-                        if (start <= a)
+-                                break;
++                        break;
+ 		}
+ 	}
+         return start;

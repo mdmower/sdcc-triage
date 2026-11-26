@@ -1,0 +1,485 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 25 Nov 2026 10:42:43 -0800
+Subject: [PATCH] [local #0023] Zero the other members of a designated union
+ alternative in an automatic object
+
+For an automatic object, createIvalStruct() stores zero to the members
+of the later alternatives of an anonymous union that are behind the
+storage of its first alternative, and it took that storage as
+initialized. It does not store to a member of the first alternative
+that shares storage with a designated member of a later alternative.
+The members of the designated alternative in that storage then kept
+their old content. For example, struct {char p; union {int raw; struct
+{char lo, hi;};}; char q;} v = {.hi = 1} did not set lo. Since the
+change for bug #3121, {1, .lo = 1} did not set hi either. That change
+applies a designator that follows an initializer without one, and
+before it the second 1 was stored to raw.
+
+The zero fill now also stores to a member that shares storage with a
+member which is left out for a designated one (overlapsUnstored).
+
+Two faults with the same effect in a union object are fixed as well.
+
+- A designator for a member of a later alternative of an anonymous
+  union that is in the first alternative of the union was taken for one
+  of a later alternative of the union itself. The other members of the
+  first alternative did not get a zero, and the initializers without a
+  designator that follow were dropped. For example, union {struct {char
+  p; union {char x; char y;}; char z;}; char l[3];} v = {.y = 2, 3} set
+  y alone. laterAlternative() tells whether a member is in a later
+  alternative of the union itself.
+- When the first alternative of a union ends with an anonymous union,
+  the members of the next alternative of the union were in one row with
+  the later alternatives of the anonymous union. The ones that start
+  ahead of the anonymous union did not get a zero. A member that starts
+  ahead of a row is now the first of another row.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCast.c                                 |  54 ++-
+ .../regression/tests/designated-alternative.c | 342 ++++++++++++++++++
+ 2 files changed, 392 insertions(+), 4 deletions(-)
+ create mode 100644 support/regression/tests/designated-alternative.c
+
+diff --git a/src/SDCCast.c b/src/SDCCast.c
+index 1be45af68..221c99108 100644
+--- a/src/SDCCast.c
++++ b/src/SDCCast.c
+@@ -1270,6 +1270,44 @@ overlapsInitialized (symbol *fields, set *initialized, symbol *field)
+   return false;
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* overlapsUnstored - does FIELD share storage with a member ahead */
++/*   of it that createIvalStruct() does not store to?  That is a   */
++/*   member which shares storage with a designated member of       */
++/*   another alternative of a union.                               */
++/*-----------------------------------------------------------------*/
++static bool
++overlapsUnstored (symbol *fields, set *initialized, symbol *field)
++{
++  symbol *f;
++
++  for (f = fields; f != field; f = f->next)
++    if (fieldStartBit (f) < fieldEndBit (field) && fieldStartBit (field) < fieldEndBit (f) &&
++        !isinSet (initialized, f) && overlapsInitialized (fields, initialized, f))
++      return true;
++  return false;
++}
++
++/*-----------------------------------------------------------------*/
++/* laterAlternative - is FIELD, one of the members FIELDS of a     */
++/*   union, in another alternative of that union than the first?   */
++/*   A later alternative of an anonymous union that is in the      */
++/*   first alternative does not count.                             */
++/*-----------------------------------------------------------------*/
++static bool
++laterAlternative (symbol *fields, symbol *field)
++{
++  int depth = 0;                /* anonymous structs and unions entered minus the ones exited */
++
++  for (; fields != field; fields = fields->next)
++    {
++      if (fields->anonaltstart && !depth)
++        return true;
++      depth += fields->anonopen - fields->anonclose;
++    }
++  return field->anonaltstart && !depth;
++}
++
+ /*-----------------------------------------------------------------*/
+ /* findStructField - find a specific field in a struct definition  */
+ /*-----------------------------------------------------------------*/
+@@ -1544,7 +1582,9 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
+               else if (fieldEndBit (f) > covered)
+                 covered = fieldEndBit (f);
+             }
+-          for (runend = run; runend && runend->anonunionalias; runend = runend->next)
++          /* a member that starts ahead of the row is in an alternative of a
++             union around this one, and is the first of another row */
++          for (runend = run; runend && runend->anonunionalias && fieldStartBit (runend) >= unionstart; runend = runend->next)
+             if (isinSet (initialized_fields, runend))
+               designated = true;
+ 
+@@ -1559,7 +1599,12 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
+             {
+               if (IS_BITFIELD (f->type) && SPEC_BUNNAMED (f->etype))
+                 continue;
+-              if (fieldEndBit (f) <= covered)
++              /* The storage up to COVERED gets a store, except that of a
++                 member which is left out for a designated member of another
++                 alternative. The members of the designated alternative that
++                 are in that storage need a store of their own. */
++              if (fieldEndBit (f) <= covered &&
++                  !overlapsUnstored (SPEC_STRUCT (type)->fields, initialized_fields, f))
+                 continue;
+               /* Storage an explicit designator initialized is never zeroed
+                  over, wherever in the object that designator was. It cannot
+@@ -1573,7 +1618,8 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
+               lAst = newNode (PTR_OP, newNode ('&', sym, NULL), newAst_VALUE (symbolVal (f)));
+               lAst = decorateType (resolveSymbols (lAst), RESULT_TYPE_NONE, true);
+               rast = decorateType (resolveSymbols (createIval (lAst, f->type, NULL, rast, rootValue, 1)), RESULT_TYPE_NONE, true);
+-              covered = fieldEndBit (f);
++              if (fieldEndBit (f) > covered)
++                covered = fieldEndBit (f);
+             }
+           run = runend;
+         }
+@@ -1582,7 +1628,7 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
+   /* The other members of a union's first alternative take the initializers
+      without a designator below, or are zeroed. For another alternative,
+      the zero fill above completes the initialization. */
+-  if (uniondesig && (unionsingle || uniondesig->anonunionalias))
++  if (uniondesig && (unionsingle || laterAlternative (SPEC_STRUCT (type)->fields, uniondesig)))
+     goto release;
+ 
+   // Handle the rest and fill in the gaps.
+diff --git a/support/regression/tests/designated-alternative.c b/support/regression/tests/designated-alternative.c
+new file mode 100644
+index 000000000..b335402ac
+--- /dev/null
++++ b/support/regression/tests/designated-alternative.c
+@@ -0,0 +1,342 @@
++/** designated-alternative.c
++    A designator for a member of an alternative of an anonymous union other
++    than the first one, in the initializer list of an object that code
++    initializes. The members that the list does not name are zero
++    (C11 6.7.9p19 and p21).
++
++    Each function with an automatic object is called twice. It fills the
++    object with a pattern before it returns, and the second call then
++    finds the pattern in the bytes that the initialization does not write.
++ */
++
++#include <testfwk.h>
++#include <string.h>
++
++/* lo and hi are in the bytes of raw */
++struct pair
++{
++  unsigned char p;
++  union
++  {
++    unsigned int raw;
++    struct
++    {
++      unsigned char lo, hi;
++    };
++  };
++  unsigned char q;
++};
++
++/* where int has 2 bytes, c is behind the last byte of i */
++struct triple
++{
++  unsigned char p;
++  union
++  {
++    unsigned int i;
++    struct
++    {
++      unsigned char a, b, c;
++    };
++  };
++  unsigned char q;
++};
++
++/* three alternatives */
++struct three
++{
++  unsigned char n;
++  union
++  {
++    unsigned char a;
++    struct
++    {
++      unsigned char b, c;
++    };
++    struct
++    {
++      unsigned char d, e, f;
++    };
++  };
++  unsigned char z;
++};
++
++/* where int has 2 bytes, w of the second alternative is in the bytes of
++   hi and m of the third, and x is behind them */
++struct wide
++{
++  unsigned char n;
++  union
++  {
++    unsigned char r;
++    struct
++    {
++      unsigned char b0;
++      unsigned int w;
++      unsigned char x;
++    };
++    struct
++    {
++      unsigned char lo, hi, m;
++    };
++  };
++  unsigned char z;
++};
++
++/* a union whose first alternative has an anonymous union in it */
++union outer
++{
++  struct
++  {
++    unsigned char p;
++    union
++    {
++      unsigned char x;
++      unsigned char y;
++    };
++    unsigned char z;
++  };
++  unsigned char l[3];
++};
++
++/* a union whose second alternative has an anonymous union in it */
++union second
++{
++  unsigned char l[3];
++  struct
++  {
++    unsigned char p;
++    union
++    {
++      unsigned char x;
++      unsigned char y;
++    };
++    unsigned char z;
++  };
++};
++
++/* a union whose first alternative ends with an anonymous union */
++union ends
++{
++  struct
++  {
++    unsigned char a;
++    union
++    {
++      unsigned char b;
++      unsigned char c;
++    };
++  };
++  struct
++  {
++    unsigned char d, e;
++  };
++};
++
++/* The mcs51 small and medium models initialize this object by code. */
++union outer gouter = {.y = 2, 3};
++
++static void
++pairHi (void)
++{
++  struct pair v = {.hi = 0x12};
++
++  ASSERT (v.p == 0);
++  ASSERT (v.lo == 0);
++  ASSERT (v.hi == 0x12);
++  ASSERT (v.q == 0);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++static void
++pairPlainHi (void)
++{
++  struct pair v = {1, .hi = 0x12};
++
++  ASSERT (v.p == 1);
++  ASSERT (v.lo == 0);
++  ASSERT (v.hi == 0x12);
++  ASSERT (v.q == 0);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++static void
++pairPlainLo (void)
++{
++  struct pair v = {1, .lo = 0x34};
++
++  ASSERT (v.p == 1);
++  ASSERT (v.lo == 0x34);
++  ASSERT (v.hi == 0);
++  ASSERT (v.q == 0);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++void
++testPair (void)
++{
++  pairHi ();
++  pairHi ();
++  pairPlainHi ();
++  pairPlainHi ();
++  pairPlainLo ();
++  pairPlainLo ();
++}
++
++static void
++tripleFirst (void)
++{
++  struct triple v = {1, .a = 2, .q = 5};
++
++  ASSERT (v.p == 1);
++  ASSERT (v.a == 2);
++  ASSERT (v.b == 0);
++  ASSERT (v.c == 0);
++  ASSERT (v.q == 5);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++static void
++tripleMiddle (void)
++{
++  struct triple v = {1, .b = 3};
++
++  ASSERT (v.p == 1);
++  ASSERT (v.a == 0);
++  ASSERT (v.b == 3);
++  ASSERT (v.c == 0);
++  ASSERT (v.q == 0);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++static void
++tripleLast (void)
++{
++  struct triple v = {.c = 4};
++
++  ASSERT (v.p == 0);
++  ASSERT (v.a == 0);
++  ASSERT (v.b == 0);
++  ASSERT (v.c == 4);
++  ASSERT (v.q == 0);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++void
++testTriple (void)
++{
++  tripleFirst ();
++  tripleFirst ();
++  tripleMiddle ();
++  tripleMiddle ();
++  tripleLast ();
++  tripleLast ();
++}
++
++static void
++threeSecond (void)
++{
++  struct three v = {100, .c = 3, 9};
++
++  ASSERT (v.n == 100);
++  ASSERT (v.b == 0);
++  ASSERT (v.c == 3);
++  ASSERT (v.z == 9);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++static void
++threeThird (void)
++{
++  struct three v = {.d = 1, .f = 3};
++
++  ASSERT (v.n == 0);
++  ASSERT (v.d == 1);
++  ASSERT (v.e == 0);
++  ASSERT (v.f == 3);
++  ASSERT (v.z == 0);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++static void
++wideThird (void)
++{
++  struct wide v = {9, .lo = 4, .hi = 7};
++
++  ASSERT (v.n == 9);
++  ASSERT (v.lo == 4);
++  ASSERT (v.hi == 7);
++  ASSERT (v.m == 0);
++  ASSERT (v.z == 0);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++void
++testThree (void)
++{
++  threeSecond ();
++  threeSecond ();
++  threeThird ();
++  threeThird ();
++  wideThird ();
++  wideThird ();
++}
++
++static void
++outerInner (void)
++{
++  union outer v = {.y = 2};
++
++  ASSERT (v.p == 0);
++  ASSERT (v.y == 2);
++  ASSERT (v.z == 0);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++static void
++secondInner (void)
++{
++  union second v = {.y = 2};
++
++  ASSERT (v.p == 0);
++  ASSERT (v.y == 2);
++  ASSERT (v.z == 0);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++static void
++endsInner (void)
++{
++  union ends v = {.c = 9};
++
++  ASSERT (v.a == 0);
++  ASSERT (v.c == 9);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++static void
++endsLater (void)
++{
++  union ends v = {.e = 5};
++
++  ASSERT (v.d == 0);
++  ASSERT (v.e == 5);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++void
++testUnion (void)
++{
++  outerInner ();
++  outerInner ();
++  secondInner ();
++  secondInner ();
++  endsInner ();
++  endsInner ();
++  endsLater ();
++  endsLater ();
++
++  ASSERT (gouter.p == 0);
++  ASSERT (gouter.y == 2);
++  ASSERT (gouter.z == 3);
++}

@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 25 Nov 2026 13:23:17 -0800
+Subject: [PATCH] [local #0027] sdld: place XINIT and XISEG as one block each
+
+The mcs51 startup code copies l_XINIT bytes from s_XINIT in code memory
+to s_XISEG in xdata as one block. lnksect2() searched free space for
+the part of each module on its own, so an absolute area in the range of
+XINIT or of XISEG separated the parts of two modules. The startup code
+then read or wrote the addresses between the parts, and initialized
+objects in xdata had wrong values at the start of main().
+
+lnkarea2() now sets the size of XINIT and of XISEG before the
+placement, as it does for the areas GSINIT0 to GSFINAL, and lnksect2()
+searches space for all parts of the area together.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ sdas/linksrc/lkarea.c                     |  7 ++++
+ support/regression/tests/xinit-absolute.c | 46 +++++++++++++++++++++++
+ 2 files changed, 53 insertions(+)
+ create mode 100644 support/regression/tests/xinit-absolute.c
+
+diff --git a/sdas/linksrc/lkarea.c b/sdas/linksrc/lkarea.c
+index 38e88fcdb..15bc5a1ea 100644
+--- a/sdas/linksrc/lkarea.c
++++ b/sdas/linksrc/lkarea.c
+@@ -1024,6 +1024,13 @@ void lnkarea2 (void)
+                 {
+                         iram_start = ap->a_addr;
+ 		}
++                /*The startup code copies XINIT to XISEG as one block. Set the
++                size of each area, so that lnksect2() places its parts together: */
++                else if (!strcmp(ap->a_id, "XINIT") || !strcmp(ap->a_id, "XISEG"))
++                {
++                        for (axp=ap->a_axp; axp; axp=axp->a_axp)
++                                ap->a_size += axp->a_size;
++		}
+ 		ap = ap->a_ap;
+ 	}
+         if (gs0_ap)
+diff --git a/support/regression/tests/xinit-absolute.c b/support/regression/tests/xinit-absolute.c
+new file mode 100644
+index 000000000..5e2d57e15
+--- /dev/null
++++ b/support/regression/tests/xinit-absolute.c
+@@ -0,0 +1,46 @@
++/** xinit-absolute.c
++    The mcs51 startup code copies the initial values of all objects in xdata
++    from code memory as one block. The linker has to keep the initial values
++    of the modules together when absolute objects in code memory are in
++    their range.
++ */
++
++#include <testfwk.h>
++
++#ifdef __SDCC_mcs51
++
++/* One absolute byte at each multiple of 0x1000, with 4095 free bytes
++   between two of them. */
++__code __at (0x1000) const unsigned char fixed1 = 1;
++__code __at (0x2000) const unsigned char fixed2 = 2;
++__code __at (0x3000) const unsigned char fixed3 = 3;
++__code __at (0x4000) const unsigned char fixed4 = 4;
++__code __at (0x5000) const unsigned char fixed5 = 5;
++__code __at (0x6000) const unsigned char fixed6 = 6;
++__code __at (0x7000) const unsigned char fixed7 = 7;
++
++/* The initial values of big[] fit between two of the absolute bytes only at
++   the first address after one of them. The test framework is linked before
++   this module. In the large and huge models it has initial values for xdata
++   too, and the linker cannot place the initial values of big[] at the end
++   of them. */
++__xdata unsigned char big[4095] = {[0] = 0x5a, [1] = 0xa5, [2047] = 0x3c, [4094] = 0xc3};
++
++#endif
++
++void
++testXinit (void)
++{
++#ifdef __SDCC_mcs51
++  ASSERT (big[0] == 0x5a);
++  ASSERT (big[1] == 0xa5);
++  ASSERT (big[2] == 0);
++  ASSERT (big[2046] == 0);
++  ASSERT (big[2047] == 0x3c);
++  ASSERT (big[2048] == 0);
++  ASSERT (big[4093] == 0);
++  ASSERT (big[4094] == 0xc3);
++  ASSERT (fixed1 == 1);
++  ASSERT (fixed7 == 7);
++#endif
++}

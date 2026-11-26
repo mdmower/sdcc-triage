@@ -1,0 +1,337 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 25 Nov 2026 14:39:41 -0800
+Subject: [PATCH] [local #0026] Accept a typedef name as an enum tag and as a
+ declarator name after the tag
+
+Tags and typedef names are in different name spaces, so
+
+    typedef enum foo { A, B } foo;
+    enum foo g;
+
+is valid C. The lexer returned TYPE_NAME for the foo of `enum foo g;`,
+which the rules of enum_specifier do not accept after ENUM, and the
+parser reported a syntax error. The lexer also returned TYPE_NAME for an
+identifier after the tag when a typedef of that name was visible, and
+mergeSpec() reported error 141 (two or more data types in declaration)
+for
+
+    typedef enum e { A, B } e_t;
+    typedef enum e e_t;
+
+which C11 allows, and for `enum e t;` in the scope of a typedef named t.
+
+The rules of enum_specifier and simple_typed_enum_decl now begin with
+the nonterminal enum_keyword. Its action sets ignoreTypedefType, as the
+action of struct_or_union does for struct and union, and the parser
+runs it before the lexer reads the token after enum. The lexer clears
+the flag at the '{' of an enumerator list. A mid-rule action of
+enum_type_specifier clears it after the ':', because the specifiers of
+the underlying type can be typedef names. The rule `enum_keyword
+identifier` has the precedence of ENUM through %prec, so bison resolves
+its conflicts with '{' and ':' as it did for `ENUM identifier`.
+
+Two diagnostics change. For a second typedef that gives the name a
+different type, the compiler reports error 0 (Duplicate symbol) and
+error 51 where it reported error 141. For `enum e t x;` in the scope of
+a typedef named t, it reports a syntax error where it reported error
+141.
+
+Adds support/regression/tests/enum-tag-typedef.c and
+support/valdiag/tests/enum-tag-typedef.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCC.y                                  |  34 ++++--
+ support/regression/tests/enum-tag-typedef.c | 129 ++++++++++++++++++++
+ support/valdiag/tests/enum-tag-typedef.c    |  54 ++++++++
+ 3 files changed, 209 insertions(+), 8 deletions(-)
+ create mode 100644 support/regression/tests/enum-tag-typedef.c
+ create mode 100644 support/valdiag/tests/enum-tag-typedef.c
+
+diff --git a/src/SDCC.y b/src/SDCC.y
+index e9aa6648c..ebbaa6965 100644
+--- a/src/SDCC.y
++++ b/src/SDCC.y
+@@ -1123,17 +1123,17 @@ member_declarator
+    ;
+ 
+ enum_specifier
+-    : ENUM '{' enumerator_list enum_comma_opt '}'
++    : enum_keyword '{' enumerator_list enum_comma_opt '}'
+         {
+           $$ = newEnumType ($3, NULL);
+           SPEC_SCLS(getSpec($$)) = 0;
+         }
+-     | ENUM enum_type_specifier '{' enumerator_list enum_comma_opt '}'
++     | enum_keyword enum_type_specifier '{' enumerator_list enum_comma_opt '}'
+         {
+           $$ = newEnumType ($4, $2);
+           SPEC_SCLS(getSpec($$)) = 0;
+         }
+-     | ENUM identifier '{' enumerator_list enum_comma_opt '}'
++     | enum_keyword identifier '{' enumerator_list enum_comma_opt '}'
+         {
+           symbol *csym;
+           sym_link *enumtype;
+@@ -1161,7 +1161,7 @@ enum_specifier
+               addSym (enumTab, $2, $2->name, $2->level, $2->block, false);
+           $$ = copyLinkChain(enumtype);
+         }
+-     | ENUM identifier enum_type_specifier '{' enumerator_list enum_comma_opt '}'
++     | enum_keyword identifier enum_type_specifier '{' enumerator_list enum_comma_opt '}'
+         {
+           symbol *csym;
+           sym_link *enumtype;
+@@ -1189,7 +1189,9 @@ enum_specifier
+               addSym (enumTab, $2, $2->name, $2->level, $2->block, false);
+           $$ = copyLinkChain(enumtype);
+         }
+-   | ENUM identifier
++   /* The rule has the precedence of ENUM, so that the parser shifts a '{'
++      or ':' that follows the tag. */
++   | enum_keyword identifier %prec ENUM
+         {
+           symbol *csym;
+ 
+@@ -1209,7 +1211,7 @@ enum_specifier
+  * may not appear except in a declaration of the form "enum identifier enum-type-specifier ;"
+  */
+ simple_typed_enum_decl
+-   : ENUM identifier enum_type_specifier ';'
++   : enum_keyword identifier enum_type_specifier ';'
+         {
+           symbol *csym;
+ 
+@@ -1232,6 +1234,17 @@ simple_typed_enum_decl
+         }
+    ;
+ 
++enum_keyword
++   : ENUM
++        {
++          /* The identifier that follows is the tag, and identifiers that
++             follow the tag are declarator names, even when typedefs of
++             those names are visible. The lexer clears the flag at '{', and
++             the action of enum_type_specifier clears it at ':'. */
++          ignoreTypedefType = 1;
++        }
++   ;
++
+ enum_comma_opt
+    : 
+      {
+@@ -1282,11 +1295,16 @@ enumerator
+    ;
+ 
+ enum_type_specifier
+-   : ':' type_specifier_list_without_struct_or_union
++   : ':'
++        {
++          /* The specifiers of the underlying type can be typedef names. */
++          ignoreTypedefType = 0;
++        }
++     type_specifier_list_without_struct_or_union
+         {
+           if (!options.std_c23)
+             werror (E_ENUM_TYPE_SPECIFIER_C23);
+-          $$ = finalizeSpec ($2);
++          $$ = finalizeSpec ($3);
+         }
+    ;
+ 
+diff --git a/support/regression/tests/enum-tag-typedef.c b/support/regression/tests/enum-tag-typedef.c
+new file mode 100644
+index 000000000..2ca1c6306
+--- /dev/null
++++ b/support/regression/tests/enum-tag-typedef.c
+@@ -0,0 +1,129 @@
++/* enum-tag-typedef.c
++   Tags and typedef names are in different name spaces. An enum tag can be
++   the name of a visible typedef, and so can an identifier that follows an
++   enum tag.
++ */
++
++#include <testfwk.h>
++
++typedef unsigned char t;
++
++/* The typedef name is the tag. */
++typedef enum foo { FOO_A, FOO_B, FOO_C } foo;
++
++/* The tag is declared before the typedef of that name. */
++enum bar { BAR_A, BAR_B };
++typedef enum bar bar;
++
++/* A typedef name in the constant expression of an enumerator. */
++typedef enum e { E_A = sizeof (t), E_B = (t)3 } e_t;
++
++#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
++typedef enum foo foo;
++typedef enum e e_t;
++
++typedef const enum e ce_t;
++typedef const enum e ce_t;
++#else
++typedef const enum e ce_t;
++#endif
++
++enum foo gf;
++enum bar gb = BAR_B;
++foo gf2;
++e_t ge = E_B;
++ce_t *pc = &ge;
++
++/* Members named like typedefs, followed by members of those types. */
++struct o { enum foo m; enum e t; enum bar e_t; t x; foo n; };
++struct o go;
++
++enum foo next (enum foo v);
++
++enum foo
++next (enum foo v)
++{
++  return (enum foo)(v + 1);
++}
++
++void
++testTag (void)
++{
++  enum foo l = FOO_B;
++  enum foo *p = &gf;
++
++  *p = next (l);
++  gf2 = gf;
++  ASSERT (gf == FOO_C);
++  ASSERT (gf2 == FOO_C);
++  ASSERT (gb == BAR_B);
++  ASSERT (*pc == 3);
++  ASSERT (sizeof (enum foo) == sizeof (foo));
++  ASSERT ((enum bar)1 == BAR_B);
++}
++
++void
++testHide (void)
++{
++  enum e t, e_t;
++  enum foo foo = FOO_C;
++
++  t = E_B;
++  e_t = E_A;
++  ASSERT (t == 3);
++  ASSERT (e_t == 1);
++  ASSERT (foo == FOO_C);
++}
++
++void
++testLocalTypedef (void)
++{
++  typedef enum e t;
++  t v = E_B;
++
++  ASSERT (v == 3);
++  ASSERT (sizeof (t) == sizeof (enum e));
++}
++
++void
++testMember (void)
++{
++  go.m = FOO_B;
++  go.t = E_B;
++  go.e_t = BAR_B;
++  go.x = 4;
++  go.n = go.m;
++  ASSERT (go.m + go.t + go.e_t + go.x + go.n == 10);
++}
++
++/* The parser reads the token after the if statement before it completes the
++   statement. */
++void
++testAfterStatement (void)
++{
++  unsigned char i = 0;
++
++  if (gb == BAR_B)
++    i = 2;
++  enum foo l = FOO_B;
++  ASSERT (i + l == 3);
++}
++
++#ifdef __SDCC
++_Pragma("std_c23")
++
++/* A typedef name as the enum type specifier. */
++typedef enum baz : t { BAZ_A = sizeof (t), BAZ_B } baz;
++enum baz : t;
++
++enum baz gz = BAZ_B;
++#endif
++
++void
++testTyped (void)
++{
++#ifdef __SDCC
++  ASSERT (gz == 2);
++  ASSERT (sizeof (enum baz) == sizeof (t));
++#endif
++}
+diff --git a/support/valdiag/tests/enum-tag-typedef.c b/support/valdiag/tests/enum-tag-typedef.c
+new file mode 100644
+index 000000000..1f0e772a9
+--- /dev/null
++++ b/support/valdiag/tests/enum-tag-typedef.c
+@@ -0,0 +1,54 @@
++/* enum-tag-typedef.c
++
++   Tags and typedef names are in different name spaces. An enum tag can be
++   the name of a visible typedef, and so can an identifier that follows an
++   enum tag. C11 allows a typedef that repeats an earlier typedef when it
++   denotes the same type.
++ */
++
++#ifdef TEST1
++typedef unsigned char t;
++typedef enum foo { A, B } foo;
++typedef enum foo foo;
++enum foo g;
++typedef enum e { C = sizeof (t), D } e_t;
++typedef enum e e_t;
++
++enum e f (void)
++{
++  enum e t = D;
++  return t;
++}
++#endif
++
++#ifdef TEST2
++enum e { A, B };
++typedef unsigned long e_t;	/* IGNORE */
++typedef enum e e_t;		/* ERROR */
++#endif
++
++/* Standards before C11 do not allow a second typedef of a name. */
++#ifdef TEST3_C99
++typedef enum e { A, B } e_t;	/* IGNORE */
++typedef enum e e_t;		/* ERROR(SDCC) */ /* IGNORE(GCC) */
++#endif
++
++/* A typedef name after the tag is a second type specifier. */
++#ifdef TEST4
++typedef unsigned char t;
++enum e { A, B };
++enum e t x;			/* ERROR */
++#endif
++
++/* A typedef name as the enum type specifier. GCC warns about an enum type
++   specifier when the standard is older than C23. */
++#ifdef TEST5
++#ifdef __SDCC
++_Pragma("std_c23")
++#endif
++typedef unsigned char t;
++typedef enum foo : t { A = sizeof (t), B } foo;	/* IGNORE(GCC) */
++enum foo : t;					/* IGNORE(GCC) */
++enum foo g;
++enum : t { C } h;				/* IGNORE(GCC) */
++#endif

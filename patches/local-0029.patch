@@ -1,0 +1,314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 25 Nov 2026 14:06:45 -0800
+Subject: [PATCH] [local #0029] Place const objects that a block declares
+ extern in code memory
+
+checkSClass gives const objects the storage class S_CODE when the
+declaration is at file scope or has static. Declarations with extern in
+a block also declare objects with static storage duration.
+allocVariables calls checkDecl for them while the symbol has the level
+of the block, so checkSClass left the storage class at S_FIXED, and
+allocGlobal then chose the default data memory of the memory model. On
+ports that place const objects in code memory, functions read the object
+from data memory:
+
+    unsigned char
+    f (void)
+    {
+      extern const unsigned char t[4];
+
+      return t[2];      /* mcs51 with --model-large: movx a,@dptr */
+    }
+
+The value was the content of data memory at the address of the object.
+It was wrong for arrays, scalars, and members of structs, and pointers
+to the object had the type of pointers to data memory. A declaration or
+a definition of the object at file scope in the same file did not change
+the result. Objects that a block declares with extern and __code were
+read from code memory.
+
+checkSClass now also tests for extern in the two conditions that test
+for file scope or static. It gives S_CODE to const objects that a block
+declares with extern. For objects that a block declares with extern and
+__code and without const, it reports warning 356 (object in read-only
+code space should be const), as it does at file scope.
+
+Adds tests/block-extern-const.c and valdiag/tests/block-extern-const.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCsymt.c                                |   4 +-
+ support/regression/tests/block-extern-const.c | 198 ++++++++++++++++++
+ support/valdiag/tests/block-extern-const.c    |  35 ++++
+ 3 files changed, 235 insertions(+), 2 deletions(-)
+ create mode 100644 support/regression/tests/block-extern-const.c
+ create mode 100644 support/valdiag/tests/block-extern-const.c
+
+diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
+index 53f5e8e27..1b9ff23db 100644
+--- a/src/SDCCsymt.c
++++ b/src/SDCCsymt.c
+@@ -2439,7 +2439,7 @@ checkSClass (symbol *sym, bool isProto)
+ 
+   /* global variables declared const put into code */
+   /* if no other storage class specified */
+-  if ((sym->level == 0 || SPEC_STAT(sym->etype)) && SPEC_SCLS (sym->etype) == S_FIXED && !IS_FUNC (sym->type))
++  if ((sym->level == 0 || SPEC_STAT(sym->etype) || SPEC_EXTR (sym->etype)) && SPEC_SCLS (sym->etype) == S_FIXED && !IS_FUNC (sym->type))
+     {
+       /* find the first non-array link */
+       sym_link *t = sym->type;
+@@ -2453,7 +2453,7 @@ checkSClass (symbol *sym, bool isProto)
+     }
+ 
+   /* global variable in read-only code space should be a constant */
+-  if ((sym->level == 0 || SPEC_STAT(sym->etype)) && SPEC_SCLS (sym->etype) == S_CODE && port->mem.code_ro)
++  if ((sym->level == 0 || SPEC_STAT(sym->etype) || SPEC_EXTR (sym->etype)) && SPEC_SCLS (sym->etype) == S_CODE && port->mem.code_ro)
+     {
+       /* find the first non-array link */
+       sym_link *t = sym->type;
+diff --git a/support/regression/tests/block-extern-const.c b/support/regression/tests/block-extern-const.c
+new file mode 100644
+index 000000000..225df032c
+--- /dev/null
++++ b/support/regression/tests/block-extern-const.c
+@@ -0,0 +1,198 @@
++/* block-extern-const.c
++   Const objects that a block declares with extern were read from the
++   default data memory of the memory model. For ports that place const
++   objects in code memory, such as mcs51, the value was the content of data
++   memory at the address of the object.
++ */
++
++#include <testfwk.h>
++
++#include <stdint.h>
++
++struct pair
++{
++  uint8_t a;
++  uint8_t b;
++};
++
++/* Defined before the functions that declare it in a block. */
++const uint8_t early[4] = {0xa1, 0xa2, 0xa3, 0xa4};
++
++/* Declared at file scope before the functions and defined after them. */
++extern const uint8_t declared[4];
++
++static uint8_t
++constantIndex (void)
++{
++  extern const uint8_t table[4];
++
++  return table[2];
++}
++
++static uint8_t
++variableIndex (uint8_t i)
++{
++  extern const uint8_t table[4];
++
++  return table[i];
++}
++
++static uint8_t
++byteObject (void)
++{
++  extern const uint8_t single;
++
++  return single;
++}
++
++static uint16_t
++wordObject (void)
++{
++  extern const uint16_t wide;
++
++  return wide;
++}
++
++static const uint8_t *
++arrayAsPointer (void)
++{
++  extern const uint8_t table[4];
++
++  return table;
++}
++
++static const uint8_t *
++elementAddress (void)
++{
++  extern const uint8_t table[4];
++
++  return &table[1];
++}
++
++static uint8_t
++second (const uint8_t *p)
++{
++  return p[1];
++}
++
++static uint8_t
++arrayAsArgument (void)
++{
++  extern const uint8_t table[4];
++
++  return second (table);
++}
++
++static uint8_t
++structMember (void)
++{
++  extern const struct pair record;
++
++  return record.b;
++}
++
++static uint8_t
++constPointers (void)
++{
++  extern const uint8_t *const names[2];
++
++  return names[1][1];
++}
++
++static uint8_t
++definedBefore (void)
++{
++  extern const uint8_t early[4];
++
++  return early[1];
++}
++
++static uint8_t
++declaredBefore (uint8_t i)
++{
++  extern const uint8_t declared[4];
++
++  return declared[i];
++}
++
++static uint8_t
++innerBlock (void)
++{
++  uint8_t table = 1;
++
++  {
++    extern const uint8_t table[4];
++
++    return table[3];
++  }
++}
++
++static uint8_t
++declaredTwice (void)
++{
++  extern const uint8_t table[4];
++  uint8_t sum;
++
++  sum = table[0];
++  extern const uint8_t table[4];
++  sum += table[1];
++
++  return sum;
++}
++
++/* Objects that are not const stay in data memory. */
++static void
++storeVariable (void)
++{
++  extern uint8_t variable;
++
++  variable = 0x5a;
++}
++
++static void
++storeCursor (void)
++{
++  extern const uint8_t table[4];
++  extern const uint8_t *cursor;
++
++  cursor = table + 3;
++}
++
++const uint8_t table[4] = {0x11, 0x22, 0x33, 0x44};
++const uint8_t declared[4] = {0x51, 0x52, 0x53, 0x54};
++const uint8_t single = 0x5b;
++const uint16_t wide = 0x1234;
++const struct pair record = {0x61, 0x62};
++static const uint8_t name0[2] = {0x71, 0x72};
++static const uint8_t name1[2] = {0x81, 0x82};
++const uint8_t *const names[2] = {name0, name1};
++uint8_t variable;
++const uint8_t *cursor;
++
++void
++testConst (void)
++{
++  ASSERT (constantIndex () == 0x33);
++  ASSERT (variableIndex (1) == 0x22);
++  ASSERT (byteObject () == 0x5b);
++  ASSERT (wordObject () == 0x1234);
++  ASSERT (arrayAsPointer ()[3] == 0x44);
++  ASSERT (*elementAddress () == 0x22);
++  ASSERT (arrayAsArgument () == 0x22);
++  ASSERT (structMember () == 0x62);
++  ASSERT (constPointers () == 0x82);
++  ASSERT (definedBefore () == 0xa2);
++  ASSERT (declaredBefore (2) == 0x53);
++  ASSERT (innerBlock () == 0x44);
++  ASSERT (declaredTwice () == 0x33);
++}
++
++void
++testNotConst (void)
++{
++  storeVariable ();
++  ASSERT (variable == 0x5a);
++
++  storeCursor ();
++  ASSERT (*cursor == 0x44);
++}
+diff --git a/support/valdiag/tests/block-extern-const.c b/support/valdiag/tests/block-extern-const.c
+new file mode 100644
+index 000000000..c196a8029
+--- /dev/null
++++ b/support/valdiag/tests/block-extern-const.c
+@@ -0,0 +1,35 @@
++/* block-extern-const.c
++
++   Declarations with extern in a block declare objects with static storage
++   duration, as declarations at file scope do. The warning for objects in
++   read-only code memory that are not const applies to both.
++ */
++
++unsigned char f (void);
++
++#ifdef TEST1
++#ifdef __SDCC_mcs51
++extern __code unsigned char atFileScope[4]; /* WARNING(SDCC_mcs51) */
++
++unsigned char
++f (void)
++{
++  extern __code unsigned char inBlock[4]; /* WARNING(SDCC_mcs51) */
++
++  return atFileScope[1] + inBlock[2];
++}
++#endif
++#endif
++
++/* Const objects do not get the warning. */
++#ifdef TEST2
++extern const unsigned char atFileScope[4];
++
++unsigned char
++f (void)
++{
++  extern const unsigned char inBlock[4];
++
++  return atFileScope[1] + inBlock[2];
++}
++#endif

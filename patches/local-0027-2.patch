@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 25 Nov 2026 13:23:17 -0800
+Subject: [PATCH] [local #0027] sdld: count space left empty before absolute
+ areas in the size checks
+
+For the 8051 targets, sdld places a part of a relocatable area that
+does not fit before addresses in use, such as an absolute area, after
+those addresses. The space before them stays empty, because sdld places
+each of the areas that follow after the one before it. summary2()
+compared only the sum of the sizes of the areas with the value of
+--code-size or --xram-size, so sdld returned exit status 0 without a
+message for a link whose code ended above the given size.
+
+lnkarea2() now records the address range from the start of the
+placement of each relocatable area of code or xdata to the end of the
+area. When all areas have their addresses, it counts the unused
+addresses of these ranges. An area with a base address can be placed in
+space that an earlier area left empty, so the count is not made during
+the placement. summary2() adds the count to the size that it compares
+and to the Size column of the .mem file. The space before an area with
+a base address is not in a range.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ sdas/linksrc/aslink.h |  6 +++++
+ sdas/linksrc/lkarea.c | 51 +++++++++++++++++++++++++++++++++++++++++++
+ sdas/linksrc/lkdata.c |  6 +++++
+ sdas/linksrc/lkmem.c  | 10 +++++----
+ 4 files changed, 69 insertions(+), 4 deletions(-)
+
+diff --git a/sdas/linksrc/aslink.h b/sdas/linksrc/aslink.h
+index ff404585f..db5bbcbb4 100644
+--- a/sdas/linksrc/aslink.h
++++ b/sdas/linksrc/aslink.h
+@@ -1180,6 +1180,12 @@ extern char *optsdcc_module;
+ /* sdld 8015 specific */
+ extern  char    idatamap[256];  /*      ' ' means unused
+                                  */
++extern  a_uint  code_gap;       /*      code memory that areas left empty
++                                 *      before addresses in use
++                                 */
++extern  a_uint  xram_gap;       /*      external ram that areas left empty
++                                 *      before addresses in use
++                                 */
+ /* end sdld 8051 specific */
+ /* end sdld specific */
+ 
+diff --git a/sdas/linksrc/lkarea.c b/sdas/linksrc/lkarea.c
+index cfda72792..38e88fcdb 100644
+--- a/sdas/linksrc/lkarea.c
++++ b/sdas/linksrc/lkarea.c
+@@ -722,6 +722,22 @@ a_uint allocate_space(a_uint start, a_uint size, char *id, unsigned long *map,
+ 	}
+         return start;
+ }
++
++/* Allocates the unused addresses from start to end - 1 and returns their number */
++static
++a_uint fill_empty_space(a_uint start, a_uint end, unsigned long *map, unsigned int map_size)
++{
++        a_uint n = 0;
++        map_size /= sizeof(*map); /* Convert from bytes to number of elements */
++
++        for (; start < end && (start >> 5) < map_size; start++) {
++                if (!(map[start >> 5] & (1UL << (start & 0x1F)))) {
++                        map[start >> 5] |= 1UL << (start & 0x1F);
++                        n++;
++		}
++	}
++        return n;
++}
+ /* end sdld specific */
+ 
+ /*)Function	void	lnksect(tap)
+@@ -910,11 +926,23 @@ struct area *dseg_ap = NULL;
+ a_uint dram_start = 0;
+ a_uint iram_start = 0;
+ 
++/*The addresses from the start of the placement of a relocatable area in code
++or xdata to the end of the area*/
++struct range
++{
++        struct range *next;
++        int locIndex;
++        a_uint start;
++        a_uint end;
++};
++
+ /*Modified version of the functions for packing variables in internal data memory*/
+ void lnkarea2 (void)
+ {
+         a_uint rloc[4]={0, 0, 0, 0};
+         a_uint gs_size = 0;
++        a_uint addr;
++        struct range *ranges = NULL, *rp;
+         int  locIndex;
+ 	char temp[NCPS+2];
+ 	struct sym *sp;
+@@ -1022,7 +1050,17 @@ void lnkarea2 (void)
+ 				ap->a_bset = 1;
+ 			}
+ 
++                        addr = ap->a_addr;
+                         rloc[locIndex] = lnksect2(ap, locIndex);
++                        if ((locIndex == 1 || locIndex == 2) && rloc[locIndex] > addr)
++                        {
++                                rp = (struct range *) new (sizeof(struct range));
++                                rp->next = ranges;
++                                rp->locIndex = locIndex;
++                                rp->start = addr;
++                                rp->end = rloc[locIndex];
++                                ranges = rp;
++			}
+ 		}
+ 
+                 if (!strcmp(ap->a_id, "BSEG_BYTES") && (ap->a_axp->a_addr >= 0x20))
+@@ -1057,6 +1095,19 @@ void lnkarea2 (void)
+ 		ap = ap->a_ap;
+ 	}
+ 
++        /*When a part of an area does not fit before addresses in use, the
++        space before them stays empty, because the areas that follow are
++        placed after that area. Count this space. An area with a base address
++        can be placed in it, so the count is made after each area has its
++        address.*/
++        for (rp = ranges; rp; rp = rp->next)
++        {
++                if (rp->locIndex == 1)
++                        code_gap += fill_empty_space(rp->start, rp->end, codemap8051, sizeof (codemap8051));
++                else
++                        xram_gap += fill_empty_space(rp->start, rp->end, xdatamap, sizeof (xdatamap));
++	}
++
+         /*Compute the size of DSEG*/
+         if(dseg_ap!=NULL)
+         {
+diff --git a/sdas/linksrc/lkdata.c b/sdas/linksrc/lkdata.c
+index 4372409b0..7690332bc 100644
+--- a/sdas/linksrc/lkdata.c
++++ b/sdas/linksrc/lkdata.c
+@@ -608,6 +608,12 @@ struct	lbfile	*lbfhead;	/*	pointer to the first
+ 				 */
+ /* sdld 8051 specific */
+ char idatamap[256];
++a_uint  code_gap;       /*      code memory that areas left empty
++                         *      before addresses in use
++                         */
++a_uint  xram_gap;       /*      external ram that areas left empty
++                         *      before addresses in use
++                         */
+ /* end sdld 8051 specific */
+ 
+ /*
+diff --git a/sdas/linksrc/lkmem.c b/sdas/linksrc/lkmem.c
+index 5d0e0e01a..bee88eaea 100644
+--- a/sdas/linksrc/lkmem.c
++++ b/sdas/linksrc/lkmem.c
+@@ -677,7 +677,9 @@ int summary2(struct area * areap)
+         sprintf(start, "0x%04lx", XRam.Start);
+         sprintf(end,  "0x%04lx", XRam.End-1);
+     }
+-    sprintf(size, "%5lu", XRam.Size);
++    /*The sizes of XRam and Rom include the memory that areas left empty
++    before addresses in use, because other areas are not placed there*/
++    sprintf(size, "%5lu", XRam.Size+xram_gap);
+     sprintf(max, "%5lu", xram_size<0?XRam.Max:xram_size);
+     fprintf(of, format, XRam.Name, start, end, size, max);
+ 
+@@ -692,19 +694,19 @@ int summary2(struct area * areap)
+         sprintf(start, "0x%04lx", Rom.Start);
+         sprintf(end,  "0x%04lx", Rom.End-1);
+     }
+-    sprintf(size, "%5lu", Rom.Size);
++    sprintf(size, "%5lu", Rom.Size+code_gap);
+     sprintf(max, "%5lu", code_size<0?Rom.Max:code_size);
+     fprintf(of, format, Rom.Name, start, end, size, max);
+ 
+     /*Report any excess:*/
+     if( ((XRam.End) > XRam.Max) ||
+-        ((((int)XRam.Size+(int)Paged.Size)>xram_size)&&(xram_size>=0)) )
++        ((((int)XRam.Size+(int)xram_gap+(int)Paged.Size)>xram_size)&&(xram_size>=0)) )
+     {
+         sprintf(buff, "Insufficient EXTERNAL RAM memory.\n");
+         REPORT_ERROR(buff, 1);
+     }
+     if( ((Rom.End) > Rom.Max) ||
+-        (((int)Rom.Size>code_size)&&(code_size>=0)) )
++        (((int)(Rom.Size+code_gap)>code_size)&&(code_size>=0)) )
+     {
+         sprintf(buff, "Insufficient ROM/EPROM/FLASH memory.\n");
+         REPORT_ERROR(buff, 1);

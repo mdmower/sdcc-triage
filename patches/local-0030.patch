@@ -1,0 +1,623 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 25 Nov 2026 18:40:51 -0800
+Subject: [PATCH] [local #0030] Use one symbol for an object that a block
+ declares extern
+
+Each declaration of an object with extern in a block got a symbol of its
+own, also when the file declared the object at file scope or an
+enclosing block declared it. resolveSymbols() replaced each identifier
+by the symbol of the declaration that is visible where the identifier
+is used, so one function could access an object through two symbols.
+The operands of the intermediate code then had different keys, and the
+optimizer treated them as different objects.
+
+    int counter;
+
+    int f (void)
+    {
+      counter = 5;
+      {
+        extern int counter;
+        counter++;
+      }
+      return counter;
+    }
+
+f() returned 5. Common subexpression elimination kept the value 5 for
+the symbol of the declaration at file scope after the store through the
+symbol of the block declaration. Other functions lost a store, or
+evaluated a condition with the value from before a store.
+
+resolveSymbols() now replaces the symbol of such a block declaration by
+the symbol that the new function findSymWithLinkage() returns. That is
+the symbol of the declaration at file scope, or the symbol of the first
+declaration with extern in a block of the function when the file does
+not declare the object before the function. Block declarations of
+functions keep their symbols. When resolveSymbols() is called again for
+a tree, it does not search for the symbol of a block declaration with
+its level and block, because those are the level and block of the
+declaration and the search can find another symbol.
+
+Expressions in the block now have the type and the storage class of
+that first declaration. A block declaration that leaves out the address
+space of the declaration at file scope accesses the object in that
+address space. An array that the block declares without a length has
+the length of the first declaration, and sizeof does not get error 176
+for it. In the other direction, addSymChain() copies the array length
+of the block declaration to a first declaration that does not have one,
+so that sizeof is accepted as before in
+
+    extern int a[];
+
+    int g (void)
+    {
+      extern int a[3];
+      return sizeof (a);
+    }
+
+The length stays in the type after the block.
+
+The symbol of a block declaration that expressions use through another
+symbol counts as referenced, so the declaration does not get warning 85.
+
+Adds tests/block-extern.c to the regression suite and to valdiag.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCast.c                           |  17 +-
+ src/SDCCsymt.c                          |  41 ++-
+ src/SDCCsymt.h                          |   3 +
+ support/regression/tests/block-extern.c | 379 ++++++++++++++++++++++++
+ support/valdiag/tests/block-extern.c    |  48 +++
+ 5 files changed, 486 insertions(+), 2 deletions(-)
+ create mode 100644 support/regression/tests/block-extern.c
+ create mode 100644 support/valdiag/tests/block-extern.c
+
+diff --git a/src/SDCCast.c b/src/SDCCast.c
+index 06101b96a..873ab8aac 100644
+--- a/src/SDCCast.c
++++ b/src/SDCCast.c
+@@ -707,7 +707,22 @@ resolveSymbols (ast *tree)
+   /* do only for leafs */
+   if (IS_AST_VALUE (tree) && tree->opval.val->sym && !tree->opval.val->sym->implicit)
+     {
+-      symbol *csym = findSymWithLevel (SymbolTab, tree->opval.val->sym);
++      symbol *csym = tree->opval.val->sym;
++
++      /* The symbol of an object that a block declares extern is here from an earlier
++         call. It has the level and block of its declaration, and a search with those
++         can find another symbol. */
++      if (!IS_BLOCK_EXTERN (csym))
++        csym = findSymWithLevel (SymbolTab, csym);
++
++      /* The declarations of an object with extern in blocks and its declaration at file
++         scope declare one object. All expressions of a function use one symbol for it,
++         because the optimizer treats operands with different symbols as different objects. */
++      if (csym && IS_BLOCK_EXTERN (csym))
++        {
++          csym->isref = 1;
++          csym = findSymWithLinkage (csym);
++        }
+ 
+       /* if found in the symbol table & they are not the same */
+       if (csym && tree->opval.val->sym != csym)
+diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
+index 1b9ff23db..90cb521e3 100644
+--- a/src/SDCCsymt.c
++++ b/src/SDCCsymt.c
+@@ -336,6 +336,33 @@ findSymWithBlock (bucket ** stab, symbol * sym, int block, long level)
+   return (bp ? bp->sym : (void *) NULL);
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* findSymWithLinkage - finds the symbol that expressions use for  */
++/*                      an object that a block declares extern     */
++/*-----------------------------------------------------------------*/
++symbol *
++findSymWithLinkage (symbol *sym)
++{
++  bucket *bp;
++
++  /* The symbol of the declaration at file scope, otherwise the symbol of the first
++     declaration in a block of the function. addSym() adds symbols at the head of the
++     list, so the last match is the first declaration. */
++  for (bp = SymbolTab[hashKey (sym->name)]; bp; bp = bp->next)
++    {
++      symbol *csym = bp->sym;
++
++      if (strcmp (bp->name, sym->name) != 0 || IS_FUNC (csym->type))
++        continue;
++      if (bp->level && IS_EXTERN (csym->etype))
++        sym = csym;
++      else if (!bp->level && !IS_TYPEDEF (csym->etype) && !IS_LITERAL (csym->etype))
++        return csym;
++    }
++
++  return sym;
++}
++
+ /*------------------------------------------------------------------*/
+ /* newSymbol () - returns a new pointer to a symbol                 */
+ /*------------------------------------------------------------------*/
+@@ -1611,7 +1638,19 @@ addSymChain (symbol **symHead)
+               werrorfl (csym->fileDef, csym->lineDef, E_PREVIOUS_DEF);
+             }
+           else // No previous declaration at file-scope.
+-            addSym (SymbolTabE, sym, sym->name, sym->level, sym->block, false);
++            {
++              addSym (SymbolTabE, sym, sym->name, sym->level, sym->block, false);
++
++              /* Expressions in the scope of this declaration use the symbol of an earlier
++                 declaration of the object, which gets the array length from this one. */
++              csym = findSymWithLinkage (sym);
++              if (IS_ARRAY (csym->type) && IS_ARRAY (sym->type) &&
++                DCL_ARRAY_LENGTH_TYPE (csym->type) == ARRAY_LENGTH_UNKNOWN && DCL_ARRAY_LENGTH_TYPE (sym->type) == ARRAY_LENGTH_KNOWN_CONST)
++                {
++                  DCL_ELEM (csym->type) = DCL_ELEM (sym->type);
++                  DCL_ARRAY_LENGTH_TYPE (csym->type) = ARRAY_LENGTH_KNOWN_CONST;
++                }
++            }
+           sym->level = saveLevel;
+         }
+       else if (!sym->level) // File-scope object. Check if it was declared at block scope before.
+diff --git a/src/SDCCsymt.h b/src/SDCCsymt.h
+index 3f35ec74c..43e1d543f 100644
+--- a/src/SDCCsymt.h
++++ b/src/SDCCsymt.h
+@@ -646,6 +646,8 @@ extern sym_link *validateLink (sym_link * l,
+ 
+ /* symbol check macros */
+ #define IS_AUTO(x)       (x->level && !IS_STATIC(x->etype) && !IS_EXTERN(x->etype))
++/* an object that a block declares extern */
++#define IS_BLOCK_EXTERN(x) (x->level && IS_EXTERN(x->etype) && !IS_FUNC(x->type))
+ 
+ /* forward declaration for the global vars */
+ extern bucket *SymbolTab[];
+@@ -791,6 +793,7 @@ void deleteSym (bucket **, void *sym, const char *sname);
+ void *findSym (bucket **, void *sym, const char *sname);
+ void *findSymWithLevel (bucket **, struct symbol *sym);
+ void *findSymWithBlock (bucket **, struct symbol *sym, int, long);
++symbol *findSymWithLinkage (symbol *sym);
+ void changePointer (sym_link * p);
+ void checkTypeSanity (sym_link * etype, const char *name);
+ void checkQualifiers (symbol *sym, sym_link *type, bool check_vla_unspec, bool decay);
+diff --git a/support/regression/tests/block-extern.c b/support/regression/tests/block-extern.c
+new file mode 100644
+index 000000000..4dfd56105
+--- /dev/null
++++ b/support/regression/tests/block-extern.c
+@@ -0,0 +1,379 @@
++/* block-extern.c
++   Objects that a block declares with extern got a symbol for each
++   declaration. In a function that accessed an object through two
++   declarations, a store through one of them did not replace the value that
++   the optimizer kept for the other one, and later reads got that value.
++ */
++
++#include <testfwk.h>
++
++#include <stdint.h>
++
++struct pair
++{
++  uint8_t a;
++  uint8_t b;
++};
++
++/* The functions of this part come before the declarations at file scope. */
++
++static uint8_t
++bodyAndNested (void)
++{
++  extern uint8_t late;
++
++  late = 5;
++  {
++    extern uint8_t late;
++
++    late++;
++  }
++
++  return late;
++}
++
++static uint8_t
++siblingBlocks (void)
++{
++  {
++    extern uint8_t late;
++
++    late = 5;
++  }
++  {
++    extern uint8_t late;
++
++    late++;
++  }
++  {
++    extern uint8_t late;
++
++    return late;
++  }
++}
++
++static uint8_t
++nestedTwice (void)
++{
++  extern uint8_t late;
++  uint8_t a = late;
++
++  {
++    extern uint8_t late;
++
++    late = 0x40;
++    {
++      extern uint8_t late;
++
++      late |= 0x08;
++    }
++  }
++
++  return a + late;
++}
++
++static uint8_t
++loopBody (void)
++{
++  extern uint8_t late;
++  uint8_t k;
++
++  late = 0;
++  for (k = 0; k < 4; k++)
++    {
++      extern uint8_t late;
++
++      late++;
++    }
++  late += 0x10;
++
++  return late;
++}
++
++/* A local variable has the name of the object. */
++static uint8_t
++localName (void)
++{
++  uint8_t late = 3;
++  uint8_t n = 0;
++
++  {
++    extern uint8_t late;
++
++    for (late = 0; late < 2; late++)
++      n++;
++  }
++
++  return late + n;
++}
++
++static inline void
++incrementLate (void)
++{
++  extern uint8_t late;
++
++  late++;
++}
++
++static uint8_t
++inlinedLate (void)
++{
++  extern uint8_t late;
++
++  late = 5;
++  incrementLate ();
++
++  return late;
++}
++
++/* The declaration in the nested block gives the length of the array. */
++static uint8_t
++arrayLength (void)
++{
++  extern uint8_t bytes[];
++
++  bytes[1] = 5;
++  {
++    extern uint8_t bytes[3];
++
++    bytes[1]++;
++    bytes[2] = sizeof (bytes);
++  }
++
++  return bytes[1] + bytes[2];
++}
++
++uint8_t late;
++uint8_t bytes[3];
++
++/* The functions of this part come after the declarations at file scope. */
++
++uint8_t early;
++int word;
++static uint8_t internal;
++extern uint8_t elsewhere;
++extern uint8_t unsized[];
++struct pair record;
++uint8_t table[4];
++
++static uint8_t
++readStoreRead (void)
++{
++  uint8_t a = early;
++
++  {
++    extern uint8_t early;
++
++    early = 0x40;
++  }
++
++  return a + early;
++}
++
++static void
++loopCount (void)
++{
++  uint8_t k;
++
++  early = 0;
++  for (k = 0; k < 4; k++)
++    {
++      extern uint8_t early;
++
++      early++;
++    }
++  early += 0x10;
++}
++
++static uint8_t
++condition (void)
++{
++  early = 0;
++  {
++    extern uint8_t early;
++
++    early = 1;
++  }
++  if (early)
++    return 0xaa;
++
++  return 0x55;
++}
++
++static int
++wordObject (void)
++{
++  int a = word;
++
++  {
++    extern int word;
++
++    word = a + 10;
++  }
++
++  return word;
++}
++
++static uint8_t
++internalLinkage (void)
++{
++  internal = 5;
++  {
++    extern uint8_t internal;
++
++    internal++;
++  }
++
++  return internal;
++}
++
++static uint8_t
++declaredExtern (void)
++{
++  elsewhere = 5;
++  {
++    extern uint8_t elsewhere;
++
++    elsewhere++;
++  }
++
++  return elsewhere;
++}
++
++static uint8_t
++hiddenByLocal (void)
++{
++  uint8_t r;
++
++  early = 3;
++  {
++    uint8_t early = 0x10;
++
++    {
++      extern uint8_t early;
++
++      early += 4;
++    }
++    r = early;
++  }
++
++  return r + early;
++}
++
++static uint8_t
++forStatement (void)
++{
++  uint8_t n = 0;
++
++  early = 0x80;
++  {
++    extern uint8_t early;
++
++    for (early = 0; early < 3; early++)
++      n += 2;
++  }
++
++  return n + early;
++}
++
++static uint8_t
++throughPointer (void)
++{
++  uint8_t *p;
++
++  {
++    extern uint8_t early;
++
++    p = &early;
++  }
++  early = 1;
++  *p += 4;
++
++  return early;
++}
++
++static inline void
++incrementEarly (void)
++{
++  extern uint8_t early;
++
++  early++;
++}
++
++static uint8_t
++inlinedEarly (void)
++{
++  early = 5;
++  incrementEarly ();
++
++  return early;
++}
++
++static uint8_t
++members (void)
++{
++  record.b = 5;
++  table[1] = 7;
++  {
++    extern struct pair record;
++    extern uint8_t table[4];
++
++    record.b++;
++    table[1]++;
++  }
++
++  return record.b + table[1];
++}
++
++/* The declaration at file scope does not give the length of the array. */
++static uint8_t
++completed (void)
++{
++  unsized[0] = 1;
++  {
++    extern uint8_t unsized[2];
++
++    unsized[0]++;
++    unsized[1] = sizeof (unsized);
++  }
++
++  return unsized[0] + unsized[1];
++}
++
++uint8_t elsewhere;
++uint8_t unsized[2];
++
++void
++testBlocks (void)
++{
++  ASSERT (bodyAndNested () == 6);
++  ASSERT (siblingBlocks () == 6);
++  late = 2;
++  ASSERT (nestedTwice () == 0x4a);
++  ASSERT (loopBody () == 0x14);
++  ASSERT (localName () == 5);
++  ASSERT (late == 2);
++  ASSERT (inlinedLate () == 6);
++  ASSERT (arrayLength () == 9);
++}
++
++void
++testFileScope (void)
++{
++  early = 2;
++  ASSERT (readStoreRead () == 0x42);
++  loopCount ();
++  ASSERT (early == 0x14);
++  ASSERT (condition () == 0xaa);
++  word = 100;
++  ASSERT (wordObject () == 110);
++  ASSERT (internalLinkage () == 6);
++  ASSERT (declaredExtern () == 6);
++  ASSERT (hiddenByLocal () == 0x17);
++  ASSERT (early == 7);
++  ASSERT (forStatement () == 9);
++  ASSERT (throughPointer () == 5);
++  ASSERT (inlinedEarly () == 6);
++  ASSERT (members () == 14);
++  ASSERT (completed () == 4);
++}
+diff --git a/support/valdiag/tests/block-extern.c b/support/valdiag/tests/block-extern.c
+new file mode 100644
+index 000000000..579b14ac0
+--- /dev/null
++++ b/support/valdiag/tests/block-extern.c
+@@ -0,0 +1,48 @@
++/* block-extern.c
++
++   A declaration with extern in a block declares the object of the
++   declaration at file scope. The array has the length of the declaration at
++   file scope in the block too, and the warning for a variable without a
++   reference is for block declarations that the function does not use.
++ */
++
++#ifdef TEST1
++unsigned char table[4];
++
++unsigned char
++f (void)
++{
++  extern unsigned char table[];
++
++  return sizeof (table);
++}
++#endif
++
++#ifdef TEST2
++unsigned char counter;
++
++unsigned char
++f (void)
++{
++  counter = 5;
++  {
++    extern unsigned char counter;
++
++    counter++;
++  }
++
++  return counter;
++}
++#endif
++
++#ifdef TEST3
++unsigned char counter;
++
++unsigned char
++f (void)
++{
++  extern unsigned char counter;
++
++  return 1; /* WARNING(SDCC) */
++}
++#endif
