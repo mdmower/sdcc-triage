@@ -1,0 +1,83 @@
+# name	commit	state	subject
+bugs-2639.patch	158f295709b6e3036e0a7f250f1e8ef7b2c240b7	series	[bugs #2639] Do not convert an argument whose expression has an error
+bugs-2672.patch	2a2f34c865e4373c0fda8b19f16dd443fe258611	series	[bugs #2672] mcs51 peephole: keep the last entries of a jump table
+bugs-2691.patch	0976a039937dbcd69ef48b16d2fde4ff4feee19e	series	[bugs #2691] The address of an element of a nested array of pointers is a pointer to the element
+bugs-2893.patch	62396120cea30acedec9f6b966098a4297a4bb29	series	[bugs #2893] Warn about an empty translation unit only when it is empty
+bugs-2948.patch	f15e6dc461a7a45f6356c9c47da74cdd52400881	series	[bugs #2948] Initialize an anonymous struct or union through braces of its own
+bugs-2970.patch	e7bdf8554bdb16d18ba6d482acca5ce8d14faba6	series	[bugs #2970] sdas: open the .lst, .rel, and .sym files in binary mode again
+bugs-2997.patch	f22dd19291405a74d2880aa77d82beedcd501ad0	series	[bugs #2997] Keep the return value of an inlined __critical function
+bugs-3121.patch	dae558d4f8a2fb26f4e04258ab66f37f1c3a7315	series	[bugs #3121] Honor designators anywhere in the initializer list of an object initialized by code
+bugs-3153.patch	899d184994ba698d595ddaa555cb60d42a7cd3fb	series	[bugs #3153] sdld: accept the line symbols of --debug from more than one module
+bugs-3286.patch	01b589ac50b2d706f093a5e7dcb9bcc5631c7f4b	series	[bugs #3286] mcs51: do not give a cast result the registers of a spilt operand
+bugs-3357.patch	446470edee5847243e54ff58153378f75e64032e	series	[bugs #3357] Keep FUNC_HASBODY for a function that is declared again
+bugs-3363.patch	3f3b7f17c4265e46a66f5fbd5a1e80b4e10a5ca9	series	[bugs #3363] Re-enable the _BitInt(33) case of bitintvararg for mcs51
+bugs-3393.patch	413edbc92d63322c4d3a182c871912df0526fabb	series	[bugs #3393] Emit a designated union alternative that follows a nested anonymous union
+bugs-3395.patch	cadb4a71b3d5f61c08672f795ff871f74849eebc	series	[bugs #3395] Re-enable gte_pr30185 for mcs51 with --stack-auto
+bugs-3563.patch	ce7d3789118b61f0f0a6f0a0dfc12e87104e5979	series	[bugs #3563] mcs51: do not overlay stack variables that are live at the same time
+bugs-3645.patch	7c64caf187c582b7b3095a7e2dbbda268239e345	series	[bugs #3645] Do not take a code-memory array for a string literal initializer
+bugs-3674.patch	fee0533e954931744e032b49af58d70ac7f3aaf7	series	[bugs #3674] Do not promote an explicitly cast variable argument that is not a variable
+bugs-3701.patch	88ba94d09d23ebdd8fb8fca1ddb30c9a672d0f1c	series	[bugs #3701] Accept a second declaration of an identifier with linkage in a block
+bugs-3703.patch	82119c410fe691deeb2a9b44a8d60df28469ffb1	series	[bugs #3703] sdas: reserve relocation buffer space for ACALL and AJMP to an absolute address
+bugs-3715-1.patch	a83913e654d84a97758fc58ef8e37b677b399171	series	[bugs #3715] sdcpp: answer __has_attribute and __has_c_attribute without identifier trees
+bugs-3715-2.patch	4c0cc6f752fba907eb7c62a6b1f655fa6111e243	series	[bugs #3715] sdcpp: answer __has_builtin without the compiler's symbol table
+bugs-3716.patch	ed57ab1a8a69e0a0cc6c43e1bae73860df99456f	series	[bugs #3716] mcs51: load the accumulator with 'mov a', not 'mov acc'
+bugs-3727.patch	78bab29a0add60404cc08f0c68cfba042ac32786	series	[bugs #3727] Propagate kills through non-dominating predecessors in the data flow
+bugs-3836.patch	f55ac86df12bfeab109aa84e1b6967f7ff7dfd59	series	[bugs #3836] Use the generic pointer as the common type of a generic and a specific pointer
+bugs-3843-1.patch	683a6ab7849387bcfe27df37d6cdf6a255ea1190	series	[bugs #3843] mcs51: count the size of an instruction that a comment follows directly
+bugs-3843-2.patch	2d3d55693b08944e0627bd9c50a593a6cb247c88	series	[bugs #3843] Limit the distance from a jump table back to a case label before it
+bugs-3847.patch	bed33e0e216f8b3acde16a8605ae35f0d1d47ee4	series	[bugs #3847] Return the struct value of a call from the call's result object
+bugs-3849.patch	e51370b7f18ad934296448872d98adb6038fa70d	series	[bugs #3849] Return a struct value that is not a variable through a temporary object
+bugs-3875.patch	d27cb2ab49734456a4b6efa31e6dde82d7bb2175	series	[bugs #3875] Re-enable the bug-3873 test for mcs51
+bugs-3885.patch	866f86397160216236a0c558cd22c0b3ebe1c278	series	[bugs #3885] mcs51: keep the stack balanced when pushing a struct through a busy pointer register
+bugs-3903.patch	6202a7eb1857faab8fb99af36cb0dcffc4fe4938	series	[bugs #3903] mcs51: compare addresses of banked functions without an internal error
+bugs-3971.patch	789197004f1f4981a417d7827732bb7e91bee08c	series	[bugs #3971] Fix crash on a string literal plus an offset in a static initializer
+bugs-3973.patch	ef32e08a7050bbc4c144658ef86ba5684043bfed	series	[bugs #3973] Initialize an integer with the label of a string literal
+bugs-3979.patch	82e4a19c622dba5d1ddaf28e422d1fa93faa61a2	series	[bugs #3979] Initialize every designated member of an anonymous struct in a union
+bugs-3986.patch	f955bae8b9ad37f7d01b4a986ef980754f154ce4	series	[bugs #3986] Do not cast literal operands to char before a constant is folded
+bugs-3992.patch	d2bf54ae80de397e495a926ab309c88ef0c77ec0	series	[bugs #3992] Limit the scope exemption of bug #3289 to enumeration constants
+bugs-4054.patch	36fc24b4168b9e5dd8f9661ce3023e8230eb2d15	series	[bugs #4054] Do not read through the pointer for a struct value
+bugs-4070.patch	918741a31f4df644b2cdc5d288d5ff3f299b044f	series	[bugs #4070] sdas8051: evaluate expressions with 32 bits
+bugs-4118.patch	b2e820d0aedbcc7bea56af85dcc4be520fcdf654	series	[bugs #4118] Do not crash on a parameter that is declared constexpr
+bugs-4131.patch	dfced070f4fada49969d9651d7d827ca38d2a4c2	series	[bugs #4131] Select between generic pointers for a conditional expression of struct type
+bugs-4145.patch	084ef5967c19560eaa33be4ce86dbfd9a0500c10	series	[bugs #4145] Do not take an expression computed from a constexpr object for the object
+bugs-4150.patch	67a217468aa7616154d38a8090b57f779f4ff689	series	[bugs #4150] Make the declaration of a for statement visible in its two expressions
+bugs-4155.patch	0dbcafbe33fe55b90145f2bed33dd22e7acbc37a	series	[bugs #4155] No warning 127 for a cast from an integer as wide as a generic pointer
+bugs-4156.patch	ebd3c3b16c218e6b0bedd2cf2a269fb54e639595	series	[bugs #4156] Keep reads through a pointer to volatile after a store
+bugs-4157-1.patch	1175c2cb2aa621eb3360065a98394491d75ca69f	series	[bugs #4157] mcs51: refuse struct returns that would be miscompiled
+bugs-4157-2.patch	02742328401e2f292c3d8e408b7476619d6f8e84	series	[bugs #4157] Return a constant struct object from the object, not from its first initializer
+bugs-4158.patch	96fc1cd28535fc6d15b0a6293b644410bd433861	series	[bugs #4158] mcs51: free the operand of a struct return
+bugs-4159.patch	749c6dda689f268a621a4fdc525fa446f966dd18	series	[bugs #4159] Read identifiers after a struct or union tag as declarator names
+bugs-4226.patch	35996b568c961994a59e5b4220dfb6612e9e03e8	series	[bugs #4226] Keep the values of numeric escape sequences in wide string literals
+bugs-4233.patch	bf05209aa2fc94e2298cb49101cc40195d36e30e	series	[bugs #4233] Keep an explicit cast whose operand is an operation
+bugs-4240.patch	ee2d45e61f4589820a918daebe7c141828f31804	series	[bugs #4240] Do not reverse a loop whose body uses the loop variable through a cast
+bugs-4248.patch	c1a58a0b0af579c606057f99fd03dde9114771f3	series	[bugs #4248] Initialize a compound literal in a declaration's initializer only once
+bugs-4249.patch	fc10c2fb797816c8829a05223587f801521b2511	series	[bugs #4249] The address of an array points to the array, not to its first element
+bugs-4253.patch	4c9b047edfdf3a026a7da04af30a2db0901614bc	series	[bugs #4253] mcs51: keep the result of a call in A and B while registers are restored from the external stack
+feature-requests-1038.patch	3ea2c7749bfdd6f9a64910f02ffb08dacc87d6c7	series	[feature-requests #1038] Compile a case range as one case with two bounds
+local-0001.patch	c0a414dcd5a6c482d2ec7851ec08187d2389348b	series	[local #0001] Initialize a pointer of any type with the label of a string literal
+local-0002.patch	0148f099303f345c8ec6ca52d685ae5731b3be14	series	[local #0002] Do not crash on an initializer that is computed by code
+local-0003.patch	f24c131fc047ea0b6dd0dac71741ddd5948f29a8	series	[local #0003] Initialize the object of a compound literal each time the literal is evaluated
+local-0004.patch	909618fdaf781b1fd5735de392d4cf7a44841c59	series	[local #0004] Clear the register parameter flags when reg_parm returns 0
+local-0005.patch	16f97f02381e85e277f41e9ff816f0d8e3040614	series	[local #0005] mcs51: remove the struct return pointer from the external stack after a call through a pointer
+local-0006.patch	12c1a8159fd94254629f12a479c87756435e030d	series	[local #0006] mcs51 peephole: count sjmp as 3 bytes in range checks
+local-0007.patch	12ebc83be1fc93e921b63383a98e9e7126d86f76	series	[local #0007] ptrPseudoSymConvert: clear isaddr on the result of the assignment
+local-0008.patch	cc2bdee997a725391adfa790706066247bb2dc44	series	[local #0008] The address of an element of a nested array of function pointers is a pointer to the element
+local-0009.patch	275ac46ad5faac0ba4695282b32c949263bc7437	series	[local #0009] sdas8051: pass the opcode of ACALL and AJMP to outrwm() unshifted
+local-0010.patch	404cbd976dfc0ec0f36733926809e6355432e54e	series	[local #0010] sdld: adjust the T line offset after a byte with an R_BYT3 relocation
+local-0011.patch	202b1898645e8d7869f4f517c14fd947eaf779cc	series	[local #0011] Evaluate the width of a bit-field once
+local-0013.patch	743f4d166d03fb63069ca1a8538b436ebc6b0f33	series	[local #0013] Give the value of an assignment the type of the left operand
+local-0014.patch	d3171240f8d80ff9fa60c0855234bcfb9e3554fa	series	[local #0014] Read a volatile right operand of an assignment once
+local-0018.patch	8b8cd4c8fe207eef0b9294493e53ab3e80ad3add	series	[local #0018] mcs51: read the top byte of a volatile source once when a cast extends the sign
+local-0019.patch	8ce0a3bf815329ff72f5a0dcf87e05379cbfd628	series	[local #0019] Do not convert the read of a volatile object to a pseudo symbol
+local-0020.patch	b147e63708a8f4a9777c354804f609691bb10288	series	[local #0020] mcs51: name the external stack pointer spx in the library sources
+local-0022.patch	378310af6c7bfce4c5b97e774f80017750d62667	series	[local #0022] Emit the designated bit-fields of a later union alternative in initial data
+local-0023.patch	a8a94f9f8b74d86b8cf1c3db61f200c702ba2028	series	[local #0023] Zero the other members of a designated union alternative in an automatic object
+local-0026.patch	261e2e587be5d61599f6ce036168c939a792a642	series	[local #0026] Accept a typedef name as an enum tag and as a declarator name after the tag
+local-0027-1.patch	f8828f0b78a8cdda286a9858e3f0221ef2e5672a	series	[local #0027] sdld: place a part at the first free address after an absolute area
+local-0027-2.patch	a7485c0810bffc0dccccea788cc91cbfbd93f26d	series	[local #0027] sdld: count space left empty before absolute areas in the size checks
+local-0027-3.patch	5d6bcc0bd5f8470e59de657f869f4414e1225562	series	[local #0027] sdld: place XINIT and XISEG as one block each
+local-0028.patch	f360afc0db02fcc1d700c3cc6ce4abb0618b2735	series	[local #0028] Take the size of void as 1 in pointer arithmetic and in sizeof
+local-0029.patch	0e5d32b383b7e4b1e69f5c4faf7d39f03ecf069a	series	[local #0029] Place const objects that a block declares extern in code memory
+local-0030.patch	aa3f9efda9b437cc6e29a6702fe71aed089d816a	series	[local #0030] Use one symbol for an object that a block declares extern
+local-0031-1.patch	36f301a47561ba733881f5524c8b7e8e8a416cf4	series	[local #0031] Compute a bitwise operator of two char constants in int
+local-0031-2.patch	1a303222d4c1815ec073e50bf353c3c3ff5a0f19	series	[local #0031] Keep the signedness of a char literal operand that is promoted

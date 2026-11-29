@@ -1,6 +1,6 @@
 # SDCC ticket triage
 
-Findings on open tickets in the [SDCC](https://sourceforge.net/projects/sdcc/) trackers, grouped by
+Findings on tickets in the [SDCC](https://sourceforge.net/projects/sdcc/) trackers, grouped by
 the action recommended for each ticket. Patches are included for the tickets that are fixed in a
 fork: [mdmower/sdcc](https://github.com/mdmower/sdcc).
 
@@ -21,6 +21,7 @@ Its head is [`aa3f9efda`](https://github.com/mdmower/sdcc/commits/aa3f9efda9b437
 | [Fixes that need a decision](fix-decision.md) | 42 |
 | [Analyzed, not fixed](unresolved.md) | 4 |
 | [Problems without a ticket and without a patch](unreported.md) | 11 |
+| [Resolved](resolved.md) | 0 |
 
 500 more open tickets are still to be investigated, and those about the mcs51 port are investigated first.
 
@@ -37,6 +38,10 @@ that are only about other ports were not examined and do not have entries.
 Entries are in `tickets/`, one per ticket. The category pages have tables of their entries, with
 the action recommended for each entry. The entries in `tickets/local/` are for problems found
 during this work that do not have SourceForge tickets.
+
+The paths of entries and patches on the branch `main` do not change, so you can cite them in
+commit messages and tickets. When a ticket is closed, its entry stays at its path with its text,
+and the page [Resolved](resolved.md) lists it with the trunk revision of the resolution.
 
 Read an entry with its ticket open. Ticket text is not repeated in entries, and comments and
 attachments are identified by their position in the ticket.
@@ -55,6 +60,12 @@ start with `[fork]` are about the fork itself and do not have patches. The order
 in `patches/series`. Apply a patch in a trunk working copy with `patch -p1 < FILE` or `git am FILE`.
 Some patches depend on other patches of the series. For those, the patches to apply first are
 named on the `Patch` line of the entry.
+
+When trunk has the fix of a patch, the fork drops the commit, and the patch file stays in
+`patches/` under its name. `patches/series` then leaves it out, and the `Patch` line of its entry
+names the trunk revision. A patch name is never given to another commit. `patches/names.tsv` lists
+every name with the hash of its commit and with its state: `series`, a trunk revision, or
+`withdrawn`.
 
 Patches include tests in `support/regression/tests/` or `support/valdiag/tests/` that fail without
 the rest of the patch. Exceptions are stated in their entries.
@@ -78,5 +89,5 @@ later version, which is the license of the SDCC compiler sources. The license te
 ## Regenerating
 
 Run `python3 tools/generate.py --fork PATH` to rewrite the patches, the category pages, and the
-text between the `generated` markers. The script reads the entries and the commits of the fork at
-`PATH`.
+text between the `generated` markers. The script reads the entries, `patches/names.tsv`, and the
+commits of the fork at `PATH`.
