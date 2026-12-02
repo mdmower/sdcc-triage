@@ -88,10 +88,10 @@ index 125daed8b..58709c1d3 100644
 -	mov	_spx,#__start__xstack
 +	mov	spx,#__start__xstack
 diff --git a/device/lib/mcs51-medium/_mullong.s b/device/lib/mcs51-medium/_mullong.s
-index dfb632b49..fff8e80ce 100644
+index a0ae28e14..5d1f4a709 100644
 --- a/device/lib/mcs51-medium/_mullong.s
 +++ b/device/lib/mcs51-medium/_mullong.s
-@@ -70,7 +70,7 @@ __mullong:
+@@ -70,7 +70,7 @@ ___mullong:
  
  .ifdef __SDCC_USE_XSTACK
  	mov	a,#-4		;  1  b 4 bytes
@@ -132,10 +132,10 @@ index fd8373655..3ef88a1ad 100644
  ;../../device/lib/_setjmp.c:195:bp = *buf++;
  ;     genPointerGet
 diff --git a/doc/sdccman.lyx b/doc/sdccman.lyx
-index dd65b9e31..51c8590da 100644
+index ad88de60a..233e2890e 100644
 --- a/doc/sdccman.lyx
 +++ b/doc/sdccman.lyx
-@@ -45848,7 +45848,7 @@ mov __XPAGE,#(__start__xstack >> 8)
+@@ -45063,7 +45063,7 @@ mov __XPAGE,#(__start__xstack >> 8)
  \begin_inset space ~
  \end_inset
  
@@ -144,7 +144,7 @@ index dd65b9e31..51c8590da 100644
  \end_layout
  
  \begin_layout Verse
-@@ -47673,7 +47673,7 @@ djnz r1,00007$
+@@ -46888,7 +46888,7 @@ djnz r1,00007$
  \end_inset
  
  ;
@@ -153,7 +153,7 @@ index dd65b9e31..51c8590da 100644
  \begin_inset Newline newline
  \end_inset
  
-@@ -47745,7 +47745,7 @@ mov __XPAGE,#(__start__xstack >> 8)
+@@ -46960,7 +46960,7 @@ mov __XPAGE,#(__start__xstack >> 8)
  \begin_inset space ~
  \end_inset
  

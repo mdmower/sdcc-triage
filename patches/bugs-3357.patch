@@ -50,12 +50,12 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/bug-3357.c
 
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index 88836c354..53f5e8e27 100644
+index 4b2bc9443..6966466e5 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -1753,6 +1753,13 @@ addSymChain (symbol **symHead)
-           if (csym->ival && !sym->ival)
-             sym->ival = csym->ival;
+@@ -1757,6 +1757,13 @@ addSymChain (symbol **symHead)
+               sym->nullInitialiserWarningEnabled = csym->nullInitialiserWarningEnabled;
+             }
            sym->generated |= csym->generated;
 +          /* sym replaces csym in the symbol table. emitRegularMap () makes functions
 +             public and checkFunction () rejects a second body where FUNC_HASBODY is set,

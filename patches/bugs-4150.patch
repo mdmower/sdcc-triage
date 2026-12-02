@@ -1,46 +1,35 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Thu, 12 Nov 2026 12:20:24 -0800
-Subject: [PATCH] [bugs #4150] Make the declaration of a for statement visible
- in its two expressions
+Subject: [PATCH] [bugs #4150] Make the declaration of an if or switch header
+ visible in its expression
 
-The grammar rule for a for statement with a declaration called
-addSymChain() after the controlling expression and the iteration
+The rule for the header of an if or switch statement that has a
+declaration and an expression (C2y) called addSymChain() after the
 expression had been parsed. The parser actions for typeof and for &*
 call typeofOp(), which resolves the symbols of the operand during the
-parse, and the symbol table did not have the loop variable at that
-time. For
+parse, and the symbol table did not have the variable at that time. In
 
-    for (int *p = a; p != a + 3; p = &*p + 1) { }
+    if (unsigned char *p = buf; &*p == buf)
 
-the compiler gave error 20 (Undefined identifier 'p'). When an
-enclosing scope declared an object named p, typeofOp() bound the
-operand to that object. The compiler then generated code that reads
-the object of the enclosing scope, and it gave a warning only when the
-two types were incompatible. The lexer also looks up identifiers in
-the symbol table to tell typedef names from other identifiers, so a
-loop variable T that hides a typedef name got a syntax error for
-(T) < 3.
+the operand p was undefined, or it was an object named p from an
+enclosing scope.
 
 The rule now calls addSymChain() in an action that follows the
-declaration. The rule for the header of an if or switch statement that
-has a declaration and an expression (C2y) called addSymChain() after
-the expression, and it is changed in the same way.
+declaration, as the rule for a for statement does.
 
-The declarators of one declaration are still added together when the
-declaration ends, so int *p = a, *q = &*p; gets error 20.
-
-Adds tests/bug-4150.c.
+Adds tests/bug-4150-headers.c. It also has for statements with typeof
+and with a loop variable that hides a typedef name.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCC.y                          |  18 +++--
- support/regression/tests/bug-4150.c | 108 ++++++++++++++++++++++++++++
- 2 files changed, 120 insertions(+), 6 deletions(-)
- create mode 100644 support/regression/tests/bug-4150.c
+ src/SDCC.y                                  |   8 +-
+ support/regression/tests/bug-4150-headers.c | 108 ++++++++++++++++++++
+ 2 files changed, 114 insertions(+), 2 deletions(-)
+ create mode 100644 support/regression/tests/bug-4150-headers.c
 
 diff --git a/src/SDCC.y b/src/SDCC.y
-index 2f38815a0..0bc9cc8d4 100644
+index 5ababd9de..f8cf2bd0b 100644
 --- a/src/SDCC.y
 +++ b/src/SDCC.y
 @@ -2367,15 +2367,19 @@ else_statement
@@ -65,53 +54,20 @@ index 2f38815a0..0bc9cc8d4 100644
                                }
     | simple_declaration       {
                                  if (!options.std_c2y)
-@@ -2493,7 +2497,7 @@ iteration_statement
-                           NestLevel -= LEVEL_UNIT;
-                           currBlockno = STACK_POP(blockNum);
-                         }
--   | for '(' declaration expression_opt ';' expression_opt ')'
-+   | for '(' declaration
-                         {
-                           if (!options.std_c99)
-                             werror (E_FOR_INITAL_DECLARATION_C99);
-@@ -2501,9 +2505,11 @@ iteration_statement
-                           if ( $3 && IS_TYPEDEF($3->etype))
-                             allocVariables ($3);
-                           ignoreTypedefType = 0;
-+                          /* Add the declaration before the two expressions are parsed. The */
-+                          /* actions for typeof and &* look up their operand during the parse. */
-                           addSymChain(&$3);
-                         }
--     secondary_block
-+     expression_opt ';' expression_opt ')' secondary_block
-                         {
- 
-                           noLineno++;
-@@ -2514,8 +2520,8 @@ iteration_statement
-                           AST_FOR($$,falseLabel) = STACK_POP(breakStack);
-                           AST_FOR($$,condLabel)  = STACK_POP(forStack);
-                           AST_FOR($$,initExpr)   = 0;
--                          AST_FOR($$,condExpr)   = $4;
--                          AST_FOR($$,loopExpr)   = $6;
-+                          AST_FOR($$,condExpr)   = $5;
-+                          AST_FOR($$,loopExpr)   = $7;
- 
-                           /* This continue label is not at the correct location, */
-                           /* but we need to create it now for proper binding. The */
-diff --git a/support/regression/tests/bug-4150.c b/support/regression/tests/bug-4150.c
+diff --git a/support/regression/tests/bug-4150-headers.c b/support/regression/tests/bug-4150-headers.c
 new file mode 100644
-index 000000000..b575ff24b
+index 000000000..a2ad1ace5
 --- /dev/null
-+++ b/support/regression/tests/bug-4150.c
++++ b/support/regression/tests/bug-4150-headers.c
 @@ -0,0 +1,108 @@
-+/* bug-4150.c
-+   The declaration in the first clause of a for statement was added to the
-+   symbol table after the controlling expression and the iteration
-+   expression had been parsed. The parser looks up the operand of &* and of
-+   typeof during the parse. In these two expressions it reported the loop
-+   variable as undefined, or used an object of the same name from an
-+   enclosing scope in its place. The declaration in the header of an if or
-+   switch statement (C2y) was added after the expression of the header.
++/* bug-4150-headers.c
++   The parser looks up the operand of &* and of typeof during the parse, and
++   the lexer looks up identifiers to tell typedef names from other
++   identifiers. The declaration in the first clause of a for statement, or in
++   the header of an if or switch statement (C2y), has to be in the symbol
++   table when the expressions of the header are parsed. Otherwise the variable
++   is undefined there, or an object of the same name from an enclosing scope
++   is used in its place.
 + */
 +
 +#include <testfwk.h>

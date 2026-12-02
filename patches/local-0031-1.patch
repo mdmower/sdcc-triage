@@ -41,10 +41,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bitwise-promotion.c
 
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index 7a77182a9..ead9192d0 100644
+index 94530fd67..5128668cf 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
-@@ -3254,13 +3254,15 @@ valBitwise (value * lval, value * rval, int op, bool reduceType)
+@@ -3261,13 +3261,15 @@ valBitwise (value * lval, value * rval, int op, bool reduceType)
    val->type = computeType (lval->etype, rval->etype, RESULT_TYPE_CHAR, op);
    val->etype = getSpec (val->type);
    SPEC_SCLS (val->etype) = S_LITERAL;

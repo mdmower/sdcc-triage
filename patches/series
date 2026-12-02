@@ -1,6 +1,3 @@
-bugs-4158.patch
-bugs-3903.patch
-bugs-3875.patch
 bugs-3885.patch
 bugs-3395.patch
 bugs-3563.patch
@@ -12,14 +9,12 @@ bugs-4157-1.patch
 bugs-4240.patch
 bugs-4156.patch
 bugs-3716.patch
-bugs-3727.patch
 bugs-4155.patch
 bugs-4249.patch
 bugs-4248.patch
 bugs-3971.patch
 bugs-4145.patch
 bugs-3645.patch
-bugs-3674.patch
 bugs-3121.patch
 bugs-2948.patch
 bugs-3847.patch
@@ -27,15 +22,12 @@ bugs-3849.patch
 bugs-4157-2.patch
 bugs-3715-1.patch
 bugs-3715-2.patch
-bugs-3843-1.patch
 bugs-3843-2.patch
 bugs-2691.patch
 local-0009.patch
 bugs-3703.patch
-bugs-2970.patch
 bugs-4233.patch
 bugs-2672.patch
-bugs-2893.patch
 local-0007.patch
 local-0003.patch
 local-0008.patch
@@ -66,7 +58,6 @@ bugs-4118.patch
 bugs-3357.patch
 local-0018.patch
 local-0019.patch
-bugs-2639.patch
 bugs-4226.patch
 feature-requests-1038.patch
 local-0022.patch

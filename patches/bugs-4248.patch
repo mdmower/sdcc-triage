@@ -27,10 +27,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bug-4248.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 488a3cac4..5846a04bb 100644
+index 13ec0a8b7..3981624d5 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -1848,10 +1848,18 @@ gatherAutoInit (symbol * autoChain, ast * block, int *stack)
+@@ -1900,10 +1900,18 @@ gatherAutoInit (symbol * autoChain, ast * block, int *stack)
    ast *init = NULL;
    ast *work;
    symbol *sym;
@@ -48,8 +48,8 @@ index 488a3cac4..5846a04bb 100644
 -  for (sym = autoChain; sym; sym = sym->next)
 +  for (sym = autoChain; sym; sym = (sym == last) ? NULL : sym->next)
      {
-       if (!sym->ival)
-         continue;
+       if (sym->ival)
+         checkNullInitialiser (sym);
 diff --git a/support/regression/tests/bug-4248.c b/support/regression/tests/bug-4248.c
 new file mode 100644
 index 000000000..dd6567218

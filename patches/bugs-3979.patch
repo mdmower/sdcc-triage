@@ -49,20 +49,20 @@ designated one.
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCast.c                       |  72 ++++++++++++--
- src/SDCCglue.c                      |  96 ++++++++++++++----
+ src/SDCCglue.c                      |  97 +++++++++++++-----
  src/SDCCsymt.c                      |  40 ++++++++
  src/SDCCsymt.h                      |   4 +
  src/SDCCval.c                       |  20 ++++
  src/SDCCval.h                       |   2 +
  support/regression/tests/bug-3979.c | 149 ++++++++++++++++++++++++++++
- 7 files changed, 355 insertions(+), 28 deletions(-)
+ 7 files changed, 355 insertions(+), 29 deletions(-)
  create mode 100644 support/regression/tests/bug-3979.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 4c256aeb5..fd65c953a 100644
+index d8b1f3462..0ce0f9162 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -1279,6 +1279,56 @@ findStructField (symbol *fields, symbol *target)
+@@ -1288,6 +1288,56 @@ findStructField (symbol *fields, symbol *target)
    return NULL; /* not found */
  }
  
@@ -119,7 +119,7 @@ index 4c256aeb5..fd65c953a 100644
  /*-----------------------------------------------------------------*/
  /* createIvalPart - generates the initial value for the part DESIG */
  /*   names of SYM, which has its initial value otherwise. Nothing  */
-@@ -1362,6 +1412,8 @@ designatedIlist (sym_link *type, initList *ilist, initList **parts)
+@@ -1371,6 +1421,8 @@ designatedIlist (sym_link *type, initList *ilist, initList **parts)
        if (iloop->type != INIT_HOLE)
          {
            iloop->designation = newDesignation (DESIGNATOR_STRUCT, sflds);
@@ -128,7 +128,7 @@ index 4c256aeb5..fd65c953a 100644
            *end = iloop;
            end = &iloop->next;
          }
-@@ -1397,9 +1449,12 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
+@@ -1406,9 +1458,12 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
       follows the designated member (C11 6.7.9p17), not the first member of
       the struct, so remember where the positional walk below resumes. */
    symbol *resume = NULL;
@@ -144,7 +144,7 @@ index 4c256aeb5..fd65c953a 100644
  
    for (;iloop && iloop->designation; iloop = iloop->next)
      {
-@@ -1437,8 +1492,10 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
+@@ -1446,8 +1501,10 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
  
        if (SPEC_STRUCT (type)->type == UNION)
          {
@@ -157,7 +157,7 @@ index 4c256aeb5..fd65c953a 100644
          }
      }
  
-@@ -1517,7 +1574,10 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
+@@ -1526,7 +1583,10 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
          }
      }
  
@@ -170,10 +170,10 @@ index 4c256aeb5..fd65c953a 100644
  
    // Handle the rest and fill in the gaps.
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index 4a055eb28..b3e2be18a 100644
+index 1766bfcee..1f30a2bf0 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
-@@ -1253,6 +1253,37 @@ designatedAlternative (symbol *sflds, bool isunion, initList *iloop, initList **
+@@ -1257,6 +1257,37 @@ designatedAlternative (symbol *sflds, bool isunion, initList *iloop, initList **
    return desig;
  }
  
@@ -211,7 +211,7 @@ index 4a055eb28..b3e2be18a 100644
  /*-----------------------------------------------------------------*/
  /* firstIsAnonStruct - a union is initialized through its first    */
  /*   member. When that is an anonymous struct, there are several   */
-@@ -1304,33 +1335,43 @@ printIvalStruct (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oB
+@@ -1309,33 +1340,43 @@ printIvalStruct (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oB
       its other members are skipped there as aliases */
    if (SPEC_STRUCT (type)->type == UNION && !firstIsAnonStruct (sflds))
      {
@@ -270,13 +270,14 @@ index 4a055eb28..b3e2be18a 100644
      }
    else
      {
-@@ -1357,14 +1398,25 @@ printIvalStruct (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oB
+@@ -1361,15 +1402,25 @@ printIvalStruct (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oB
                // A designator picked an alternative of this anonymous union
                // other than the first one, so emit the union through that
                // member: the bytes before it get no initializer, and the ones
 -              // after it are left to the padding below.
 -              for ( ; written < (unsigned int) desig->offset; written++)
 -                printIvalPad (oBuf);
+-
 -              printIval (sym, desig->type, desigilist, oBuf, 1);
 -              written += getSize (desig->type);
 +              // after it are left to the padding below. When the alternative
@@ -304,10 +305,10 @@ index 4a055eb28..b3e2be18a 100644
            else if (IS_BITFIELD (sflds->type))
              {
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index 793dfa57a..60618aef8 100644
+index 2730c5a36..8c67e6e55 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -2110,6 +2110,7 @@ promoteAnonStructs (structdef * sdef)
+@@ -2116,6 +2116,7 @@ promoteAnonStructs (structdef * sdef)
                continue;
              }
            field->anonunionalias = 1;
@@ -315,7 +316,7 @@ index 793dfa57a..60618aef8 100644
          }
      }
  
-@@ -2174,6 +2175,7 @@ promoteAnonStructs (structdef * sdef)
+@@ -2180,6 +2181,7 @@ promoteAnonStructs (structdef * sdef)
              {
                firstival->anonopen++;
                lastival->anonclose++;
@@ -323,7 +324,7 @@ index 793dfa57a..60618aef8 100644
              }
            subfield->next = nextfield;
            tofield = &subfield->next;
-@@ -2187,6 +2189,44 @@ promoteAnonStructs (structdef * sdef)
+@@ -2193,6 +2195,44 @@ promoteAnonStructs (structdef * sdef)
      }
  }
  
@@ -369,7 +370,7 @@ index 793dfa57a..60618aef8 100644
  /* checkQualifers - check qualifiers on type, use sym for           */
  /*                  diagnostics, if provided.                       */
 diff --git a/src/SDCCsymt.h b/src/SDCCsymt.h
-index 7cf3874af..3f35ec74c 100644
+index 495abf623..e3a2f6be5 100644
 --- a/src/SDCCsymt.h
 +++ b/src/SDCCsymt.h
 @@ -348,6 +348,9 @@ typedef struct symbol
@@ -382,7 +383,7 @@ index 7cf3874af..3f35ec74c 100644
  
    /* following flags are used by the backend
       for code generation and can be changed
-@@ -795,6 +798,7 @@ sym_link *typeFromStr (const char *);
+@@ -797,6 +800,7 @@ sym_link *typeFromStr (const char *);
  STORAGE_CLASS sclsFromPtr (sym_link * ptr);
  sym_link *newEnumType (symbol *enumlist, sym_link *userRequestedType);
  void promoteAnonStructs (structdef *);
@@ -391,10 +392,10 @@ index 7cf3874af..3f35ec74c 100644
  void checkPtrTargetQualifiers (sym_link *, sym_link *);
  void checkPtrTargetQualifiersAfterDecay (sym_link *, sym_link *);
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index 4bcade3fb..6ba5b4911 100644
+index e8d4cf8c5..e1d3c4b5f 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
-@@ -705,6 +705,22 @@ unbraceAnonInit (sym_link * type, initList * iloop, int idx, int last, int level
+@@ -710,6 +710,22 @@ unbraceAnonInit (sym_link * type, initList * iloop, int idx, int last, int level
        dst->next = NULL;
        *tail = dst;
        tail = &dst->next;
@@ -417,7 +418,7 @@ index 4bcade3fb..6ba5b4911 100644
        idx = skipaliases ? nextInitSlot (type, idx) : idx + 1;
      }
  
-@@ -755,6 +771,7 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
+@@ -760,6 +776,7 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
    initList *iloop, *nlist, **nlistArray, **partArray = NULL;
    symbol *sflds;
    int size=0, idx;
@@ -425,7 +426,7 @@ index 4bcade3fb..6ba5b4911 100644
  
    if (!IS_AGGREGATE (type))
      /* uninteresting: no designated initializers */
-@@ -814,6 +831,8 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
+@@ -819,6 +836,8 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
    for (idx = 0 ; iloop ; iloop = iloop->next,
                           idx = skipaliases ? nextInitSlot (type, idx) : idx + 1)
      {
@@ -434,7 +435,7 @@ index 4bcade3fb..6ba5b4911 100644
        if (iloop->designation)
          {
            assert (iloop->type != INIT_HOLE);
-@@ -929,6 +948,7 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
+@@ -936,6 +955,7 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
    nlist->filename = ilist->filename;
    nlist->lineno = ilist->lineno;
    nlist->designation = ilist->designation;

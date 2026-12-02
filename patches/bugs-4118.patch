@@ -26,7 +26,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/bug-4118.c
 
 diff --git a/src/SDCC.y b/src/SDCC.y
-index bc7840d3e..e9aa6648c 100644
+index 4b1a8a745..dfa791dcd 100644
 --- a/src/SDCC.y
 +++ b/src/SDCC.y
 @@ -1856,7 +1856,12 @@ parameter_declaration

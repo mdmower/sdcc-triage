@@ -27,10 +27,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bug-3971.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 5846a04bb..2409bae96 100644
+index 3981624d5..1c5744a71 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -2228,7 +2228,7 @@ constExprValue (ast * cexpr, int check)
+@@ -2282,7 +2282,7 @@ constExprValue (ast * cexpr, int check)
      {
        /* then check if this is a literal array
           in code segment */
@@ -40,10 +40,10 @@ index 5846a04bb..2409bae96 100644
            value *val = valFromType (cexpr->ftype);
            SPEC_SCLS (val->etype) = S_LITERAL;
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index e3552d019..b1b2a5a12 100644
+index 1a1f8d752..15609fdce 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
-@@ -570,7 +570,11 @@ initPointer (initList *ilist, sym_link *toType, int showError)
+@@ -574,7 +574,11 @@ initPointer (initList *ilist, sym_link *toType, int showError)
        (IS_ARRAY (expr->left->ftype) || IS_PTR (expr->left->ftype)) &&
        compareType (toType, expr->left->ftype, false) && IS_AST_LIT_VALUE (expr->right))
      {
@@ -56,7 +56,7 @@ index e3552d019..b1b2a5a12 100644
      }
  
    /* (char *)(expr1) */
-@@ -1645,10 +1649,16 @@ printIvalCharPtr (symbol *sym, sym_link *type, value *val, struct dbuf_s *oBuf)
+@@ -1649,10 +1653,16 @@ printIvalCharPtr (symbol *sym, sym_link *type, value *val, struct dbuf_s *oBuf)
    int size = 0;
    char *p;
  

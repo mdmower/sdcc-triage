@@ -75,10 +75,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/block-extern.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 06101b96a..873ab8aac 100644
+index c17efe935..511d0f691 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -707,7 +707,22 @@ resolveSymbols (ast *tree)
+@@ -709,7 +709,22 @@ resolveSymbols (ast *tree)
    /* do only for leafs */
    if (IS_AST_VALUE (tree) && tree->opval.val->sym && !tree->opval.val->sym->implicit)
      {
@@ -103,7 +103,7 @@ index 06101b96a..873ab8aac 100644
        /* if found in the symbol table & they are not the same */
        if (csym && tree->opval.val->sym != csym)
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index 1b9ff23db..90cb521e3 100644
+index ac43e7331..1b5a98e13 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
 @@ -336,6 +336,33 @@ findSymWithBlock (bucket ** stab, symbol * sym, int block, long level)
@@ -162,10 +162,10 @@ index 1b9ff23db..90cb521e3 100644
          }
        else if (!sym->level) // File-scope object. Check if it was declared at block scope before.
 diff --git a/src/SDCCsymt.h b/src/SDCCsymt.h
-index 3f35ec74c..43e1d543f 100644
+index e3a2f6be5..36892db90 100644
 --- a/src/SDCCsymt.h
 +++ b/src/SDCCsymt.h
-@@ -646,6 +646,8 @@ extern sym_link *validateLink (sym_link * l,
+@@ -648,6 +648,8 @@ extern sym_link *validateLink (sym_link * l,
  
  /* symbol check macros */
  #define IS_AUTO(x)       (x->level && !IS_STATIC(x->etype) && !IS_EXTERN(x->etype))
@@ -174,7 +174,7 @@ index 3f35ec74c..43e1d543f 100644
  
  /* forward declaration for the global vars */
  extern bucket *SymbolTab[];
-@@ -791,6 +793,7 @@ void deleteSym (bucket **, void *sym, const char *sname);
+@@ -793,6 +795,7 @@ void deleteSym (bucket **, void *sym, const char *sname);
  void *findSym (bucket **, void *sym, const char *sname);
  void *findSymWithLevel (bucket **, struct symbol *sym);
  void *findSymWithBlock (bucket **, struct symbol *sym, int, long);

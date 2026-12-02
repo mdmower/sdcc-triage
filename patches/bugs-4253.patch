@@ -39,17 +39,17 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bug-4254.c
 
 diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
-index 54110ccf8..ac68c39f9 100644
+index bc9d769e2..f1bda163a 100644
 --- a/src/mcs51/gen.c
 +++ b/src/mcs51/gen.c
 @@ -4095,6 +4095,8 @@ genCall (iCode * ic)
-   bool swapBanks = FALSE;
-   bool accuse = FALSE;
-   bool accPushed = FALSE;
+   bool swapBanks = false;
+   bool accuse = false;
+   bool accPushed = false;
 +  bool buse = false;
 +  bool bPushed = false;
-   bool resultInF0 = FALSE;
-   bool assignResultGenerated = FALSE;
+   bool resultInF0 = false;
+   bool assignResultGenerated = false;
  
 @@ -4225,7 +4227,8 @@ genCall (iCode * ic)
        _G.accInUse--;
@@ -63,7 +63,7 @@ index 54110ccf8..ac68c39f9 100644
        freeAsmop (IC_RESULT (ic), NULL, ic, true);
 @@ -4284,6 +4287,12 @@ genCall (iCode * ic)
            emitpush ("acc");
-           accPushed = TRUE;
+           accPushed = true;
          }
 +      if (buse && options.useXstack && optimize.codeSize)
 +        {
@@ -75,7 +75,7 @@ index 54110ccf8..ac68c39f9 100644
      }
  
 @@ -4297,6 +4306,8 @@ genCall (iCode * ic)
-       freeAsmop (IC_RESULT (ic), NULL, ic, TRUE);
+       freeAsmop (IC_RESULT (ic), NULL, ic, true);
      }
  
 +  if (bPushed)

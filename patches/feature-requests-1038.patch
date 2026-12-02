@@ -62,10 +62,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/feature-request-1038.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 0ca8a6dab..1be45af68 100644
+index b32e3314b..a4db4e2e6 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -7381,7 +7381,9 @@ createCase (ast * swStat, ast * caseVal, ast * stmnt)
+@@ -7550,7 +7550,9 @@ createCase (ast * swStat, ast * caseVal, ast * stmnt)
          {
            pval->next = caseVal->opval.val;
          }
@@ -76,7 +76,7 @@ index 0ca8a6dab..1be45af68 100644
          {
            werrorfl (caseVal->filename, caseVal->lineno, E_DUPLICATE_LABEL, "case");
            return NULL;
-@@ -7419,8 +7421,8 @@ createCase (ast * swStat, ast * caseVal, ast * stmnt)
+@@ -7588,8 +7590,8 @@ createCase (ast * swStat, ast * caseVal, ast * stmnt)
  ast *
  createCaseRange (ast * swStat, ast * caseValLow, ast * caseValHigh, ast * stmnt)
  {
@@ -87,7 +87,7 @@ index 0ca8a6dab..1be45af68 100644
  
    caseValLow = decorateType (resolveSymbols (caseValLow), RESULT_TYPE_NONE, true);
    caseValHigh = decorateType (resolveSymbols (caseValHigh), RESULT_TYPE_NONE, true);
-@@ -7456,13 +7458,25 @@ createCaseRange (ast * swStat, ast * caseValLow, ast * caseValHigh, ast * stmnt)
+@@ -7625,13 +7627,25 @@ createCaseRange (ast * swStat, ast * caseValLow, ast * caseValHigh, ast * stmnt)
        return NULL;
      }
  
@@ -117,7 +117,7 @@ index 0ca8a6dab..1be45af68 100644
    return rexpr;
  }
  
-@@ -9429,11 +9443,18 @@ ast_print (ast * tree, FILE * outfile, int indent)
+@@ -9598,11 +9612,18 @@ ast_print (ast * tree, FILE * outfile, int indent)
          ast_print (tree->left, outfile, 0);
          for (val = tree->values.switchVals.swVals; val; val = val->next)
            {
@@ -140,10 +140,10 @@ index 0ca8a6dab..1be45af68 100644
          ast_print (tree->right, outfile, indent);
        }
 diff --git a/src/SDCCast.h b/src/SDCCast.h
-index 87dd79b9a..9115eac47 100644
+index d247c249e..b07688a7a 100644
 --- a/src/SDCCast.h
 +++ b/src/SDCCast.h
-@@ -82,7 +82,9 @@ typedef struct ast
+@@ -83,7 +83,9 @@ typedef struct ast
      /* if switch then switch values */
      struct
      {
@@ -325,10 +325,10 @@ index f8fe615dc..db062ff3e 100644
      }
  
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index ec7f898ef..32957539c 100644
+index 61e7d0d98..ff5d86ae4 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
-@@ -2155,6 +2155,7 @@ copyValue (value * src)
+@@ -2162,6 +2162,7 @@ copyValue (value * src)
    strncpyz (dest->name, src->name, SDCC_NAME_MAX);
    dest->type = (src->type ? copyLinkChain (src->type) : NULL);
    dest->etype = (src->type ? getSpec (dest->type) : NULL);

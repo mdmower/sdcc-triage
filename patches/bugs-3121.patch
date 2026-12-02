@@ -10,31 +10,29 @@ order, or were rejected with error 69. Several initializers for parts of
 one member each zeroed the rest of it again, and one for a part of a
 member that an expression initializes ({1, .t = x, .t.l = 41}, the
 example of C defect report 413) was dropped with warning 147.
-createIvalArray() left the elements ahead of a designated one
-uninitialized and zeroed elements whose initializer came later in the
-list.
 
 Such lists are now ordered with reorderIlistFull(), as printIval() does
 for static storage. designatedIlist() turns the result into the form
 createIvalStruct() handles. createIvalArray() walks it and zeroes the
-holes. Initializers for a part of an object that an expression
+holes, which replaces the bit vector that recorded the elements with an
+initializer. Initializers for a part of an object that an expression
 initialized as a whole are applied afterwards as stores to that part
 only (createIvalPart).
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCast.c                       | 118 +++++++++++++++-
+ src/SDCCast.c                       | 149 +++++++++++++++-----
  src/SDCCval.c                       |  53 ++++++-
  src/SDCCval.h                       |   1 +
  support/regression/tests/bug-3121.c | 210 ++++++++++++++++++++++++++++
- 4 files changed, 375 insertions(+), 7 deletions(-)
+ 4 files changed, 375 insertions(+), 38 deletions(-)
  create mode 100644 support/regression/tests/bug-3121.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 38a74e7b7..ff1d0048b 100644
+index e1e0acde0..3bda68dc8 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -1278,6 +1278,87 @@ findStructField (symbol *fields, symbol *target)
+@@ -1287,6 +1287,87 @@ findStructField (symbol *fields, symbol *target)
    return NULL; /* not found */
  }
  
@@ -122,7 +120,7 @@ index 38a74e7b7..ff1d0048b 100644
  static int aggregateIsAutoVar = 0;
  
  /*-----------------------------------------------------------------*/
-@@ -1293,7 +1374,8 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
+@@ -1302,7 +1383,8 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
    if (ilist && ilist->type != INIT_DEEP)
      return createIvalType (sym, type, ilist);
  
@@ -132,7 +130,7 @@ index 38a74e7b7..ff1d0048b 100644
  
    set *initialized_fields = newSet ();
  
-@@ -1500,6 +1582,9 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
+@@ -1509,6 +1591,9 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
      }
  
  release:
@@ -142,7 +140,7 @@ index 38a74e7b7..ff1d0048b 100644
    deleteSet (&initialized_fields);
  
    return rast;
-@@ -1512,7 +1597,7 @@ static ast *
+@@ -1521,7 +1606,7 @@ static ast *
  createIvalArray (ast * sym, sym_link * type, initList * ilist, ast * rootValue)
  {
    ast *rast = NULL;
@@ -151,10 +149,14 @@ index 38a74e7b7..ff1d0048b 100644
    int lcnt = 0, size = 0, idx = 0;
    literalList *literalL;
    sym_link *etype = getSpec (type);
-@@ -1573,6 +1658,17 @@ createIvalArray (ast * sym, sym_link * type, initList * ilist, ast * rootValue)
+@@ -1582,33 +1667,23 @@ createIvalArray (ast * sym, sym_link * type, initList * ilist, ast * rootValue)
      }
    else
      {
+-      const bool automatic = AST_SYMBOL (rootValue)->islocal && !SPEC_STAT (etype);
+-      bitVect *initialised = NULL;
+-      int firstGap = 0;
+-      bool fillingGaps = false;
 +      /* With designators, take the initializers in the order of the elements,
 +         all those for one element together, and a hole for an element that
 +         has none: it is zeroed like the ones behind the last initializer. */
@@ -165,14 +167,53 @@ index 38a74e7b7..ff1d0048b 100644
 +          ilist = reorderIlistCode (type, ilist, &parts);
 +          iloop = ilist ? ilist->init.deep : NULL;
 +        }
-+
+ 
        for (;;)
          {
            ast *aSym;
-@@ -1611,13 +1707,29 @@ createIvalArray (ast * sym, sym_link * type, initList * ilist, ast * rootValue)
+-          if (!iloop)
++          if (!iloop && ((lcnt && size >= lcnt) || !DCL_ELEM (type) || !AST_SYMBOL (rootValue)->islocal))
+             {
+-              if (initialised)
+-                {
+-                  /* A designator can jump in either direction. Emit each
+-                     omitted element once after all explicit entries. */
+-                  int bound = lcnt ? lcnt : size;
+-                  if (!fillingGaps)
+-                    {
+-                      idx = firstGap;
+-                      fillingGaps = true;
+-                    }
+-                  while (idx < bound && bitVectBitValue (initialised, idx))
+-                    idx++;
+-                  if (idx >= bound)
+-                    break;
+-                }
+-              else if ((lcnt && size >= lcnt) || !DCL_ELEM (type) || !AST_SYMBOL (rootValue)->islocal)
+-                break;
++              break;
+             }
+ 
+           if (iloop && iloop->designation)
+@@ -1619,12 +1694,6 @@ createIvalArray (ast * sym, sym_link * type, initList * ilist, ast * rootValue)
+                 }
+               else
+                 {
+-                  if (automatic && !initialised)
+-                    {
+-                      /* The preceding positional entries initialised a contiguous prefix. */
+-                      firstGap = idx;
+-                      initialised = newBitVect (lcnt ? lcnt : idx + 1);
+-                    }
+                   idx = iloop->designation->designator.elemno;
+                   if (iloop->designation->next)
+                     {
+@@ -1647,17 +1716,29 @@ createIvalArray (ast * sym, sym_link * type, initList * ilist, ast * rootValue)
                break;
              }
  
+-          if (initialised && iloop && idx >= 0)
+-            initialised = bitVectSetBit (initialised, idx);
 +          elem = iloop;
 +          if (iloop && iloop->type == INIT_HOLE)
 +            {
@@ -194,17 +235,18 @@ index 38a74e7b7..ff1d0048b 100644
            idx++;
            iloop = (iloop ? iloop->next : NULL);
          }
-+
+ 
+-      freeBitVect (initialised);
 +      for (; parts; parts = parts->next)
 +        rast = createIvalPart (sym, type, parts->designation, parts, rast, rootValue);
      }
  
    /* if we have not been given a size  */
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index edf520d98..c2a94ffe4 100644
+index 349228922..bd5c61ae8 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
-@@ -582,10 +582,14 @@ nextInitSlot (sym_link * type, int slot)
+@@ -587,10 +587,14 @@ nextInitSlot (sym_link * type, int slot)
  /*   union through one alternative and walks past the members       */
  /*   promoted out of the others, the way printIvalStruct() does, so */
  /*   that they consume no initializer of their own.                 */
@@ -221,7 +263,7 @@ index edf520d98..c2a94ffe4 100644
    symbol *sflds;
    int size=0, idx;
  
-@@ -636,6 +640,8 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
+@@ -641,6 +645,8 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
          }
      }
    nlistArray = Safe_calloc ( size, sizeof(initList *) );
@@ -230,7 +272,7 @@ index edf520d98..c2a94ffe4 100644
  
    /* pull together all the initializers into an ordered list */
    iloop = ilist ? ilist->init.deep : NULL;
-@@ -670,6 +676,24 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
+@@ -675,6 +681,24 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
              {
                if (idx >= size)
                  continue;
@@ -255,7 +297,7 @@ index edf520d98..c2a94ffe4 100644
                if (nlistArray[idx] == NULL)
                  nlistArray[idx] = newiList(INIT_DEEP, NULL);
                moveNestedInit(nlistArray[idx], iloop);
-@@ -685,9 +709,19 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
+@@ -690,9 +714,19 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
            if (nlistArray[idx] != NULL)
              werrorfl (iloop->filename, iloop->lineno, W_DUPLICATE_INIT, idx);
            nlistArray[idx] = iloop;
@@ -275,7 +317,7 @@ index edf520d98..c2a94ffe4 100644
    /* create new list from nlistArray/size */
    nlist = NULL;
    sflds = IS_STRUCT (type) ? SPEC_STRUCT (type)->fields : NULL;
-@@ -739,7 +773,7 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
+@@ -746,7 +780,7 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
  /*------------------------------------------------------------------*/
  initList *reorderIlist (sym_link * type, initList * ilist)
  {
@@ -284,7 +326,7 @@ index edf520d98..c2a94ffe4 100644
  }
  
  /*------------------------------------------------------------------*/
-@@ -751,7 +785,18 @@ initList *reorderIlist (sym_link * type, initList * ilist)
+@@ -758,7 +792,18 @@ initList *reorderIlist (sym_link * type, initList * ilist)
  /*------------------------------------------------------------------*/
  initList *reorderIlistIval (sym_link * type, initList * ilist)
  {

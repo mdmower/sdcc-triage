@@ -39,10 +39,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/cast-volatile.c.in
 
 diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
-index ac68c39f9..4361336d3 100644
+index f1bda163a..488602e22 100644
 --- a/src/mcs51/gen.c
 +++ b/src/mcs51/gen.c
-@@ -13037,6 +13037,7 @@ genCast (iCode * ic)
+@@ -13039,6 +13039,7 @@ genCast (iCode * ic)
    operand *right = IC_RIGHT (ic);
    int size, offset;
    bool right_boolean;
@@ -50,7 +50,7 @@ index ac68c39f9..4361336d3 100644
  
    D (emitcode (";", "genCast"));
  
-@@ -13204,12 +13205,25 @@ genCast (iCode * ic)
+@@ -13206,12 +13207,25 @@ genCast (iCode * ic)
  
    /* so we now know that the size of destination is greater
       than the size of the source */
@@ -64,26 +64,26 @@ index ac68c39f9..4361336d3 100644
    offset = 0;
    while (size--)
      {
--      opPut(result, opGet (right, offset, FALSE, FALSE), offset);
+-      opPut(result, opGet (right, offset, false, false), offset);
 +      if (!size && msb_in_acc)
 +        {
-+          MOVA (opGet (right, offset, FALSE, FALSE));
++          MOVA (opGet (right, offset, false, false));
 +          opPut(result, "a", offset);
 +        }
 +      else
 +        {
-+          opPut(result, opGet (right, offset, FALSE, FALSE), offset);
++          opPut(result, opGet (right, offset, false, false), offset);
 +        }
        offset++;
      }
  
-@@ -13236,7 +13250,8 @@ genCast (iCode * ic)
+@@ -13238,7 +13252,8 @@ genCast (iCode * ic)
        bool masktopbyte = IS_BITINT (ctype) && (SPEC_BITINTWIDTH (ctype) % 8) && SPEC_USIGN (ctype);
  
        /* we need to extend the sign :{ */
--      MOVA (opGet (right, AOP_SIZE (right) - 1, FALSE, FALSE));
+-      MOVA (opGet (right, AOP_SIZE (right) - 1, false, false));
 +      if (!msb_in_acc)
-+        MOVA (opGet (right, AOP_SIZE (right) - 1, FALSE, FALSE));
++        MOVA (opGet (right, AOP_SIZE (right) - 1, false, false));
        emitcode ("rlc", "a");
        emitcode ("subb", "a,acc");
        while (size--)

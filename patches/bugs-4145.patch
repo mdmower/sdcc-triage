@@ -30,10 +30,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/bug-4145.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 2409bae96..dea88368f 100644
+index 1c5744a71..20560184f 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -2245,8 +2245,9 @@ constExprValue (ast * cexpr, int check)
+@@ -2299,8 +2299,9 @@ constExprValue (ast * cexpr, int check)
            return valCastLiteral (cexpr->ftype, floatFromVal (cexpr->right->opval.val), (TYPE_TARGET_ULONGLONG) ullFromVal (cexpr->right->opval.val));
          }
  
@@ -45,7 +45,7 @@ index 2409bae96..dea88368f 100644
          {
            /* Evaluation may replace the initialiser root (e.g. _Generic). */
            value *ivalAsVal = list2val (copyIlist (AST_SYMBOL (cexpr)->ival), check);
-@@ -3889,7 +3890,9 @@ rewriteStructAssignment (ast *tree)
+@@ -3945,7 +3946,9 @@ rewriteStructAssignment (ast *tree)
  void
  propagateConstExpr (ast **ptree, RESULT_TYPE resultType, bool reduceTypeAllowed)
  {
@@ -56,7 +56,7 @@ index 2409bae96..dea88368f 100644
      {
        ast *newAst = newAst_VALUE (constExprValue (*ptree, true));
        copyAstLoc (newAst, *ptree);
-@@ -6824,6 +6827,13 @@ typeofOp (ast *tree)
+@@ -7029,6 +7032,13 @@ typeofOp (ast *tree)
    SPEC_SCLS (spec_type) = 0;
    SPEC_STAT (spec_type) = 0;
    SPEC_EXTR (spec_type) = 0;

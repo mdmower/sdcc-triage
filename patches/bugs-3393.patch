@@ -38,22 +38,26 @@ one written later counts, and the reordered list does not have that
 order. The image for such a list stays as it was. This includes a list
 with several designated members of one alternative.
 
+The walk in src/pic16/glue.c calls designatedAlternative() with the new
+arguments.
+
 bug-3393-designated.c had the checks of the data image for this struct
 under "#if 0". They are enabled. bug-3393-nested.c has more cases.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCglue.c                                | 113 +++++++++++-
+ src/SDCCglue.c                                | 114 +++++++++++-
+ src/pic16/glue.c                              |   9 +-
  .../regression/tests/bug-3393-designated.c    |  19 +-
  support/regression/tests/bug-3393-nested.c    | 174 ++++++++++++++++++
- 3 files changed, 284 insertions(+), 22 deletions(-)
+ 4 files changed, 292 insertions(+), 24 deletions(-)
  create mode 100644 support/regression/tests/bug-3393-nested.c
 
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index 41da1dfb5..4a055eb28 100644
+index 40a0bdd6d..1766bfcee 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
-@@ -1109,6 +1109,28 @@ fieldHasIval (symbol *field)
+@@ -1113,6 +1113,28 @@ fieldHasIval (symbol *field)
    return !(IS_BITFIELD (field->type) && SPEC_BUNNAMED (field->etype));
  }
  
@@ -82,7 +86,7 @@ index 41da1dfb5..4a055eb28 100644
  /*-----------------------------------------------------------------*/
  /* designatedAlternative - an anonymous union is initialized       */
  /*   through its first alternative, which is what the walk in      */
-@@ -1116,14 +1138,19 @@ fieldHasIval (symbol *field)
+@@ -1120,14 +1142,19 @@ fieldHasIval (symbol *field)
  /*   another one instead ({.d = 5}), and reorderIlistIval() fills  */
  /*   a promoted member's slot only in that case. If the union      */
  /*   starting at SFLDS has one, return that member, its            */
@@ -92,7 +96,7 @@ index 41da1dfb5..4a055eb28 100644
 +/*   then searched like an anonymous union that ends with the      */
 +/*   member list. The walk keeps KEPT between the calls.           */
  /*-----------------------------------------------------------------*/
- static symbol *
+ symbol *
 -designatedAlternative (symbol *sflds, initList *iloop, initList **ilist, symbol **after)
 +designatedAlternative (symbol *sflds, bool isunion, initList *iloop, initList **ilist, symbol **after, symbol **kept)
  {
@@ -104,7 +108,7 @@ index 41da1dfb5..4a055eb28 100644
  
    for (f = sflds; f; f = f->next)
      {
-@@ -1148,11 +1175,81 @@ designatedAlternative (symbol *sflds, initList *iloop, initList **ilist, symbol
+@@ -1152,11 +1179,81 @@ designatedAlternative (symbol *sflds, initList *iloop, initList **ilist, symbol
      }
  
    /* only when sflds is where that union starts */
@@ -189,13 +193,13 @@ index 41da1dfb5..4a055eb28 100644
    return desig;
  }
  
-@@ -1243,13 +1340,17 @@ printIvalStruct (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oB
+@@ -1247,12 +1344,17 @@ printIvalStruct (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oB
+       if (IS_BITFIELD (sflds->type) && !SPEC_BLEN (sflds->etype))
          sflds = sflds->next;
  
-       unsigned int written = 0;     /* bytes emitted = offset of the next byte */
 +      bool isunion = SPEC_STRUCT (type)->type == UNION;       /* sflds is the first member of a union */
 +      symbol *kept = NULL;          /* for designatedAlternative() */
- 
++
        while (sflds)
          {
            unsigned int oldoffset = sflds->offset;
@@ -208,6 +212,38 @@ index 41da1dfb5..4a055eb28 100644
  
            if (desig)
              {
+diff --git a/src/pic16/glue.c b/src/pic16/glue.c
+index 2332521e7..c42ac861e 100644
+--- a/src/pic16/glue.c
++++ b/src/pic16/glue.c
+@@ -30,7 +30,7 @@
+ #include <string.h>
+ 
+ 
+-symbol *designatedAlternative (symbol *sflds, initList *iloop, initList **ilist, symbol **after);
++symbol *designatedAlternative (symbol *sflds, bool isunion, initList *iloop, initList **ilist, symbol **after, symbol **kept);
+ bool fieldHasIval (symbol *field);
+ 
+ extern symbol *interrupts[256];
+@@ -885,12 +885,17 @@ pic16_printIvalStruct (symbol *sym, sym_link *type, initList *ilist, char ptype,
+       if (IS_BITFIELD (sflds->type) && !SPEC_BLEN (sflds->etype))
+         sflds = sflds->next;
+ 
++  bool isunion = SPEC_STRUCT (type)->type == UNION;       /* sflds is the first member of a union */
++  symbol *kept = NULL;          /* for designatedAlternative() */
++
+   while (sflds)
+     {
+       unsigned int oldoffset = sflds->offset;
+       initList *desigilist = NULL;
+       symbol *after = NULL;
+-      symbol *desig = designatedAlternative (sflds, iloop, &desigilist, &after);
++      symbol *desig = designatedAlternative (sflds, isunion, iloop, &desigilist, &after, &kept);
++
++      isunion = false;
+ 
+       if (desig)
+         {
 diff --git a/support/regression/tests/bug-3393-designated.c b/support/regression/tests/bug-3393-designated.c
 index f5a4baf4b..60410cbdb 100644
 --- a/support/regression/tests/bug-3393-designated.c

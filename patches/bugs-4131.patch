@@ -128,10 +128,10 @@ index 42e933f02..4c6490b2a 100644
        geniCodeReturnStruct (tree->right, lvl);
        return NULL;
 diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
-index 42af51e8e..54110ccf8 100644
+index e9e9598fc..bc9d769e2 100644
 --- a/src/mcs51/gen.c
 +++ b/src/mcs51/gen.c
-@@ -5499,11 +5499,10 @@ genRet (iCode *ic)
+@@ -5501,11 +5501,10 @@ genRet (iCode *ic)
    size = AOP_SIZE (IC_LEFT (ic));
    const bool bigreturn = IS_STRUCT (operandType (IC_LEFT (ic)));
  

@@ -51,10 +51,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/void-size.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 221c99108..8685fa8e3 100644
+index a75ff0ecc..05861a058 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -6378,11 +6378,16 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -6528,11 +6528,16 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
          struct dbuf_s dbuf;
          int size = getSize (tree->right->ftype);
  
@@ -72,7 +72,7 @@ index 221c99108..8685fa8e3 100644
            werrorfl (tree->filename, tree->lineno, E_SIZEOF_INCOMPLETE_TYPE);
          if (IS_BITFIELD (tree->right->ftype))
            werror (E_SIZEOF_BITFLD);
-@@ -7118,11 +7123,17 @@ sizeofOp (sym_link *type)
+@@ -7287,11 +7292,17 @@ sizeofOp (sym_link *type)
    checkTypeSanity (type, "(sizeof)");
  
    /* get the size and convert it to character  */
@@ -93,7 +93,7 @@ index 221c99108..8685fa8e3 100644
    if (IS_BITFIELD (type))
      werror (E_SIZEOF_BITFLD);
 diff --git a/src/SDCCerr.c b/src/SDCCerr.c
-index 1980fbec6..bb1514df7 100644
+index 4a579da86..cc0c04750 100644
 --- a/src/SDCCerr.c
 +++ b/src/SDCCerr.c
 @@ -418,7 +418,7 @@ struct
@@ -106,7 +106,7 @@ index 1980fbec6..bb1514df7 100644
       "possible code generation error at %s line %d,\n"
       " please report problem and send source code at sdcc-user list on sourceforge.net"},
 diff --git a/src/SDCCerr.h b/src/SDCCerr.h
-index 6069b6bbd..b9332f516 100644
+index 4b318ea36..666f763b1 100644
 --- a/src/SDCCerr.h
 +++ b/src/SDCCerr.h
 @@ -205,7 +205,7 @@ enum {
@@ -228,10 +228,10 @@ index db062ff3e..ba72208fb 100644
    recordPointerCheck (rop, NULL, POINTER_ARITHMETIC);
  
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index 32957539c..7a77182a9 100644
+index ff5d86ae4..94530fd67 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
-@@ -3831,16 +3831,24 @@ value *
+@@ -3838,16 +3838,24 @@ value *
  valForCastAggr (ast * aexpr, sym_link * type, ast * cnst, int op)
  {
    value *val;

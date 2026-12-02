@@ -37,10 +37,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bool-bitfield-init.c
 
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index 1374b0f61..70f6f2e7c 100644
+index e5ce80b56..1f0a7f9b3 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
-@@ -1063,7 +1063,11 @@ printIvalBitFields (symbol *root, symbol ** sym, initList ** ilist, struct dbuf_
+@@ -1067,7 +1067,11 @@ printIvalBitFields (symbol *root, symbol **sym, initList **ilist, struct dbuf_s
                werror (W_LIT_OVERFLOW);
              }
  

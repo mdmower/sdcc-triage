@@ -19,10 +19,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  1 file changed, 8 insertions(+)
 
 diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
-index 75c3f3b65..9d29d14df 100644
+index 5e3c96f20..d0744a381 100644
 --- a/src/mcs51/gen.c
 +++ b/src/mcs51/gen.c
-@@ -5485,6 +5485,14 @@ genRet (iCode *ic)
+@@ -5487,6 +5487,14 @@ genRet (iCode *ic)
    size = AOP_SIZE (IC_LEFT (ic));
    const bool bigreturn = IS_STRUCT (operandType (IC_LEFT (ic)));
  

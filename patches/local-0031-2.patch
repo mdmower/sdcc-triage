@@ -44,11 +44,11 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  2 files changed, 149 insertions(+), 6 deletions(-)
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 8685fa8e3..06101b96a 100644
+index 05861a058..c17efe935 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -4287,6 +4287,37 @@ isIncompleteAggregateType (sym_link *type)
-   return IS_STRUCT (type) && !getSize (type);
+@@ -4408,6 +4408,37 @@ checkNullToNonoptional (sym_link *target, ast *expr)
+     checkNullToNonoptional (target, expr->right);
  }
  
 +/*--------------------------------------------------------------------*/
@@ -85,7 +85,7 @@ index 8685fa8e3..06101b96a 100644
  /*--------------------------------------------------------------------*/
  /* decorateType - compute type for this tree, also does type checking.*/
  /* This is done bottom up, since type has to flow upwards.            */
-@@ -4764,8 +4795,7 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -4899,8 +4930,7 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
  
            /* if right is a literal and has the same size with left,
               then also sync their signedness to avoid unnecessary cast */
@@ -95,7 +95,7 @@ index 8685fa8e3..06101b96a 100644
  
            TRVAL (tree) = LRVAL (tree) = RRVAL (tree) = 1;
  
-@@ -5020,8 +5050,7 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -5155,8 +5185,7 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
  
        /* if right is a literal and has the same size with left,
           then also sync their signedness to avoid unnecessary cast */

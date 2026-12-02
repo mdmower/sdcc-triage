@@ -46,10 +46,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/block-extern-const.c
 
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index 53f5e8e27..1b9ff23db 100644
+index 6966466e5..ac43e7331 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -2439,7 +2439,7 @@ checkSClass (symbol *sym, bool isProto)
+@@ -2445,7 +2445,7 @@ checkSClass (symbol *sym, bool isProto)
  
    /* global variables declared const put into code */
    /* if no other storage class specified */
@@ -58,7 +58,7 @@ index 53f5e8e27..1b9ff23db 100644
      {
        /* find the first non-array link */
        sym_link *t = sym->type;
-@@ -2453,7 +2453,7 @@ checkSClass (symbol *sym, bool isProto)
+@@ -2459,7 +2459,7 @@ checkSClass (symbol *sym, bool isProto)
      }
  
    /* global variable in read-only code space should be a constant */

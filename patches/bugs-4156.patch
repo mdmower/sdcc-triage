@@ -20,7 +20,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  1 file changed, 5 insertions(+)
 
 diff --git a/src/SDCCcse.c b/src/SDCCcse.c
-index 19705bf1f..d7c85c212 100644
+index 65a8955e1..366929380 100644
 --- a/src/SDCCcse.c
 +++ b/src/SDCCcse.c
 @@ -502,9 +502,14 @@ DEFSETFUNC (findPointerSet)

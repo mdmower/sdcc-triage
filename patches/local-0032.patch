@@ -34,10 +34,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/const-enum-init.c
 
 diff --git a/src/SDCCgenconstprop.cc b/src/SDCCgenconstprop.cc
-index 88c9cffc7..1c4084315 100644
+index 03e69c2c8..26cb7949f 100644
 --- a/src/SDCCgenconstprop.cc
 +++ b/src/SDCCgenconstprop.cc
-@@ -239,7 +239,7 @@ getOperandValinfo (const iCode *ic, const operand *op, bool analysis_only)
+@@ -240,7 +240,7 @@ getOperandValinfo (const iCode *ic, const operand *op, bool analysis_only)
    sym_link *type = operandType (op);
  
    if (IS_INTEGRAL (type) && bitsForType (type) < 64 && !IS_OP_VOLATILE (op) && // Todo: More exact check than this bits thing?

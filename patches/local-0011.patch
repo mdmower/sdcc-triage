@@ -31,7 +31,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/bitfield-width-expr.c
 
 diff --git a/src/SDCC.y b/src/SDCC.y
-index d0edec21f..bc7840d3e 100644
+index 690090ffd..4b1a8a745 100644
 --- a/src/SDCC.y
 +++ b/src/SDCC.y
 @@ -1094,9 +1094,10 @@ member_declarator
