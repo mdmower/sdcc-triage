@@ -81,3 +81,5 @@ local-0029.patch	0e5d32b383b7e4b1e69f5c4faf7d39f03ecf069a	series	[local #0029] P
 local-0030.patch	aa3f9efda9b437cc6e29a6702fe71aed089d816a	series	[local #0030] Use one symbol for an object that a block declares extern
 local-0031-1.patch	36f301a47561ba733881f5524c8b7e8e8a416cf4	series	[local #0031] Compute a bitwise operator of two char constants in int
 local-0031-2.patch	1a303222d4c1815ec073e50bf353c3c3ff5a0f19	series	[local #0031] Keep the signedness of a char literal operand that is promoted
+local-0032.patch	a3bddd9bc2516c23267b877eaa89dc83879cc155	series	[local #0032] Propagate the initializer of a const object only when it is a literal
+local-0037.patch	ce18ef879a809b6bb052ef1097a1466925028125	series	[local #0037] Convert a constant for a bool bit-field to 0 or 1

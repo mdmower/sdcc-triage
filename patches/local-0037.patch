@@ -1,0 +1,342 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Tue, 1 Dec 2026 22:03:22 -0800
+Subject: [PATCH] [local #0037] Convert a constant for a bool bit-field to 0 or
+ 1
+
+A constant other than 0 and 1 that initializes a bool bit-field, or
+that is assigned to one, was cut to its low bit. C converts the
+constant to bool, so each value other than 0 gives 1.
+
+    struct sb { bool b0 : 1; bool b1 : 1; unsigned char n : 3; };
+
+    struct sb g = {2, 4, 5};    /* 0x14, and 0x17 is correct */
+
+    void f (void)
+    {
+      g.b0 = 2;                 /* stored 0, and 1 is correct */
+    }
+
+printIvalBitFields() masked the value of each bit-field with the width
+of the member. It now takes 1 for a bool bit-field whose value is not
+0.
+
+geniCodeCast() changed the type of a cast to a bool bit-field to bool
+only for an operand that is not a literal, so valCastLiteral() kept the
+integer value of a literal. geniCodeCast() now changes the type before
+it tests for a literal.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCglue.c                                |   6 +-
+ src/SDCCicode.c                               |  13 +-
+ .../regression/tests/bool-bitfield-assign.c   | 111 +++++++++++++++
+ support/regression/tests/bool-bitfield-init.c | 126 ++++++++++++++++++
+ 4 files changed, 249 insertions(+), 7 deletions(-)
+ create mode 100644 support/regression/tests/bool-bitfield-assign.c
+ create mode 100644 support/regression/tests/bool-bitfield-init.c
+
+diff --git a/src/SDCCglue.c b/src/SDCCglue.c
+index 1374b0f61..70f6f2e7c 100644
+--- a/src/SDCCglue.c
++++ b/src/SDCCglue.c
+@@ -1063,7 +1063,11 @@ printIvalBitFields (symbol *root, symbol ** sym, initList ** ilist, struct dbuf_
+               werror (W_LIT_OVERFLOW);
+             }
+ 
+-          ival |= (ullFromVal (val) & (0xffffffffffffffffull >> (64 - bit_length))) << bit_start;
++          /* a bool bit-field is 1 for each value other than 0 */
++          if (SPEC_NOUN (lsym->etype) == V_BBITFIELD)
++            ival |= (floatFromVal (val) ? 1ull : 0ull) << bit_start;
++          else
++            ival |= (ullFromVal (val) & (0xffffffffffffffffull >> (64 - bit_length))) << bit_start;
+           lilist = lilist ? lilist->next : NULL;
+         }
+       bit_start += bit_length;
+diff --git a/src/SDCCicode.c b/src/SDCCicode.c
+index ba72208fb..7969b6e70 100644
+--- a/src/SDCCicode.c
++++ b/src/SDCCicode.c
+@@ -2140,7 +2140,6 @@ geniCodeCast (sym_link *type, operand *op, bool implicit)
+   iCode *ic;
+   sym_link *optype;
+   sym_link *opetype = getSpec (optype = operandType (op));
+-  sym_link *restype;
+ 
+   /* one of them has size zero then error */
+   if (IS_VOID (optype))
+@@ -2169,6 +2168,13 @@ geniCodeCast (sym_link *type, operand *op, bool implicit)
+       return op;
+   }
+ 
++  /* Convert cast to _Bool bitfield members to casts to _Bool. */
++  if (IS_SPEC (type) && SPEC_NOUN (type) == V_BBITFIELD)
++    {
++      type = copyLinkChain (type);
++      SPEC_NOUN (type) = V_BOOL;
++    }
++
+   /* if this is a literal then just change the type & return */
+   if (IS_LITERAL (opetype) && op->type == VALUE && !IS_PTR (type) && !IS_PTR (optype))
+     {
+@@ -2180,11 +2186,6 @@ geniCodeCast (sym_link *type, operand *op, bool implicit)
+   ic = newiCode (CAST, operandFromLink (type), geniCodeRValue (op, false));
+   IC_RESULT (ic) = newiTempOperand (type, 0);
+ 
+-  restype = getSpec (operandType (IC_RESULT (ic)));
+-  /* Convert cast to _Bool bitfield members to casts to _Bool. */
+-  if (SPEC_NOUN (restype) == V_BBITFIELD)
+-    SPEC_NOUN (restype) = V_BOOL;
+-
+   ADDTOCHAIN (ic);
+   return IC_RESULT (ic);
+ }
+diff --git a/support/regression/tests/bool-bitfield-assign.c b/support/regression/tests/bool-bitfield-assign.c
+new file mode 100644
+index 000000000..9c55c9991
+--- /dev/null
++++ b/support/regression/tests/bool-bitfield-assign.c
+@@ -0,0 +1,111 @@
++/* bool-bitfield-assign.c
++   A constant that is assigned to a bool bit-field is converted to bool,
++   so each constant other than 0 gives 1. The bit-fields that share the
++   byte keep their values.
++
++   The initializers of automatic objects are assignments.
++ */
++
++#include <testfwk.h>
++
++#include <stdbool.h>
++
++struct sb
++{
++  bool b0 : 1;
++  bool b1 : 1;
++  unsigned char n : 3;
++};
++
++struct sb g;
++struct sb ga[2];
++volatile struct sb gv;
++
++static void
++reset (void)
++{
++  g.b0 = 0;
++  g.b1 = 0;
++  g.n = 5;
++}
++
++void
++testAssign (void)
++{
++  reset ();
++  g.b0 = 2;
++  ASSERT (g.b0 == 1 && g.b1 == 0 && g.n == 5);
++  g.b1 = 0x80;
++  ASSERT (g.b0 == 1 && g.b1 == 1 && g.n == 5);
++
++  reset ();
++  g.b1 = -2;
++  ASSERT (g.b0 == 0 && g.b1 == 1 && g.n == 5);
++  g.b0 = 256;
++  ASSERT (g.b0 == 1 && g.b1 == 1 && g.n == 5);
++
++  reset ();
++  g.b0 = 0x10000L;
++  ASSERT (g.b0 == 1 && g.b1 == 0 && g.n == 5);
++  g.b1 = 0.5;
++  ASSERT (g.b0 == 1 && g.b1 == 1 && g.n == 5);
++
++  /* the constants 0 and 1 */
++  g.b0 = 0;
++  ASSERT (g.b0 == 0 && g.b1 == 1 && g.n == 5);
++  g.b0 = 1;
++  g.b1 = 0;
++  ASSERT (g.b0 == 1 && g.b1 == 0 && g.n == 5);
++}
++
++void
++testLvalue (void)
++{
++  struct sb *p = &g;
++
++  reset ();
++  p->b1 = 4;
++  ASSERT (g.b0 == 0 && g.b1 == 1 && g.n == 5);
++
++  ga[1].n = 3;
++  ga[1].b0 = 0;
++  ga[1].b1 = 8;
++  ASSERT (ga[1].b0 == 0 && ga[1].b1 == 1 && ga[1].n == 3);
++
++  gv.n = 6;
++  gv.b1 = 0;
++  gv.b0 = 6;
++  ASSERT (gv.b0 == 1 && gv.b1 == 0 && gv.n == 6);
++}
++
++void
++testValue (void)
++{
++  unsigned char v = 2;
++
++  /* the value of an assignment is the value of the bit-field */
++  reset ();
++  g.b0 = g.b1 = 4;
++  ASSERT (g.b0 == 1 && g.b1 == 1 && g.n == 5);
++  g.n = (g.b1 = 6);
++  ASSERT (g.b0 == 1 && g.b1 == 1 && g.n == 1);
++
++  /* the compiler replaces v by the constant 2 */
++  reset ();
++  g.b0 = v;
++  ASSERT (g.b0 == 1 && g.b1 == 0 && g.n == 5);
++}
++
++void
++testAuto (void)
++{
++  struct sb a1 = {2, 4, 5};
++  struct sb a2 = {.b1 = 0xa4 & 0x80};
++
++  ASSERT (a1.b0 == 1 && a1.b1 == 1 && a1.n == 5);
++  ASSERT (a2.b0 == 0 && a2.b1 == 1 && a2.n == 0);
++
++  reset ();
++  g = (struct sb) {2, 4, 3};
++  ASSERT (g.b0 == 1 && g.b1 == 1 && g.n == 3);
++}
+diff --git a/support/regression/tests/bool-bitfield-init.c b/support/regression/tests/bool-bitfield-init.c
+new file mode 100644
+index 000000000..d93daee7b
+--- /dev/null
++++ b/support/regression/tests/bool-bitfield-init.c
+@@ -0,0 +1,126 @@
++/* bool-bitfield-init.c
++   The initializer of a bool bit-field is converted to bool, so each
++   constant other than 0 gives 1, in objects that are emitted as data.
++
++   The constant objects are emitted as data, and the others by code or
++   as data, depending on the memory model.
++ */
++
++#include <testfwk.h>
++
++#include <stdbool.h>
++
++#define FLAGS 0xa4
++
++struct sb
++{
++  bool b0 : 1;
++  bool b1 : 1;
++  unsigned char n : 3;
++};
++
++/* a struct with the bit-fields is a member */
++struct in
++{
++  unsigned char x;
++  struct sb s;
++  unsigned char y;
++};
++
++/* the bit-fields are in the second alternative */
++union u
++{
++  unsigned char raw;
++  struct
++  {
++    bool u0 : 1;
++    bool u1 : 1;
++  };
++};
++
++/* unnamed bit-fields and a second byte */
++struct h
++{
++  bool p0 : 1;
++  bool : 1;
++  bool p2 : 1;
++  bool : 0;
++  bool q0 : 1;
++};
++
++/* a bool bit-field in the second byte of the bit-fields */
++struct w
++{
++  unsigned int lo : 12;
++  bool f : 1;
++  unsigned int hi : 3;
++};
++
++const struct sb c1 = {2, 4, 5};
++const struct sb c2 = {.b1 = FLAGS & 0x80};
++const struct sb c3 = {FLAGS & 0x04, 1, 1};
++const struct sb c4 = {0.5, -2, 0};
++const struct sb c5 = {256, 0x10000L, 7};
++const struct sb c6 = {FLAGS & 0x01, 0, 5};
++const struct sb c7 = {1, 0, 2};
++const struct sb ca[3] = {{2, 0, 1}, {0, 8, 2}, {.n = 3, .b0 = 0x40}};
++const struct in ci = {0x11, {4, 4, 4}, 0x22};
++const union u cu = {.u1 = 2};
++const struct h ch = {2, 2, 2};
++const struct w cw = {0xabc, 0x10, 5};
++
++struct sb g1 = {2, 4, 5};
++struct sb g2 = {.b1 = FLAGS & 0x80};
++struct w gw = {0xabc, 0x10, 5};
++
++void
++testConst (void)
++{
++  ASSERT (c1.b0 == 1 && c1.b1 == 1 && c1.n == 5);
++  ASSERT (c2.b0 == 0 && c2.b1 == 1 && c2.n == 0);
++  ASSERT (c3.b0 == 1 && c3.b1 == 1 && c3.n == 1);
++  ASSERT (c4.b0 == 1 && c4.b1 == 1 && c4.n == 0);
++  ASSERT (c5.b0 == 1 && c5.b1 == 1 && c5.n == 7);
++
++  /* the constants 0 and 1 */
++  ASSERT (c6.b0 == 0 && c6.b1 == 0 && c6.n == 5);
++  ASSERT (c7.b0 == 1 && c7.b1 == 0 && c7.n == 2);
++}
++
++void
++testConstAggregate (void)
++{
++  ASSERT (ca[0].b0 == 1 && ca[0].b1 == 0 && ca[0].n == 1);
++  ASSERT (ca[1].b0 == 0 && ca[1].b1 == 1 && ca[1].n == 2);
++  ASSERT (ca[2].b0 == 1 && ca[2].b1 == 0 && ca[2].n == 3);
++
++  ASSERT (ci.x == 0x11 && ci.s.b0 == 1 && ci.s.b1 == 1 && ci.s.n == 4 && ci.y == 0x22);
++
++  ASSERT (cu.u0 == 0 && cu.u1 == 1);
++}
++
++void
++testConstLayout (void)
++{
++  ASSERT (ch.p0 == 1 && ch.p2 == 1 && ch.q0 == 1);
++
++  ASSERT (cw.lo == 0xabc && cw.f == 1 && cw.hi == 5);
++}
++
++void
++testGlobal (void)
++{
++  ASSERT (g1.b0 == 1 && g1.b1 == 1 && g1.n == 5);
++  ASSERT (g2.b0 == 0 && g2.b1 == 1 && g2.n == 0);
++  ASSERT (gw.lo == 0xabc && gw.f == 1 && gw.hi == 5);
++}
++
++void
++testStatic (void)
++{
++  static const struct sb sc = {FLAGS & 0x20, 6, 3};
++  static struct sb s1 = {2, 4, 5};
++
++  ASSERT (sc.b0 == 1 && sc.b1 == 1 && sc.n == 3);
++  ASSERT (s1.b0 == 1 && s1.b1 == 1 && s1.n == 5);
++}
