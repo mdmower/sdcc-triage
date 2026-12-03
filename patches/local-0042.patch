@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 2 Dec 2026 15:14:33 -0800
+Subject: [PATCH] [local #0042] Subtract 0x10000 for the surrogate pairs of
+ UTF-16 string literals
+
+utf_16_from_utf_32() subtracted 0x100000 from code points above U+FFFF
+before it split them into surrogate pairs, and it asserted that these
+code points are 0x100000 or higher. UTF-16 subtracts 0x10000. The
+compiler reported an internal error for the characters U+10000 to
+U+FFFFF, and the high surrogates for U+100000 to U+10FFFF were 0x3c0
+too low:
+
+    u"\U0001f600"    /* internal error, and d83d de00 is correct */
+    u"\U0010ffff"    /* d83f dfff, and dbff dfff is correct */
+
+Both constants are now 0x10000.
+
+Adds tests/utf16-surrogate.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCutil.c                             |  4 +-
+ support/regression/tests/utf16-surrogate.c | 72 ++++++++++++++++++++++
+ 2 files changed, 74 insertions(+), 2 deletions(-)
+ create mode 100644 support/regression/tests/utf16-surrogate.c
+
+diff --git a/src/SDCCutil.c b/src/SDCCutil.c
+index c5038cbe8..cc585c2d9 100644
+--- a/src/SDCCutil.c
++++ b/src/SDCCutil.c
+@@ -1197,8 +1197,8 @@ const uint16_t *utf_16_from_utf_32 (size_t *utf_16_len, const uint32_t *utf_32,
+         }
+ 
+       // Code point in supplementary plane.
+-      wassert (codepoint >= 0x100000 && codepoint <= 0x10ffff);
+-      codepoint -= 0x100000;
++      wassert (codepoint >= 0x10000 && codepoint <= 0x10ffff);
++      codepoint -= 0x10000;
+ 
+       utf_16[(*utf_16_len)++] = ((codepoint >> 10) & 0x3ff) + 0xd800;
+       utf_16[(*utf_16_len)++] = (codepoint & 0x3ff) + 0xdc00;
+diff --git a/support/regression/tests/utf16-surrogate.c b/support/regression/tests/utf16-surrogate.c
+new file mode 100644
+index 000000000..8b36f4ca2
+--- /dev/null
++++ b/support/regression/tests/utf16-surrogate.c
+@@ -0,0 +1,72 @@
++/* utf16-surrogate.c
++   Characters above U+FFFF in UTF-16 string literals are stored as surrogate
++   pairs.
++ */
++
++#include <testfwk.h>
++
++#if defined(__SDCC) || defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__APPLE__) && !defined(__OpenBSD__) // macOS and OpenBSD lack uchar.h.
++#include <uchar.h> // For char16_t
++#define HAVE_UCHAR
++#endif
++
++#define ELEMENTS(a) (sizeof (a) / sizeof ((a)[0]))
++
++#ifdef HAVE_UCHAR
++/* The first and the last code point above U+FFFF, and the code points on both
++   sides of U+100000. */
++static const char16_t s16[] = u"\U00010000\U000fffff\U00100000\U0010ffff";
++static const char16_t e16[] = {0xd800, 0xdc00, 0xdbbf, 0xdfff, 0xdbc0, 0xdc00, 0xdbff, 0xdfff, 0};
++
++/* A universal character name and a character of the source, between
++   characters that take one element each. */
++static const char16_t m16[] = u"A\U0001f600€😀\U00010437z";
++static const char16_t em16[] = {'A', 0xd83d, 0xde00, 0x20ac, 0xd83d, 0xde00, 0xd801, 0xdc37, 'z', 0};
++#endif
++
++void
++testPairs (void)
++{
++#ifdef HAVE_UCHAR
++  unsigned char i;
++
++  ASSERT (ELEMENTS (s16) == ELEMENTS (e16));
++  for (i = 0; i < ELEMENTS (e16); i++)
++    ASSERT (s16[i] == e16[i]);
++#endif
++}
++
++void
++testMixed (void)
++{
++#ifdef HAVE_UCHAR
++  unsigned char i;
++
++  ASSERT (ELEMENTS (m16) == ELEMENTS (em16));
++  for (i = 0; i < ELEMENTS (em16); i++)
++    ASSERT (m16[i] == em16[i]);
++#endif
++}
++
++/* An array with automatic storage duration, adjacent string literals, and a
++   pointer to a string literal. */
++void
++testLocal (void)
++{
++#ifdef HAVE_UCHAR
++  char16_t a16[] = u"\U0001f600" u"A" "\U00100000";
++  const char16_t *p16 = u"\U0010fffe";
++
++  ASSERT (ELEMENTS (a16) == 6);
++  ASSERT (a16[0] == 0xd83d);
++  ASSERT (a16[1] == 0xde00);
++  ASSERT (a16[2] == 'A');
++  ASSERT (a16[3] == 0xdbc0);
++  ASSERT (a16[4] == 0xdc00);
++  ASSERT (a16[5] == 0);
++
++  ASSERT (p16[0] == 0xdbff);
++  ASSERT (p16[1] == 0xdffe);
++  ASSERT (p16[2] == 0);
++#endif
++}

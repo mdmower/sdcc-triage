@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 2 Dec 2026 11:43:56 -0800
+Subject: [PATCH] [bugs #4261] mcs51: do not give a bool cast result the
+ registers of its operand
+
+serialRegAssign lets the result of a cast take the registers of its
+operand. It also did so for results with the register type REG_BIT,
+which then were in a general-purpose register. The checks before the
+allocation of a general-purpose register do not run for REG_BIT
+results. One of these checks spills results that are live after their
+block while a live range is pushed for the rest of that block. With
+--stack-auto, a bool took the register of such a live range. The pop
+at the end of the block replaced the bool. When the allocator pushed
+the live range again in a later block, it gave the register to another
+value while the bool was live:
+
+    const bool kp = current & mask;
+    dprintf ("key c%02x r%02x %s\r\n", col, row, kp ? "down" : "up");
+    process (row, col, kp);   /* passed the top byte of the string pointer */
+
+REG_BIT results of casts now get a bit register or are spilt, which is
+what REG_BIT results of other operations get. Functions that are not
+reentrant do not have bit registers, so there these results are spilt.
+
+Adds tests/bug-4261.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/mcs51/ralloc.c                  |  8 ++-
+ support/regression/tests/bug-4261.c | 91 +++++++++++++++++++++++++++++
+ 2 files changed, 97 insertions(+), 2 deletions(-)
+ create mode 100644 support/regression/tests/bug-4261.c
+
+diff --git a/src/mcs51/ralloc.c b/src/mcs51/ralloc.c
+index 2e6af78d8..7b79a017a 100644
+--- a/src/mcs51/ralloc.c
++++ b/src/mcs51/ralloc.c
+@@ -1463,8 +1463,12 @@ serialRegAssign (eBBlock ** ebbs, int count)
+                           symbol *right = OP_SYMBOL (IC_RIGHT (ic));
+ 
+                           /* A spilt operand can still carry the registers it once had. They mean
+-                             nothing now, and taking r0 or r1 from them would bypass mcs51_ptrRegReq. */
+-                          if (!right->isspilt && right->regs[j] && (right->regType != REG_BIT))
++                             nothing now, and taking r0 or r1 from them would bypass mcs51_ptrRegReq.
++                             REG_BIT results do not take their operands' registers. The checks above
++                             for general-purpose registers, such as the check for a block-level
++                             spill, do not run for them. */
++                          if (!right->isspilt && right->regs[j] && (right->regType != REG_BIT) &&
++                              (sym->regType != REG_BIT))
+                             sym->regs[j] = allocThisReg (right->regs[j]);
+                         }
+                       if (!sym->regs[j])
+diff --git a/support/regression/tests/bug-4261.c b/support/regression/tests/bug-4261.c
+new file mode 100644
+index 000000000..87259c8a5
+--- /dev/null
++++ b/support/regression/tests/bug-4261.c
+@@ -0,0 +1,91 @@
++/* bug-4261.c
++   With --stack-auto, the mcs51 register allocator placed the bool result of
++   a cast in the general-purpose register of the operand while the pointer
++   from that register was pushed for the rest of the block. The pop at the
++   end of the block replaced the bool, which the code reads after the block.
++ */
++
++#include <testfwk.h>
++
++#include <stdbool.h>
++
++typedef unsigned char u8;
++
++u8 matrix[2];
++u8 matrix_prev[2];
++
++u8 reports;
++u8 calls;
++u8 down;
++u8 up;
++
++void
++report (const char *fmt, ...)
++{
++  (void)fmt;
++  reports++;
++}
++
++void
++process (u8 row, u8 col, bool pressed)
++{
++  calls++;
++  if (row)
++    return;
++  if (pressed)
++    down |= 1 << col;
++  else
++    up |= 1 << col;
++}
++
++u8
++task (void)
++{
++  u8 snapshot[2];
++  for (u8 i = 0; i < 2; i++)
++    snapshot[i] = matrix[i];
++
++  bool changed = false;
++
++  for (u8 col = 0; col < 2; col++)
++    {
++      const u8 current = snapshot[col];
++      const u8 changes = current ^ matrix_prev[col];
++      if (!changes)
++        continue;
++      changed = true;
++
++      u8 mask = 1;
++      for (u8 row = 0; row < 1; row++, mask <<= 1)
++        {
++          if (changes & mask)
++            {
++              const bool kp = current & mask;
++              report ("key c%02x r%02x %s\r\n", col, row, kp ? "down" : "up");
++              process (row, col, kp);
++            }
++        }
++      matrix_prev[col] = current;
++    }
++  return changed;
++}
++
++void
++testBug (void)
++{
++  matrix[0] = 0x01;
++  matrix[1] = 0x00;
++  matrix_prev[0] = 0x00;
++  matrix_prev[1] = 0x01;
++
++  ASSERT (task ());
++  ASSERT (reports == 2);
++  ASSERT (calls == 2);
++  ASSERT (down == 0x01);
++  ASSERT (up == 0x02);
++  ASSERT (matrix_prev[0] == 0x01);
++  ASSERT (matrix_prev[1] == 0x00);
++
++  ASSERT (!task ());
++  ASSERT (calls == 2);
++}

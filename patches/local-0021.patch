@@ -1,0 +1,290 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 2 Dec 2026 15:34:49 -0800
+Subject: [PATCH] [local #0021] Compute the range of case values for a jump
+ table in long long
+
+sdcc did not finish compiling this function or the bug #3034 program.
+
+    unsigned char f (long v)
+    {
+      switch (v)
+        {
+        case -2000000000:
+          return 1;
+        case 2000000000:
+          return 2;
+        }
+      return 0;
+    }
+
+geniCodeJumpTable() computed the range from the lowest to the highest
+case value in int, and for these values the range is above INT_MAX.
+Signed overflow is undefined, and GCC compiles the test `max-min < 0`,
+which r11671 added for bug #3034, as `max < min`. That comparison is
+false for all lists of case values, because createCase() sorts them.
+With wraparound, the range and the size of the jump table were
+negative, so the function selected the jump table, and its loop added
+a label for each value from the lowest to the highest case value. For
+a jump table whose highest case value is INT_MAX, the loop did not
+end, because its int variable cannot be above INT_MAX.
+
+The variables for the case values are long long now. The test for a
+negative difference is removed, because the function returns for
+every range above maxCount.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCicode.c                             |  12 +-
+ support/regression/tests/switch-case-span.c | 198 ++++++++++++++++++++
+ 2 files changed, 204 insertions(+), 6 deletions(-)
+ create mode 100644 support/regression/tests/switch-case-span.c
+
+diff --git a/src/SDCCicode.c b/src/SDCCicode.c
+index 7969b6e70..16fd922ae 100644
+--- a/src/SDCCicode.c
++++ b/src/SDCCicode.c
+@@ -4302,8 +4302,10 @@ exit:
+ int
+ geniCodeJumpTable (operand * cond, value * caseVals, ast * tree)
+ {
+-  int min, max, cnt = 1;
+-  int i, t;
++  /* The case values are int. These are long long, so that */
++  /* the arithmetic on them does not overflow.             */
++  long long min, max, i, t;
++  int cnt = 1;
+   value *vch, *maxVal;
+   iCode *ic;
+   symbol *falseLabel, *caseLabel;
+@@ -4335,8 +4337,6 @@ geniCodeJumpTable (operand * cond, value * caseVals, ast * tree)
+   max = (int) ulFromVal (vch);
+   maxVal = vch;
+ 
+-  if (max-min < 0)
+-    return 0;
+   /* Exit if the range is too large to handle with a jump table. */
+   if (1 + max - min > port->jumptableCost.maxCount)
+     return 0;
+@@ -4387,7 +4387,7 @@ geniCodeJumpTable (operand * cond, value * caseVals, ast * tree)
+     }
+ 
+   /* Compute the total size cost of a jump table. */
+-  sizeofJumpTable = (1 + max - min) * port->jumptableCost.sizeofElement
++  sizeofJumpTable = (int) (1 + max - min) * port->jumptableCost.sizeofElement
+     + port->jumptableCost.sizeofDispatch + sizeofMinCost + sizeofMaxCost;
+ 
+   /* Compute the total size cost of a match & jump sequence */
+@@ -4437,7 +4437,7 @@ geniCodeJumpTable (operand * cond, value * caseVals, ast * tree)
+         {
+           dbuf_init (&dbuf, 128);
+           /* Explicit case: make a new label for it. */
+-          dbuf_printf (&dbuf, "_case_%d_%d%s", tree->values.switchVals.swNum, i,
++          dbuf_printf (&dbuf, "_case_%d_%d%s", tree->values.switchVals.swNum, (int) i,
+                        tree->values.switchVals.swSuffix ? tree->values.switchVals.swSuffix : "");
+           caseLabel = newiTempLabel (dbuf_c_str (&dbuf));
+           addSet (&labels, caseLabel);
+diff --git a/support/regression/tests/switch-case-span.c b/support/regression/tests/switch-case-span.c
+new file mode 100644
+index 000000000..b8b28ea2f
+--- /dev/null
++++ b/support/regression/tests/switch-case-span.c
+@@ -0,0 +1,198 @@
++/** switch-case-span.c
++    Switch statements on a 32-bit condition whose lowest and highest case
++    values are more than 0x7fffffff apart, and jump tables that end at the
++    lowest or at the highest value of the type.
++ */
++
++#include <testfwk.h>
++
++#include <stdint.h>
++
++static unsigned char
++signedSpan (int32_t v)
++{
++  switch (v)
++    {
++    case -2000000000:
++      return 1;
++    case 2000000000:
++      return 2;
++    default:
++      return 0;
++    }
++}
++
++static unsigned char
++unsignedSpan (uint32_t v)
++{
++  switch (v)
++    {
++    case 0x60000000:
++      return 1;
++    case 0x90000000:
++      return 2;
++    default:
++      return 0;
++    }
++}
++
++static unsigned char
++signedLimits (int32_t v)
++{
++  switch (v)
++    {
++    case -2147483647 - 1:
++      return 1;
++    case 2147483647:
++      return 2;
++    default:
++      return 0;
++    }
++}
++
++/* Consecutive values on both sides of 0x80000000 */
++static unsigned char
++unsignedMiddle (uint32_t v)
++{
++  switch (v)
++    {
++    case 0x7ffffffe:
++      return 1;
++    case 0x7fffffff:
++      return 2;
++    case 0x80000000:
++      return 3;
++    case 0x80000001:
++      return 4;
++    default:
++      return 0;
++    }
++}
++
++static unsigned char
++signedTop (int32_t v)
++{
++  switch (v)
++    {
++    case 2147483640:
++      return 1;
++    case 2147483641:
++    case 2147483642:
++    case 2147483643:
++    case 2147483644:
++    case 2147483645:
++    case 2147483646:
++      return 2;
++    case 2147483647:
++      return 3;
++    default:
++      return 0;
++    }
++}
++
++static unsigned char
++signedBottom (int32_t v)
++{
++  switch (v)
++    {
++    case -2147483647 - 1:
++      return 1;
++    case -2147483647:
++    case -2147483646:
++    case -2147483645:
++    case -2147483644:
++    case -2147483643:
++    case -2147483642:
++      return 2;
++    case -2147483641:
++      return 3;
++    default:
++      return 0;
++    }
++}
++
++static unsigned char
++unsignedTop (uint32_t v)
++{
++  switch (v)
++    {
++    case 0xfffffff8:
++      return 1;
++    case 0xfffffff9:
++    case 0xfffffffa:
++    case 0xfffffffb:
++    case 0xfffffffc:
++    case 0xfffffffd:
++    case 0xfffffffe:
++      return 2;
++    case 0xffffffff:
++      return 3;
++    default:
++      return 0;
++    }
++}
++
++void
++testSpan (void)
++{
++  ASSERT (signedSpan (-2000000000) == 1);
++  ASSERT (signedSpan (2000000000) == 2);
++  ASSERT (signedSpan (-1999999999) == 0);
++  ASSERT (signedSpan (1999999999) == 0);
++  ASSERT (signedSpan (0) == 0);
++
++  ASSERT (unsignedSpan (0x60000000) == 1);
++  ASSERT (unsignedSpan (0x90000000) == 2);
++  ASSERT (unsignedSpan (0x60000001) == 0);
++  ASSERT (unsignedSpan (0x8fffffff) == 0);
++  ASSERT (unsignedSpan (0x10000000) == 0);
++  ASSERT (unsignedSpan (0) == 0);
++}
++
++void
++testLimits (void)
++{
++  ASSERT (signedLimits (-2147483647 - 1) == 1);
++  ASSERT (signedLimits (2147483647) == 2);
++  ASSERT (signedLimits (-2147483647) == 0);
++  ASSERT (signedLimits (2147483646) == 0);
++  ASSERT (signedLimits (0) == 0);
++  ASSERT (signedLimits (-1) == 0);
++
++  ASSERT (unsignedMiddle (0x7ffffffd) == 0);
++  ASSERT (unsignedMiddle (0x7ffffffe) == 1);
++  ASSERT (unsignedMiddle (0x7fffffff) == 2);
++  ASSERT (unsignedMiddle (0x80000000) == 3);
++  ASSERT (unsignedMiddle (0x80000001) == 4);
++  ASSERT (unsignedMiddle (0x80000002) == 0);
++  ASSERT (unsignedMiddle (0) == 0);
++  ASSERT (unsignedMiddle (0xffffffff) == 0);
++}
++
++void
++testJumpTable (void)
++{
++  ASSERT (signedTop (2147483639) == 0);
++  ASSERT (signedTop (2147483640) == 1);
++  ASSERT (signedTop (2147483641) == 2);
++  ASSERT (signedTop (2147483646) == 2);
++  ASSERT (signedTop (2147483647) == 3);
++  ASSERT (signedTop (-2147483647 - 1) == 0);
++  ASSERT (signedTop (0) == 0);
++
++  ASSERT (signedBottom (-2147483647 - 1) == 1);
++  ASSERT (signedBottom (-2147483647) == 2);
++  ASSERT (signedBottom (-2147483642) == 2);
++  ASSERT (signedBottom (-2147483641) == 3);
++  ASSERT (signedBottom (-2147483640) == 0);
++  ASSERT (signedBottom (2147483647) == 0);
++  ASSERT (signedBottom (0) == 0);
++
++  ASSERT (unsignedTop (0xfffffff7) == 0);
++  ASSERT (unsignedTop (0xfffffff8) == 1);
++  ASSERT (unsignedTop (0xfffffff9) == 2);
++  ASSERT (unsignedTop (0xfffffffe) == 2);
++  ASSERT (unsignedTop (0xffffffff) == 3);
++  ASSERT (unsignedTop (0) == 0);
++  ASSERT (unsignedTop (0x7fffffff) == 0);
++}

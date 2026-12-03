@@ -1,0 +1,768 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 2 Dec 2026 15:41:30 -0800
+Subject: [PATCH] [local #0024] Initialize union alternatives by the order of
+ the initializers in the list
+
+An initializer without a designator is for the member behind the one that
+the initializer ahead of it is for (C11 6.7.9p17). Behind a designator
+for a member of a later union alternative, nextInitSlot() skipped the
+other members of that alternative. The initializer was then given to the
+member behind the union, or dropped when the type is a union. In
+
+    union { unsigned int raw; struct { unsigned char lo, hi; }; } g = {.lo = 0x34, 0x12};
+
+hi did not get 0x12. nextInitSlot() now skips the members that
+differentAlternatives() finds in another alternative than the member
+ahead.
+
+An initializer for a member of one alternative replaces the initializers
+that the list has ahead of it for the other alternatives of the union
+(C11 6.7.9p19). The list of reorderIlistFull() has one entry for each
+member and does not have the order of the initializers. printIvalStruct()
+chose the alternative by its place in the union. createIvalStruct()
+stored the first designated member of a union type, or each designated
+member of an anonymous union. For the union above, {.raw = 0x0101, .lo =
+2} kept the value of raw (local #0025). reorderIlistFull() now removes
+the entries that an initializer replaces, in the new
+dropOtherAlternatives(), and gives warning 203 for each.
+
+The lists of reorderIlistIval() and reorderIlistCode() then have
+initializers for one alternative of each union, and these changes follow:
+
+- The inexact member of initList is removed, with the code that set and
+  read it.
+- designatedAlternative() returns the last member that has an initializer
+  in a later alternative, for any number of initializers there.
+- designatedIlist() reorders each list that has a designator when the
+  type has a member in a later union alternative. createIvalStruct()
+  walked some of these lists as written.
+- reorderIlistCode() gives warning 147 for an initializer behind the last
+  member, because createIvalStruct() does not get that initializer in the
+  reordered list.
+
+Adds tests/designated-alternative-order.c to the regression tests and to
+the valdiag tests.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCast.c                                 |  32 +-
+ src/SDCCglue.c                                |  17 +-
+ src/SDCCval.c                                 |  86 +++--
+ src/SDCCval.h                                 |   2 -
+ .../tests/designated-alternative-order.c      | 355 ++++++++++++++++++
+ .../tests/designated-alternative-order.c      |  46 +++
+ 6 files changed, 481 insertions(+), 57 deletions(-)
+ create mode 100644 support/regression/tests/designated-alternative-order.c
+ create mode 100644 support/valdiag/tests/designated-alternative-order.c
+
+diff --git a/src/SDCCast.c b/src/SDCCast.c
+index 978f1fd75..1bde6e5c3 100644
+--- a/src/SDCCast.c
++++ b/src/SDCCast.c
+@@ -1347,13 +1347,11 @@ findStructField (symbol *fields, symbol *target)
+ /*   designated initializers that the list starts with, and give   */
+ /*   the initializers without a designator to the members behind   */
+ /*   the last designated one?  Not when two designated members are */
+-/*   in different alternatives of a union, when a designator       */
+-/*   follows an initializer without one, or when the list is       */
+-/*   inexact (see unbraceAnonInit()). Not either when initializers */
+-/*   without a designator follow and a designated member is behind */
+-/*   the last designated one. One of them can then be for a member */
+-/*   that has an initializer, or for a member of another           */
+-/*   alternative than a designated one.                            */
++/*   in different alternatives of a union, or when a designator    */
++/*   follows an initializer without one. Not either when           */
++/*   initializers without a designator follow and a designated     */
++/*   member is behind the last designated one. One of them can     */
++/*   then be for a member that has an initializer.                 */
+ /*-----------------------------------------------------------------*/
+ static bool
+ sameAlternative (symbol *fields, initList *iloop)
+@@ -1361,10 +1359,10 @@ sameAlternative (symbol *fields, initList *iloop)
+   initList *jloop, *rest;
+ 
+   /* rest is the first initializer without a designator */
+-  for (rest = iloop; rest && rest->designation && !rest->inexact; rest = rest->next)
++  for (rest = iloop; rest && rest->designation; rest = rest->next)
+     ;
+   for (jloop = rest; jloop; jloop = jloop->next)
+-    if (jloop->designation || jloop->inexact)
++    if (jloop->designation)
+       return false;
+ 
+   for (; iloop != rest; iloop = iloop->next)
+@@ -1433,13 +1431,15 @@ createIvalPart (ast *sym, sym_link *type, designation *desig, initList *ilist, a
+ /*   and gives the ones behind them to the members that follow the */
+ /*   last one designated. Any other list with designators is       */
+ /*   brought into that form here: one designated initializer for   */
+-/*   each member that has any. PARTS is as for reorderIlistCode(). */
++/*   each member that has any. So is each list with designators    */
++/*   for a type that has members in later alternatives of a union. */
++/*   PARTS is as for reorderIlistCode().                           */
+ /*-----------------------------------------------------------------*/
+ static initList *
+ designatedIlist (sym_link *type, initList *ilist, initList **parts)
+ {
+   initList *iloop, *jloop, *head = NULL, **end = &head;
+-  symbol *sflds = SPEC_STRUCT (type)->fields;
++  symbol *sflds = SPEC_STRUCT (type)->fields, *alt;
+   bool asis = true;
+ 
+   /* The initializers of an anonymous struct or union may be in braces of
+@@ -1463,6 +1463,14 @@ designatedIlist (sym_link *type, initList *ilist, initList **parts)
+   for (; iloop && SPEC_STRUCT (type)->type != UNION; iloop = iloop->next)
+     if (iloop->designation || (iloop->type == INIT_HOLE && ilist->init.deep->designation))
+       asis = false;
++  /* The order of a list with designators tells which member of a union's
++     alternatives an initializer is for, and which initializers it replaces
++     (C11 6.7.9p17 and p19). Only the reordering applies that. */
++  for (iloop = ilist->init.deep; iloop && !iloop->designation; iloop = iloop->next)
++    ;
++  for (alt = iloop ? sflds : NULL; alt; alt = alt->next)
++    if (alt->anonunionalias)
++      asis = false;
+   if (asis || !sflds)
+     return ilist->init.deep;
+ 
+@@ -1474,8 +1482,6 @@ designatedIlist (sym_link *type, initList *ilist, initList **parts)
+       if (iloop->type != INIT_HOLE)
+         {
+           iloop->designation = newDesignation (DESIGNATOR_STRUCT, sflds);
+-          /* for sameAlternative(), which gets these and not the list */
+-          iloop->inexact = ilist->inexact;
+           *end = iloop;
+           end = &iloop->next;
+         }
+diff --git a/src/SDCCglue.c b/src/SDCCglue.c
+index f618babf5..112f1a85e 100644
+--- a/src/SDCCglue.c
++++ b/src/SDCCglue.c
+@@ -1398,11 +1398,9 @@ designatedAlternative (symbol *fields, initList *list, symbol *sflds, bool isuni
+      the members are p, q, r, and s, and the row ends before r. So look at
+      each union that starts at sflds, from the outermost one, up to the end
+      that promoteAnonStructs() marked, for the first one that has an
+-     initializer in its other alternatives. The member of that initializer
+-     is the alternative when the union has no other initializer and the row
+-     gave none. Any other set of initializers can name two alternatives.
+-     The one written later then replaces the other (C11 6.7.9p19), and the
+-     reordered list does not have the order in which they were written. So
++     initializer in its other alternatives. The reordered list has
++     initializers for one alternative of a union only, so the last member
++     with one stands for that alternative when the row gave none. Otherwise
+      the result of the row stands, and the unions within that union are not
+      searched this way, up to its last member *kept. */
+   for (f = sflds; f && f != *kept; f = f->next)
+@@ -1451,7 +1449,7 @@ designatedAlternative (symbol *fields, initList *list, symbol *sflds, bool isuni
+       if (!nother)
+         continue;
+ 
+-      if (!desig && nother == 1 && !nfirst &&
++      if (!desig && !nfirst &&
+           (!IS_BITFIELD (other->type) || noOtherAlternative (fields, list, other)))
+         {
+           *ilist = otherilist;
+@@ -1469,9 +1467,7 @@ designatedAlternative (symbol *fields, initList *list, symbol *sflds, bool isuni
+ /* noOtherAlternative - is every member of FIELDS that has an      */
+ /*   initializer in ILIST in the same alternative as FIELD, of     */
+ /*   each union that has both?  ILIST is the reordered list, which */
+-/*   has one initializer for each of FIELDS. The answer is no for  */
+-/*   a list that reorderIlistIval() marked as inexact, which can   */
+-/*   lack an initializer for a member of another alternative.      */
++/*   has one initializer for each of FIELDS.                       */
+ /*-----------------------------------------------------------------*/
+ static bool
+ noOtherAlternative (symbol *fields, initList *ilist, symbol *field)
+@@ -1479,9 +1475,6 @@ noOtherAlternative (symbol *fields, initList *ilist, symbol *field)
+   initList *iloop = ilist->init.deep;
+   bool behind = false;
+ 
+-  if (ilist->inexact)
+-    return false;
+-
+   for ( ; fields && iloop; fields = fields->next)
+     {
+       if (fields == field)
+diff --git a/src/SDCCval.c b/src/SDCCval.c
+index aa1087511..23e1df653 100644
+--- a/src/SDCCval.c
++++ b/src/SDCCval.c
+@@ -561,25 +561,56 @@ findStructFieldAt (sym_link * type, int slot)
+ 
+ /*------------------------------------------------------------------*/
+ /* nextInitSlot - the slot after SLOT a positional initializer goes */
+-/*   to. The members promoted out of a non-first alternative of an  */
+-/*   anonymous union get none of their own: the union is            */
+-/*   initialized through its first alternative (C11 6.7.9p17), so   */
+-/*   they are skipped here. A designator can still name one, which  */
+-/*   is how printIvalStruct() tells that an alternative other than  */
+-/*   the first was picked.                                          */
++/*   to. It is the slot of the next member that is not in another   */
++/*   alternative of a union than the member of SLOT (C11 6.7.9p17). */
++/*   A union is initialized through its first alternative, so the   */
++/*   members promoted out of the others are skipped. Behind a       */
++/*   designator for one of them, the members of its alternative     */
++/*   follow, and then the member after the union.                   */
+ /*------------------------------------------------------------------*/
+ static int
+ nextInitSlot (sym_link * type, int slot)
+ {
+-  symbol *fields;
++  symbol *from = findStructFieldAt (type, slot), *fields;
+ 
+   do
+     slot++;
+-  while ((fields = findStructFieldAt (type, slot)) && fields->anonunionalias);
++  while (from && (fields = findStructFieldAt (type, slot)) && differentAlternatives (from, fields));
+ 
+   return slot;
+ }
+ 
++/*------------------------------------------------------------------*/
++/* dropOtherAlternatives - ILOOP initializes the member of slot IDX */
++/*   and replaces the initializers that the list NLISTARRAY has for */
++/*   the members in other alternatives of a union than that member  */
++/*   (C11 6.7.9p19).                                                */
++/*------------------------------------------------------------------*/
++static void
++dropOtherAlternatives (sym_link * type, int idx, initList * iloop, initList ** nlistArray, initList ** partArray)
++{
++  symbol *field = findStructFieldAt (type, idx), *other;
++  int slot = 0;
++
++  /* most types do not have a member that starts a later alternative */
++  for (other = field ? SPEC_STRUCT (type)->fields : NULL; other && !other->anonaltstart; other = other->next)
++    ;
++  for (other = other ? SPEC_STRUCT (type)->fields : NULL; other; other = other->next)
++    {
++      /* skip past unnamed bitfields */
++      if (IS_BITFIELD (other->type) && SPEC_BUNNAMED (other->etype))
++        continue;
++      if (nlistArray[slot] && (slot < idx ? differentAlternatives (other, field) : differentAlternatives (field, other)))
++        {
++          werrorfl (iloop->filename, iloop->lineno, W_DUPLICATE_INIT, slot);
++          nlistArray[slot] = NULL;
++          if (partArray)
++            partArray[slot] = NULL;
++        }
++      slot++;
++    }
++}
++
+ /*------------------------------------------------------------------*/
+ /* anonGroupEnd - promoteAnonStructs() replaces an anonymous struct */
+ /*   or union by its members and marks the first and the last of    */
+@@ -710,22 +741,6 @@ unbraceAnonInit (sym_link * type, initList * iloop, int idx, int last, int level
+       dst->next = NULL;
+       *tail = dst;
+       tail = &dst->next;
+-      /* An initializer without a designator is for the next member that is
+-         not in another alternative of a union than this one (C11 6.7.9p17).
+-         nextInitSlot() skips that member after a designator for a member of
+-         a later alternative that has more members. The initializer is then
+-         lost or assigned to a member after the union. The mark tells
+-         printIvalStruct() and createIvalStruct() that the list can lack an
+-         initializer for a member of the alternative. */
+-      if (skipaliases && iloop->next && !iloop->next->designation)
+-        {
+-          symbol *from = findStructFieldAt (type, idx), *to;
+-
+-          for (to = from ? from->next : NULL; to; to = to->next)
+-            if (!(IS_BITFIELD (to->type) && SPEC_BUNNAMED (to->etype)) && !differentAlternatives (from, to))
+-              break;
+-          dst->inexact = to && to->anonunionalias;
+-        }
+       idx = skipaliases ? nextInitSlot (type, idx) : idx + 1;
+     }
+ 
+@@ -765,7 +780,9 @@ unbraceAnonIlist (sym_link * type, initList * iloop, bool skipaliases)
+ /*   SKIPALIASES is for a caller that initializes an anonymous      */
+ /*   union through one alternative and walks past the members       */
+ /*   promoted out of the others, the way printIvalStruct() does, so */
+-/*   that they consume no initializer of their own.                 */
++/*   that they consume no initializer of their own. The list        */
++/*   returned then has initializers for the members of one          */
++/*   alternative of each union.                                     */
+ /*   PARTS, unless NULL, takes the initializers for a part of an    */
+ /*   object that an expression initializes as a whole, as in        */
+ /*   {.t = x, .t.l = 1}. They keep their designation and are not in */
+@@ -776,7 +793,7 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
+   initList *iloop, *nlist, **nlistArray, **partArray = NULL;
+   symbol *sflds;
+   int size=0, idx;
+-  bool inexact = false;
++  int last = 0;                 /* the slot of the initializer ahead of iloop */
+ 
+   if (!IS_AGGREGATE (type))
+     /* uninteresting: no designated initializers */
+@@ -836,8 +853,6 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
+   for (idx = 0 ; iloop ; iloop = iloop->next,
+                          idx = skipaliases ? nextInitSlot (type, idx) : idx + 1)
+     {
+-      inexact |= iloop->inexact;
+-
+       if (iloop->designation)
+         {
+           assert (iloop->type != INIT_HOLE);
+@@ -866,6 +881,9 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
+             {
+               if (idx >= size)
+                 continue;
++              last = idx;
++              if (skipaliases)
++                dropOtherAlternatives (type, idx, iloop, nlistArray, partArray);
+               if (partArray && nlistArray[idx] && nlistArray[idx]->type == INIT_NODE)
+                 {
+                   /* The expression stays the initializer of the object;
+@@ -895,7 +913,16 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
+       if (iloop->type != INIT_HOLE)
+         {
+           if (idx >= size)
+-            continue;
++            {
++              /* createIvalStruct() does not get this one to diagnose it */
++              if (partArray && size && IS_STRUCT (type))
++                werrorfl (iloop->filename, iloop->lineno, W_EXCESS_INITIALIZERS, "struct",
++                          findStructFieldAt (type, last)->name);
++              continue;
++            }
++          last = idx;
++          if (skipaliases)
++            dropOtherAlternatives (type, idx, iloop, nlistArray, partArray);
+           if (nlistArray[idx] != NULL)
+             werrorfl (iloop->filename, iloop->lineno, W_DUPLICATE_INIT, idx);
+           nlistArray[idx] = iloop;
+@@ -955,7 +982,6 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
+   nlist->filename = ilist->filename;
+   nlist->lineno = ilist->lineno;
+   nlist->designation = ilist->designation;
+-  nlist->inexact = inexact;
+   nlist->next = ilist->next;
+   return nlist;
+ }
+diff --git a/src/SDCCval.h b/src/SDCCval.h
+index 069238759..33bc1dd29 100644
+--- a/src/SDCCval.h
++++ b/src/SDCCval.h
+@@ -66,8 +66,6 @@ typedef struct initList
+   int lineno;
+   const char *filename;
+   bool isempty;                         // C23 empty initializer
+-  bool inexact;                         // the initializer after this one, or after one in this list, is not
+-                                        // assigned to the member that C assigns it to (see unbraceAnonInit())
+   struct designation *designation;
+   union
+   {
+diff --git a/support/regression/tests/designated-alternative-order.c b/support/regression/tests/designated-alternative-order.c
+new file mode 100644
+index 000000000..2d16ed0b4
+--- /dev/null
++++ b/support/regression/tests/designated-alternative-order.c
+@@ -0,0 +1,355 @@
++/** designated-alternative-order.c
++    Initializer lists in which the order of the initializers decides what
++    a union alternative gets.
++
++    An initializer without a designator is for the member behind the one
++    that the initializer ahead of it is for (C11 6.7.9p17). Behind a
++    designator for a member of a later alternative, that is the next
++    member of the alternative, and then the member behind the union.
++
++    An initializer for a member of one alternative replaces the
++    initializers that are ahead of it in the list for members of the
++    other alternatives of the union (C11 6.7.9p19).
++
++    Each function with an automatic object is called twice. It fills the
++    object with a pattern before it returns, and the second call then
++    finds the pattern in the bytes that the initialization does not write.
++ */
++
++#include <testfwk.h>
++#include <string.h>
++
++/* lo and hi are in the bytes of raw */
++union word
++{
++  unsigned int raw;
++  struct
++  {
++    unsigned char lo, hi;
++  };
++};
++
++struct pair
++{
++  unsigned char p;
++  union
++  {
++    unsigned int raw;
++    struct
++    {
++      unsigned char lo, hi;
++    };
++  };
++  unsigned char q;
++};
++
++/* where int has 2 bytes, c is behind the last byte of i */
++struct triple
++{
++  unsigned char p;
++  union
++  {
++    unsigned int i;
++    struct
++    {
++      unsigned char a, b, c;
++    };
++  };
++  unsigned char q;
++};
++
++/* three alternatives */
++struct three
++{
++  unsigned char n;
++  union
++  {
++    unsigned char a;
++    struct
++    {
++      unsigned char b, c;
++    };
++    struct
++    {
++      unsigned char d, e, f;
++    };
++  };
++  unsigned char z;
++};
++
++/* the second alternative has an anonymous struct and an anonymous union */
++union nested
++{
++  unsigned long l;
++  struct
++  {
++    unsigned char b;
++    struct
++    {
++      unsigned char c, d;
++    };
++    union
++    {
++      unsigned char e;
++      unsigned char f;
++    };
++  };
++};
++
++union arrays
++{
++  unsigned char s[4];
++  struct
++  {
++    unsigned char x[2];
++    unsigned char y[2];
++  };
++};
++
++/* In the mcs51 small and medium models, code initializes the objects that
++   are not const. */
++union word gwordLo = {.lo = 0x34, 0x12};
++const union word cwordLo = {.lo = 0x34, 0x12};
++struct pair gpairLo = {1, .lo = 0x34, 0x12, 9};
++const struct triple ctripleB = {1, .b = 3, 4, 5};
++const union nested cnestedC = {.c = 2, 3, 4};
++const union arrays carraysX = {.x = {1, 2}, {3, 4}};
++
++union word gwordRawLo = {.raw = 0x0101, .lo = 2};
++const union word cwordRawLo = {.raw = 0x0101, .lo = 2};
++const struct pair cpairHiRaw = {1, .hi = 0x56, .raw = 0x1234, 9};
++struct pair gpairRawHi = {1, .raw = 0x1234, .hi = 0x56, 9};
++const struct three cthreeDB = {.d = 1, .b = 2};
++/* 4 is for e and replaces the initializer for f */
++const union nested cnestedFB = {.f = 5, .b = 1, 2, 3, 4};
++
++void
++testFollow (void)
++{
++  ASSERT (gwordLo.lo == 0x34);
++  ASSERT (gwordLo.hi == 0x12);
++  ASSERT (cwordLo.lo == 0x34);
++  ASSERT (cwordLo.hi == 0x12);
++
++  ASSERT (gpairLo.p == 1);
++  ASSERT (gpairLo.lo == 0x34);
++  ASSERT (gpairLo.hi == 0x12);
++  ASSERT (gpairLo.q == 9);
++
++  ASSERT (ctripleB.p == 1);
++  ASSERT (ctripleB.a == 0);
++  ASSERT (ctripleB.b == 3);
++  ASSERT (ctripleB.c == 4);
++  ASSERT (ctripleB.q == 5);
++
++  ASSERT (cnestedC.b == 0);
++  ASSERT (cnestedC.c == 2);
++  ASSERT (cnestedC.d == 3);
++  ASSERT (cnestedC.e == 4);
++
++  ASSERT (carraysX.x[0] == 1);
++  ASSERT (carraysX.x[1] == 2);
++  ASSERT (carraysX.y[0] == 3);
++  ASSERT (carraysX.y[1] == 4);
++}
++
++static void
++wordLo (void)
++{
++  union word v = {.lo = 0x34, 0x12};
++
++  ASSERT (v.lo == 0x34);
++  ASSERT (v.hi == 0x12);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++static void
++pairLo (void)
++{
++  struct pair v = {.lo = 0x34, 0x12, 9};
++
++  ASSERT (v.p == 0);
++  ASSERT (v.lo == 0x34);
++  ASSERT (v.hi == 0x12);
++  ASSERT (v.q == 9);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++static void
++pairPlainLo (void)
++{
++  struct pair v = {1, .lo = 0x34, 0x12, 9};
++
++  ASSERT (v.p == 1);
++  ASSERT (v.lo == 0x34);
++  ASSERT (v.hi == 0x12);
++  ASSERT (v.q == 9);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++static void
++tripleB (void)
++{
++  struct triple v = {1, .b = 3, 4, 5};
++
++  ASSERT (v.p == 1);
++  ASSERT (v.a == 0);
++  ASSERT (v.b == 3);
++  ASSERT (v.c == 4);
++  ASSERT (v.q == 5);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++static void
++nestedC (void)
++{
++  union nested v = {.c = 2, 3, 4};
++
++  ASSERT (v.b == 0);
++  ASSERT (v.c == 2);
++  ASSERT (v.d == 3);
++  ASSERT (v.e == 4);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++void
++testFollowAuto (void)
++{
++  wordLo ();
++  wordLo ();
++  pairLo ();
++  pairLo ();
++  pairPlainLo ();
++  pairPlainLo ();
++  tripleB ();
++  tripleB ();
++  nestedC ();
++  nestedC ();
++}
++
++void
++testReplace (void)
++{
++  ASSERT (gwordRawLo.lo == 2);
++  ASSERT (gwordRawLo.hi == 0);
++  ASSERT (cwordRawLo.lo == 2);
++  ASSERT (cwordRawLo.hi == 0);
++
++  ASSERT (cpairHiRaw.p == 1);
++  ASSERT (cpairHiRaw.raw == 0x1234);
++  ASSERT (cpairHiRaw.q == 9);
++
++  ASSERT (gpairRawHi.p == 1);
++  ASSERT (gpairRawHi.lo == 0);
++  ASSERT (gpairRawHi.hi == 0x56);
++  ASSERT (gpairRawHi.q == 9);
++
++  ASSERT (cthreeDB.n == 0);
++  ASSERT (cthreeDB.b == 2);
++  ASSERT (cthreeDB.c == 0);
++  ASSERT (cthreeDB.z == 0);
++
++  ASSERT (cnestedFB.b == 1);
++  ASSERT (cnestedFB.c == 2);
++  ASSERT (cnestedFB.d == 3);
++  ASSERT (cnestedFB.e == 4);
++}
++
++static void
++wordRawLo (void)
++{
++  union word v = {.raw = 0x0101, .lo = 2};
++
++  ASSERT (v.lo == 2);
++  ASSERT (v.hi == 0);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++static void
++wordPlainLo (void)
++{
++  union word v = {0x0101, .lo = 2};
++
++  ASSERT (v.lo == 2);
++  ASSERT (v.hi == 0);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++static void
++pairHiRaw (void)
++{
++  struct pair v = {1, .hi = 0x56, .raw = 0x1234, 9};
++
++  ASSERT (v.p == 1);
++  ASSERT (v.raw == 0x1234);
++  ASSERT (v.q == 9);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++static void
++pairRawHi (void)
++{
++  struct pair v = {1, .raw = 0x1234, .hi = 0x56, 9};
++
++  ASSERT (v.p == 1);
++  ASSERT (v.lo == 0);
++  ASSERT (v.hi == 0x56);
++  ASSERT (v.q == 9);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++static void
++threeAE (void)
++{
++  struct three v = {.a = 5, .e = 1};
++
++  ASSERT (v.n == 0);
++  ASSERT (v.d == 0);
++  ASSERT (v.e == 1);
++  ASSERT (v.f == 0);
++  ASSERT (v.z == 0);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++static void
++threeDB (void)
++{
++  struct three v = {.d = 1, .b = 2};
++
++  ASSERT (v.n == 0);
++  ASSERT (v.b == 2);
++  ASSERT (v.c == 0);
++  ASSERT (v.z == 0);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++static void
++nestedFB (void)
++{
++  union nested v = {.f = 5, .b = 1, 2, 3, 4};
++
++  ASSERT (v.b == 1);
++  ASSERT (v.c == 2);
++  ASSERT (v.d == 3);
++  ASSERT (v.e == 4);
++  memset (&v, 0xa5, sizeof (v));
++}
++
++void
++testReplaceAuto (void)
++{
++  wordRawLo ();
++  wordRawLo ();
++  wordPlainLo ();
++  wordPlainLo ();
++  pairHiRaw ();
++  pairHiRaw ();
++  pairRawHi ();
++  pairRawHi ();
++  threeAE ();
++  threeAE ();
++  threeDB ();
++  threeDB ();
++  nestedFB ();
++  nestedFB ();
++}
+diff --git a/support/valdiag/tests/designated-alternative-order.c b/support/valdiag/tests/designated-alternative-order.c
+new file mode 100644
+index 000000000..0bd727b11
+--- /dev/null
++++ b/support/valdiag/tests/designated-alternative-order.c
+@@ -0,0 +1,46 @@
++/* designated-alternative-order.c
++
++   Diagnostics for an initializer list that has a designator for a member
++   of a later union alternative. An initializer without a designator behind
++   it is for the next member of that alternative and is not in excess. An
++   initializer for a member of another alternative replaces the
++   initializers ahead of it.
++ */
++
++union word
++{
++  unsigned int raw;
++  struct
++  {
++    unsigned char lo, hi;
++  };
++};
++
++struct pair
++{
++  unsigned char p;
++  union
++  {
++    unsigned int raw;
++    struct
++    {
++      unsigned char lo, hi;
++    };
++  };
++  unsigned char q;
++};
++
++#ifdef TEST1
++union word a = {.lo = 0x34, 0x12};
++const union word b = {.lo = 0x34, 0x12};
++struct pair c = {1, .lo = 0x34, 0x12, 9};
++#endif
++
++#ifdef TEST2
++union word a = {.raw = 0x0101, .lo = 2}; /* WARNING(SDCC) */
++struct pair c = {1, .hi = 0x56, .raw = 0x1234, 9}; /* WARNING(SDCC) */
++#endif
++
++#ifdef TEST3
++union word a = {.lo = 0x34, 0x12, 5}; /* WARNING */
++#endif

@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 2 Dec 2026 15:49:51 -0800
+Subject: [PATCH] [local #0046] Keep the int result of the conditional operator
+ signed
+
+For the conditional operator with a signed char or bool constant that
+is not negative as the second operand and an unsigned char third
+operand, computeTypeOr() gave the result the type unsigned int. C
+promotes both operands to int, so the result is an int. The value of
+the conditional expression was right, and a comparison, a subtraction,
+a negation, or a division with it was computed as unsigned. The C23
+keywords true and false are bool constants.
+
+    volatile unsigned char u = 240, c = 1;
+
+    int a = (c ? (signed char)5 : u) > -1;    /* 0, and 1 is correct */
+    int b = (c ? true : u) > -1;      /* 0 with --std-c23, and 1 is correct */
+    long d = -(c ? (signed char)5 : u);       /* 65531, and -5 is correct */
+
+computeTypeOr() first promoted the result to int, because a signed char
+cannot hold the third operand. It then set the result unsigned, because
+the second operand is a constant that is not negative, which is right
+for a result that is a char. It now sets the result unsigned only when
+the result is a char.
+
+Adds regression test conditional-promotion.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCsymt.c                                |   4 +-
+ .../regression/tests/conditional-promotion.c  | 158 ++++++++++++++++++
+ 2 files changed, 161 insertions(+), 1 deletion(-)
+ create mode 100644 support/regression/tests/conditional-promotion.c
+
+diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
+index 58c647e02..9829db947 100644
+--- a/src/SDCCsymt.c
++++ b/src/SDCCsymt.c
+@@ -2864,7 +2864,9 @@ computeTypeOr (sym_link *etype1, sym_link *etype2, sym_link *reType)
+     {
+       if (IS_LITERAL (etype1) && floatFromVal (valFromType (etype1)) >= 0)
+         {
+-          SPEC_USIGN (reType) = 1;
++          /* an int from the promotion above stays signed */
++          if (IS_CHAR (reType))
++            SPEC_USIGN (reType) = 1;
+         }
+       else
+         {
+diff --git a/support/regression/tests/conditional-promotion.c b/support/regression/tests/conditional-promotion.c
+new file mode 100644
+index 000000000..a9396487b
+--- /dev/null
++++ b/support/regression/tests/conditional-promotion.c
+@@ -0,0 +1,158 @@
++/* conditional-promotion.c
++   The integer promotions of the second and third operands of the
++   conditional operator. C promotes operands of char size and bool
++   operands to int, so the result is an int, and it is not unsigned.
++ */
++
++#include <testfwk.h>
++
++#define IS_INT(e) _Generic ((e), int : 1, default : 0)
++
++volatile unsigned char c1 = 1;
++volatile unsigned char c0 = 0;
++volatile unsigned char u240 = 240;
++volatile signed char sm3 = -3;
++volatile int vm1 = -1;
++volatile _Bool b1 = 1;
++
++/* A signed char constant from 0 to 127 as the second operand and an
++   unsigned char object as the third operand */
++void
++testConstSecond (void)
++{
++  int i;
++  long l;
++  unsigned char d;
++
++  ASSERT ((c1 ? (signed char)5 : u240) > -1);
++  ASSERT ((c0 ? (signed char)5 : u240) > -1);
++  ASSERT ((c1 ? (signed char)5 : u240) > vm1);
++  ASSERT ((c0 ? (signed char)5 : u240) - 241 < 0);
++  ASSERT ((c1 ? (signed char)0 : u240) - 1 < 0);
++  ASSERT ((c1 ? (signed char)127 : u240) / -1 == -127);
++  ASSERT ((c0 ? (signed char)127 : u240) / vm1 == -240);
++
++  /* the result as a long */
++  l = (c1 ? (signed char)5 : u240) - 10;
++  ASSERT (l == -5);
++  l = -(c0 ? (signed char)5 : u240);
++  ASSERT (l == -240);
++  l = (c0 ? (signed char)5 : u240) * vm1;
++  ASSERT (l == -240);
++
++  ASSERT (IS_INT (c1 ? (signed char)5 : u240));
++  ASSERT (IS_INT (c1 ? (signed char)127 : u240));
++
++  /* the value alone */
++  i = c1 ? (signed char)5 : u240;
++  ASSERT (i == 5);
++  i = c0 ? (signed char)5 : u240;
++  ASSERT (i == 240);
++  d = c0 ? (signed char)5 : u240;
++  ASSERT (d == 240);
++
++  /* a bool object as the third operand */
++  ASSERT ((c1 ? (signed char)5 : b1) > -1);
++  ASSERT ((c0 ? (signed char)5 : b1) - 2 < 0);
++
++  /* a constant as the first operand */
++  ASSERT ((1 ? (signed char)5 : u240) > -1);
++  ASSERT ((0 ? (signed char)5 : u240) - 241 < 0);
++  ASSERT ((0 ? (signed char)5 : u240) / vm1 == -240);
++}
++
++/* A signed char constant from 0 to 127 as the second operand and an
++   unsigned char constant as the third operand */
++void
++testTwoConst (void)
++{
++  long l;
++
++  ASSERT ((c1 ? (signed char)5 : (unsigned char)240) > -1);
++  ASSERT ((c0 ? (signed char)5 : (unsigned char)240) > -1);
++  ASSERT ((c0 ? (signed char)5 : (unsigned char)240) - 241 < 0);
++  ASSERT ((c1 ? (signed char)5 : (30 * 8)) > vm1);
++  ASSERT ((c0 ? (signed char)127 : (30 * 8)) / vm1 == -240);
++  l = -(c0 ? (signed char)5 : (unsigned char)240);
++  ASSERT (l == -240);
++  ASSERT (IS_INT (c1 ? (signed char)5 : (unsigned char)240));
++
++  /* an unsigned char holds both constants */
++  ASSERT ((c1 ? (signed char)5 : (unsigned char)100) > -1);
++  ASSERT ((c0 ? (signed char)5 : (unsigned char)100) - 101 < 0);
++  ASSERT ((c0 ? (signed char)5 : (10 * 10)) / vm1 == -100);
++}
++
++/* A bool constant as the second operand. The C23 keywords true and false
++   are such constants. */
++void
++testBoolConst (void)
++{
++  long l;
++
++  ASSERT ((c1 ? (_Bool)1 : u240) > -1);
++  ASSERT ((c0 ? (_Bool)1 : u240) > vm1);
++  ASSERT ((c0 ? (_Bool)0 : u240) - 241 < 0);
++  ASSERT ((c1 ? (_Bool)0 : u240) - 1 < 0);
++  ASSERT ((c0 ? (_Bool)1 : u240) / vm1 == -240);
++  l = -(c1 ? (_Bool)1 : u240);
++  ASSERT (l == -1);
++  ASSERT ((c1 ? (_Bool)1 : (unsigned char)240) > -1);
++  ASSERT ((c0 ? (_Bool)0 : (30 * 8)) - 241 < 0);
++  ASSERT (IS_INT (c1 ? (_Bool)1 : u240));
++
++  /* the operands in the other order */
++  ASSERT ((c0 ? u240 : (_Bool)1) > -1);
++  ASSERT ((c1 ? u240 : (_Bool)0) - 241 < 0);
++  ASSERT ((c0 ? u240 : (_Bool)1) - 2 < 0);
++}
++
++/* The operands in the other order, and constants of other kinds */
++void
++testOrder (void)
++{
++  long l;
++
++  ASSERT ((c1 ? u240 : (signed char)5) > -1);
++  ASSERT ((c0 ? u240 : (signed char)5) > vm1);
++  ASSERT ((c1 ? u240 : (signed char)5) - 241 < 0);
++  ASSERT ((c1 ? (unsigned char)240 : (signed char)5) > -1);
++  ASSERT ((c1 ? (unsigned char)240 : (signed char)5) - 241 < 0);
++  l = -(c1 ? u240 : (signed char)5);
++  ASSERT (l == -240);
++
++  ASSERT ((c1 ? 5 : u240) > -1);
++  ASSERT ((c0 ? 5 : u240) - 241 < 0);
++  ASSERT ((c1 ? (2 + 3) : u240) > -1);
++  ASSERT ((c0 ? (2 + 3) : u240) - 241 < 0);
++  ASSERT ((c1 ? 'a' : u240) > -1);
++  ASSERT ((c0 ? (unsigned char)5 : u240) / vm1 == -240);
++}
++
++/* Operands that can be negative */
++void
++testNegative (void)
++{
++  ASSERT ((c1 ? (signed char)-5 : u240) == -5);
++  ASSERT ((c0 ? (signed char)-5 : u240) == 240);
++  ASSERT ((c1 ? (signed char)-5 : (unsigned char)240) == -5);
++  ASSERT ((c0 ? (signed char)-5 : (unsigned char)240) == 240);
++  ASSERT ((c1 ? (signed char)-5 : (unsigned char)100) == -5);
++  ASSERT ((c0 ? u240 : (signed char)-5) == -5);
++  ASSERT ((c1 ? u240 : (signed char)-5) == 240);
++
++  ASSERT ((c1 ? sm3 : u240) == -3);
++  ASSERT ((c0 ? sm3 : u240) == 240);
++  ASSERT ((c1 ? u240 : sm3) == 240);
++  ASSERT ((c0 ? u240 : sm3) == -3);
++  ASSERT ((c1 ? sm3 : (unsigned char)240) == -3);
++  ASSERT ((c0 ? sm3 : (unsigned char)240) == 240);
++  ASSERT ((c1 ? sm3 : (unsigned char)100) == -3);
++  ASSERT ((c0 ? sm3 : (unsigned char)100) == 100);
++  ASSERT ((c1 ? (unsigned char)240 : sm3) == 240);
++  ASSERT ((c0 ? (unsigned char)240 : sm3) == -3);
++  ASSERT ((c1 ? (unsigned char)100 : sm3) == 100);
++  ASSERT ((c0 ? (unsigned char)100 : sm3) == -3);
++  ASSERT ((c1 ? (signed char)5 : sm3) == 5);
++  ASSERT ((c0 ? (signed char)5 : sm3) == -3);
++}

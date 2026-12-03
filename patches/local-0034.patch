@@ -1,0 +1,298 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 2 Dec 2026 11:50:18 -0800
+Subject: [PATCH] [local #0034] Treat __data as part of __idata and __pdata as
+ part of __xdata in alias checks
+
+On mcs51, __data is the first 128 bytes of __idata, and __pdata is one
+page of __xdata. An __idata pointer can point to an object in __data,
+and the compiler converts a __data pointer to an __idata pointer
+without a cast. Three functions decide whether a write through a
+pointer can change an object. They compared the pointer type with the
+memory space of the object and took two different types as memory
+spaces that do not overlap, so code after the write used the value that
+the object had before it:
+
+    __data struct { unsigned char c; unsigned char m; } nst;
+    __data unsigned char g, h, a;
+    unsigned char __idata *ip;
+
+    x = nst.m;      /* ip == &nst.m */
+    *ip = 5;
+    g = x;          /* mov _g,(_nst + 0x0001), so g was 5 */
+    h = x;
+
+    a = 3;          /* ip == &a */
+    *ip = 5;
+    return a;       /* returned 3 */
+
+ptrPseudoSymSafe returned 1 for a read through a rematerializable
+__data pointer when a write through an __idata pointer follows it.
+regTypeNum then made the iTemp a pseudo symbol, and the code for each
+use of the iTemp reads the object. In cseBBlock, a write through an
+__idata pointer did not delete the definitions of objects in __data or
+the definitions that are computed from them, because
+ifDefGlobalAliasableByPtr and ifFromGlobalAliasableByPtr returned 0. A
+write through an __xdata pointer did not delete them for objects in
+__pdata.
+
+ptrPseudoSymSafe now returns 0 when the read is through a __data
+pointer and the write is through an __idata pointer.
+ifDefGlobalAliasableByPtr and ifFromGlobalAliasableByPtr now return 1
+for an __idata pointer and an object in __data, and for an __xdata
+pointer and an object in __pdata. ifAnyUnrestrictedGetPointer has both
+conditions for a read through a pointer that follows a write to an
+object.
+
+Adds tests/pointer-space-alias.c, which runs for mcs51 and on the host.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCcse.c                                 |   8 +-
+ src/SDCCptropt.c                              |   3 +
+ .../regression/tests/pointer-space-alias.c    | 196 ++++++++++++++++++
+ 3 files changed, 206 insertions(+), 1 deletion(-)
+ create mode 100644 support/regression/tests/pointer-space-alias.c
+
+diff --git a/src/SDCCcse.c b/src/SDCCcse.c
+index 366929380..e48e63ecb 100644
+--- a/src/SDCCcse.c
++++ b/src/SDCCcse.c
+@@ -605,6 +605,10 @@ DEFSETFUNC (ifFromGlobalAliasableByPtr)
+     return 1;
+   else if (cdp->fromGlobal & (1 << decl))
+     return 1;
++  else if (decl == IPOINTER && (cdp->fromGlobal & (1 << POINTER)))  // __near is a subspace of __idata (at least for mcs51)
++    return 1;
++  else if (decl == FPOINTER && (cdp->fromGlobal & (1 << PPOINTER))) // __pdata is a subspace of __far (at least for mcs51)
++    return 1;
+   else
+     return 0;
+ }
+@@ -634,7 +638,9 @@ DEFSETFUNC (ifDefGlobalAliasableByPtr)
+   if (decl == GPOINTER)
+     return 1;
+   map = SPEC_OCLS (getSpec (operandType (cdp->sym)));
+-  return (map->ptrType == decl);
++  return (map->ptrType == decl ||
++    (decl == IPOINTER && map->ptrType == POINTER) ||  // __near is a subspace of __idata (at least for mcs51)
++    (decl == FPOINTER && map->ptrType == PPOINTER));  // __pdata is a subspace of __far (at least for mcs51)
+ }
+ 
+ /*-------------------------------------------------------------------*/
+diff --git a/src/SDCCptropt.c b/src/SDCCptropt.c
+index d9d3ac7fe..f2d491272 100644
+--- a/src/SDCCptropt.c
++++ b/src/SDCCptropt.c
+@@ -386,6 +386,9 @@ ptrPseudoSymSafe (symbol * sym, iCode * dic)
+                   /* Pointer must have no memory space in common */
+                   if (ptrsym2DclType == ptrsymDclType || ptrsym2DclType == GPOINTER || ptrsymDclType == GPOINTER)
+                     return 0;
++                  /* __near is a subspace of __idata (at least for mcs51) */
++                  if (ptrsym2DclType == IPOINTER && ptrsymDclType == POINTER)
++                    return 0;
+                 }
+             }
+           else if (IC_RESULT (ic))
+diff --git a/support/regression/tests/pointer-space-alias.c b/support/regression/tests/pointer-space-alias.c
+new file mode 100644
+index 000000000..d489d4c06
+--- /dev/null
++++ b/support/regression/tests/pointer-space-alias.c
+@@ -0,0 +1,196 @@
++/** pointer-space-alias.c
++    An object is read or written, the object is then written through a
++    pointer to a memory space that includes the memory space of the
++    object, and the value of the object is used. For mcs51, near data is
++    a part of internal data, and paged data is a part of external data.
++ */
++
++#include <testfwk.h>
++
++/* The memory spaces are those of mcs51, so the test runs for mcs51 and on
++   the host. In readMember, readElement, readSum, and readPagedSum, the
++   stm8 port stores the value of x through the pointer, and not 5. */
++#if defined (__SDCC_mcs51) || defined (PORT_HOST)
++#define TEST_SPACES
++#endif
++
++#ifdef TEST_SPACES
++struct n
++{
++  unsigned char c;
++  unsigned char m;
++};
++
++/* objects in near data, and a pointer to internal data */
++__data struct n nst;
++__data unsigned char arr[4];
++__data unsigned char g, h, a;
++unsigned char __idata *ip;
++
++/* objects in paged data, and a pointer to external data */
++__pdata unsigned char pg, pa;
++unsigned char __xdata *xp;
++
++static void
++readMember (void)
++{
++  unsigned char x = nst.m;
++
++  *ip = 5;
++  g = x;
++  h = x;
++}
++
++static void
++readMemberOnce (void)
++{
++  unsigned char x = nst.m;
++
++  *ip = 5;
++  h = x;
++}
++
++static unsigned char
++readMemberSum (void)
++{
++  unsigned char x = nst.m;
++
++  *ip = 5;
++  return x + g;
++}
++
++static void
++readElement (void)
++{
++  unsigned char x = arr[1];
++
++  *ip = 5;
++  g = x;
++  h = x;
++}
++
++static void
++readObject (void)
++{
++  unsigned char x = a;
++
++  *ip = 5;
++  g = x;
++}
++
++static unsigned char
++storeObject (void)
++{
++  a = 3;
++  *ip = 5;
++  return a;
++}
++
++static unsigned char
++readSum (void)
++{
++  unsigned char x = a + 1;
++
++  *ip = 5;
++  return x + (a + 1);
++}
++
++static void
++readPaged (void)
++{
++  unsigned char x = pa;
++
++  *xp = 5;
++  pg = x;
++}
++
++static unsigned char
++storePaged (void)
++{
++  pa = 3;
++  *xp = 5;
++  return pa;
++}
++
++static unsigned char
++readPagedSum (void)
++{
++  unsigned char x = pa + 1;
++
++  *xp = 5;
++  return x + (pa + 1);
++}
++
++#endif
++
++static void
++testMember (void)
++{
++#ifdef TEST_SPACES
++  ip = &nst.m;
++
++  nst.m = 7;
++  g = 0;
++  h = 0;
++  readMember ();
++  ASSERT (g == 7);
++  ASSERT (h == 7);
++  ASSERT (nst.m == 5);
++
++  nst.m = 7;
++  h = 0;
++  readMemberOnce ();
++  ASSERT (h == 7);
++
++  nst.m = 7;
++  g = 1;
++  ASSERT (readMemberSum () == 8);
++
++  ip = &arr[1];
++  arr[1] = 7;
++  g = 0;
++  h = 0;
++  readElement ();
++  ASSERT (g == 7);
++  ASSERT (h == 7);
++  ASSERT (arr[1] == 5);
++#endif
++}
++
++static void
++testObject (void)
++{
++#ifdef TEST_SPACES
++  ip = &a;
++
++  a = 7;
++  g = 0;
++  readObject ();
++  ASSERT (g == 7);
++  ASSERT (a == 5);
++
++  ASSERT (storeObject () == 5);
++
++  a = 7;
++  ASSERT (readSum () == 14);
++#endif
++}
++
++static void
++testPaged (void)
++{
++#ifdef TEST_SPACES
++  xp = (unsigned char __xdata *) &pa;
++
++  pa = 7;
++  pg = 0;
++  readPaged ();
++  ASSERT (pg == 7);
++  ASSERT (pa == 5);
++
++  ASSERT (storePaged () == 5);
++
++  pa = 7;
++  ASSERT (readPagedSum () == 14);
++#endif
++}

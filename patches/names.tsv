@@ -1,5 +1,6 @@
 # name	commit	state	subject
 bugs-2639.patch	158f295709b6e3036e0a7f250f1e8ef7b2c240b7	r17289	[bugs #2639] Do not convert an argument whose expression has an error
+bugs-2641.patch	51dbbc50ef05c2b67c3f15446ad0794e465d2410	series	[bugs #2641] Accept address constants with casts and offsets in static initializers
 bugs-2672.patch	c8ee34ab7e6f8ee5a712ce665cf276df27f1c7d6	series	[bugs #2672] mcs51 peephole: keep the last entries of a jump table
 bugs-2691.patch	72018e77c6e249d0d1a29fdd12b0b3ba9d7c8510	series	[bugs #2691] The address of an element of a nested array of pointers is a pointer to the element
 bugs-2893.patch	62396120cea30acedec9f6b966098a4297a4bb29	r17290	[bugs #2893] Warn about an empty translation unit only when it is empty
@@ -53,6 +54,7 @@ bugs-4240.patch	932ea3bb1606dbdd47bcf3aad87de77d9b55c0d4	series	[bugs #4240] Do 
 bugs-4248.patch	f8f80c5c9cc5767b642c7b70c9a2eb7fb3bae525	series	[bugs #4248] Initialize a compound literal in a declaration's initializer only once
 bugs-4249.patch	caed04fd75f2ed4e22a94412bbb36a7c8c2a5acc	series	[bugs #4249] The address of an array points to the array, not to its first element
 bugs-4253.patch	0dfda5375deec1e18389171ed8ff07218b018df9	series	[bugs #4253] mcs51: keep the result of a call in A and B while registers are restored from the external stack
+bugs-4261.patch	a32b18c34aeac59d92217608af18ccd55d613cfd	series	[bugs #4261] mcs51: do not give a bool cast result the registers of its operand
 feature-requests-1038.patch	444056165e47f8906d6b42821f9b40358629ce25	series	[feature-requests #1038] Compile a case range as one case with two bounds
 local-0001.patch	fa084cd7bf1444cc39a9cd87e8b758657dcffc1c	series	[local #0001] Initialize a pointer of any type with the label of a string literal
 local-0002.patch	251f6cdfc3dffa90f4891fa092faf6f420345a33	series	[local #0002] Do not crash on an initializer that is computed by code
@@ -67,11 +69,14 @@ local-0010.patch	28d6b741a02e891d0270dd5c308b5ea7028ea126	series	[local #0010] s
 local-0011.patch	ad5ae636481aa66932c094f38a9c6bdc72dc098c	series	[local #0011] Evaluate the width of a bit-field once
 local-0013.patch	9461043e5d5df5d961eb1f8c4b65390080bd6517	series	[local #0013] Give the value of an assignment the type of the left operand
 local-0014.patch	d9907c8a168c74021991397a6ef2c4f2fc0979df	series	[local #0014] Read a volatile right operand of an assignment once
+local-0017.patch	b1b94c2115776798ffdc39ffd5eaf5ad8ba37c6f	series	[local #0017] Set FUNC_HASSTACKPARM for functions declared with (...)
 local-0018.patch	df857f005985b185d4e90a03762897c9e5ae5a3d	series	[local #0018] mcs51: read the top byte of a volatile source once when a cast extends the sign
 local-0019.patch	5b7795e2695e468fd19084db862d97e3928c5581	series	[local #0019] Do not convert the read of a volatile object to a pseudo symbol
 local-0020.patch	bf98b84d0c250e79b689f9167a336ed54411e5db	series	[local #0020] mcs51: name the external stack pointer spx in the library sources
+local-0021.patch	44632a2806e3401e7470d9835790810bd681bce0	series	[local #0021] Compute the range of case values for a jump table in long long
 local-0022.patch	4fe8527c023dc5c54f04a5b88b46d5cfcad4c4e7	series	[local #0022] Emit the designated bit-fields of a later union alternative in initial data
 local-0023.patch	988b09427c03fd96b917dc533fe43521920d94dc	series	[local #0023] Zero the other members of a designated union alternative in an automatic object
+local-0024.patch	c2b82319e8371ac1b29c5622d63075cd76e47e3f	series	[local #0024] Initialize union alternatives by the order of the initializers in the list
 local-0026.patch	8eaa97eb0b7701242beeb57c784fc8f78fcbe542	series	[local #0026] Accept a typedef name as an enum tag and as a declarator name after the tag
 local-0027-1.patch	9450984504c30d27dd25c6f0b4d5da1aaa69227b	series	[local #0027] sdld: place a part at the first free address after an absolute area
 local-0027-2.patch	dcb5ed1fe43bdc6254faca590fd31547e2c1f5ce	series	[local #0027] sdld: count space left empty before absolute areas in the size checks
@@ -82,4 +87,10 @@ local-0030.patch	48e0bce929a813e9f21e8752f4bd78accbb933bd	series	[local #0030] U
 local-0031-1.patch	63f79ae2a9fe96ca66467ed62d1b6d45b9560436	series	[local #0031] Compute a bitwise operator of two char constants in int
 local-0031-2.patch	119d635532695b51e5589cd7160b3cfed2c29122	series	[local #0031] Keep the signedness of a char literal operand that is promoted
 local-0032.patch	3518fbda81abd9b2a726f331d08df8d3e471f0c8	series	[local #0032] Propagate the initializer of a const object only when it is a literal
+local-0033.patch	b795ee320a47a6ba6490dd9f61836b1c3b303b2a	series	[local #0033] mcs51: do not move an assignment before an access through a pointer
+local-0034.patch	925b9f8cdde53e0385c361d491dca55ec4ac6728	series	[local #0034] Treat __data as part of __idata and __pdata as part of __xdata in alias checks
+local-0035.patch	39091a2aabc6941a802934006e95f5f77e288502	series	[local #0035] Multiply a constant that is subtracted from a pointer constant by the element size
 local-0037.patch	462583827a21dd0fee9ddeaebeddcd4d8c2bffd0	series	[local #0037] Convert a constant for a bool bit-field to 0 or 1
+local-0042.patch	c0e2ee2670784980cfd78a8639ad4907fbbc2d5a	series	[local #0042] Subtract 0x10000 for the surrogate pairs of UTF-16 string literals
+local-0044.patch	f2dbaf5ee2823504a35c622bda94df26f8175c7d	series	[local #0044] Give '|' and '^' of a bit-field and a char a type that holds the result
+local-0046.patch	33f9772140648c7f3eb65d74f060793ec6b10265	series	[local #0046] Keep the int result of the conditional operator signed

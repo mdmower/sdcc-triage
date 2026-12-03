@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 2 Dec 2026 16:11:34 -0800
+Subject: [PATCH] [local #0035] Multiply a constant that is subtracted from a
+ pointer constant by the element size
+
+geniCodeSubtract() returned the difference of two literal operands
+before the block that multiplies the right operand by the size of the
+type that the left operand points to. The compiler therefore subtracted
+an integer constant from a pointer constant as a number of bytes:
+
+    int *ip;
+
+    ip = (int *) 0xc000 - 0x100;    /* 0xbf00, and 0xbe00 is right */
+    *((unsigned int __xdata *) 0xca48 - 1) = 0x1234;    /* wrote to 0xca47 */
+
+The addition was right, and so was a subtraction with an operand that
+is not a constant.
+
+For a left operand that is a pointer, geniCodeSubtract() now returns
+the difference after the multiplication, as geniCodeAdd() does. The
+subtraction of a constant from a constant pointer to void now has
+warning 178 (size of void is taken as 1), which the addition has.
+
+Adds tests/pointer-constant-subtract.c to the regression tests and to
+the valdiag tests.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCicode.c                               |  11 +-
+ .../tests/pointer-constant-subtract.c         | 129 ++++++++++++++++++
+ .../valdiag/tests/pointer-constant-subtract.c |  21 +++
+ 3 files changed, 159 insertions(+), 2 deletions(-)
+ create mode 100644 support/regression/tests/pointer-constant-subtract.c
+ create mode 100644 support/valdiag/tests/pointer-constant-subtract.c
+
+diff --git a/src/SDCCicode.c b/src/SDCCicode.c
+index 16fd922ae..ac1e92c03 100644
+--- a/src/SDCCicode.c
++++ b/src/SDCCicode.c
+@@ -2451,8 +2451,10 @@ geniCodeSubtract (operand * left, operand * right, RESULT_TYPE resultType)
+ 
+   recordPointerCheck (left, right, POINTER_ARITHMETIC);
+ 
+-  /* if they are both literal then we know the result */
+-  if (IS_LITERAL (letype) && IS_LITERAL (retype) && left->isLiteral && right->isLiteral)
++  /* if they are both literal then we know the result. For a left */
++  /* that is a pointer, the right is multiplied by the size first */
++  if (IS_LITERAL (letype) && IS_LITERAL (retype) && left->isLiteral && right->isLiteral &&
++      !IS_PTR (ltype) && !IS_ARRAY (ltype))
+     return operandFromValue (valMinus (OP_VALUE (left), OP_VALUE (right), true), false);
+ 
+   /* if left is an array or pointer */
+@@ -2476,6 +2478,11 @@ geniCodeSubtract (operand * left, operand * right, RESULT_TYPE resultType)
+       right = geniCodeMultiply (right,
+                                 operandFromLit (nBytes),
+                                 (getArraySizePtr (left) >= INTSIZE) ? RESULT_TYPE_INT : RESULT_TYPE_CHAR);
++
++      /* if they are both literal then we know the result */
++      if (IS_LITERAL (letype) && IS_LITERAL (retype) && left->isLiteral && right->isLiteral)
++        return operandFromValue (valMinus (OP_VALUE (left), OP_VALUE (right), true), false);
++
+       resType = copyLinkChain (IS_ARRAY (ltype) ? ltype->next : ltype);
+       if (IS_SPEC (resType->next))
+         SPEC_OPTIONAL (resType->next) = false;
+diff --git a/support/regression/tests/pointer-constant-subtract.c b/support/regression/tests/pointer-constant-subtract.c
+new file mode 100644
+index 000000000..2360724e4
+--- /dev/null
++++ b/support/regression/tests/pointer-constant-subtract.c
+@@ -0,0 +1,129 @@
++/** pointer-constant-subtract.c
++    An integer constant that is subtracted from a pointer constant counts
++    elements of the type that the pointer points to.
++ */
++
++#include <testfwk.h>
++
++#include <stdint.h>
++
++#ifdef __SDCC
++/* warning 88 is for the cast of a literal to a generic pointer */
++#pragma disable_warning 88
++#endif
++
++#define BASE 0x4000
++
++struct s3
++{
++  unsigned char a, b, c;
++};
++
++static int *ip;
++static uint32_t *lp;
++static struct s3 *sp;
++static unsigned char *cp;
++static int *base = (int *) BASE;
++static unsigned char n = 0x10;
++
++#ifdef __SDCC_mcs51
++__xdata __at (0xca40) unsigned int words[4];
++#endif
++
++void
++testSubtract (void)
++{
++  int *autoInit = (int *) BASE - 2;
++
++  ip = (int *) BASE - 0x100;
++  ASSERT ((uintptr_t) ip == BASE - 0x100 * sizeof (int));
++  ip = (int *) BASE - 1;
++  ASSERT ((uintptr_t) ip == BASE - sizeof (int));
++  lp = (uint32_t *) BASE - 0x10;
++  ASSERT ((uintptr_t) lp == BASE - 0x10 * sizeof (uint32_t));
++  sp = (struct s3 *) BASE - 0x10;
++  ASSERT ((uintptr_t) sp == BASE - 0x10 * sizeof (struct s3));
++  cp = (unsigned char *) BASE - 0x100;
++  ASSERT ((uintptr_t) cp == BASE - 0x100);
++
++  ASSERT ((uintptr_t) autoInit == BASE - 2 * sizeof (int));
++  ASSERT ((uintptr_t) ((int *) BASE - 0x100) == BASE - 0x100 * sizeof (int));
++  ASSERT ((int *) BASE - 3 == (int *) (BASE - 3 * sizeof (int)));
++  ASSERT ((int *) BASE - 0x100 == &((int *) BASE)[-0x100]);
++  ASSERT ((int *) BASE - 0x100 == (int *) BASE + -0x100);
++}
++
++/* the types and the signs of the integer constant */
++void
++testConstant (void)
++{
++  ip = (int *) BASE - (unsigned char) 0x10;
++  ASSERT ((uintptr_t) ip == BASE - 0x10 * sizeof (int));
++  ip = (int *) BASE - 0x10u;
++  ASSERT ((uintptr_t) ip == BASE - 0x10 * sizeof (int));
++  ip = (int *) BASE - 0x10L;
++  ASSERT ((uintptr_t) ip == BASE - 0x10 * sizeof (int));
++  ip = (int *) BASE - -0x10;
++  ASSERT ((uintptr_t) ip == BASE + 0x10 * sizeof (int));
++  ip = (int *) BASE - (signed char) -3;
++  ASSERT ((uintptr_t) ip == BASE + 3 * sizeof (int));
++  ip = (int *) BASE - 0;
++  ASSERT ((uintptr_t) ip == BASE);
++  ip = (int *) BASE - 0x10 - 0x10;
++  ASSERT ((uintptr_t) ip == BASE - 0x20 * sizeof (int));
++  ip = (int *) BASE + 0x10 - 0x30;
++  ASSERT ((uintptr_t) ip == BASE - 0x20 * sizeof (int));
++}
++
++/* the constants give the pointers that operands in objects give */
++void
++testObject (void)
++{
++  ASSERT ((int *) BASE - 0x100 == base - 0x100);
++  ASSERT ((int *) BASE - 0x10 == (int *) BASE - n);
++  ASSERT ((int *) BASE - 0x10 == base - n);
++  ASSERT (((int *) BASE - 0x10) - base == -0x10);
++  ASSERT ((int *) BASE - ((int *) BASE - 0x10) == 0x10);
++}
++
++/* pointers of 1 and 2 bytes to the memory spaces of mcs51 */
++void
++testSpace (void)
++{
++#ifdef __SDCC_mcs51
++  int __xdata *xp;
++  int __idata *dp;
++  const int __code *kp;
++  uint32_t __pdata *pp;
++
++  xp = (int __xdata *) 0xc000 - 0x100;
++  ASSERT ((unsigned int) xp == 0xbe00);
++  dp = (int __idata *) 0x80 - 2;
++  ASSERT ((unsigned char) dp == 0x7c);
++  kp = (const int __code *) 0x4000 - 4;
++  ASSERT ((unsigned int) kp == 0x3ff8);
++  pp = (uint32_t __pdata *) 0x40 - 3;
++  ASSERT ((unsigned char) pp == 0x34);
++#endif
++}
++
++/* reads and writes through the pointers */
++void
++testAccess (void)
++{
++#ifdef __SDCC_mcs51
++  words[0] = 0;
++  words[1] = 0;
++  words[2] = 0;
++  words[3] = 0;
++
++  *((unsigned int __xdata *) 0xca48 - 1) = 0x1234;
++  ASSERT (words[3] == 0x1234);
++  *((unsigned int *) 0xca48 - 3) = 0x5678;
++  ASSERT (words[1] == 0x5678);
++  ((unsigned int __xdata *) 0xca48 - 4)[2] = 0x9abc;
++  ASSERT (words[2] == 0x9abc);
++  ASSERT (*((unsigned int __xdata *) 0xca48 - 3) == 0x5678);
++  ASSERT (words[0] == 0);
++#endif
++}
+diff --git a/support/valdiag/tests/pointer-constant-subtract.c b/support/valdiag/tests/pointer-constant-subtract.c
+new file mode 100644
+index 000000000..fe9c252ab
+--- /dev/null
++++ b/support/valdiag/tests/pointer-constant-subtract.c
+@@ -0,0 +1,21 @@
++/* pointer-constant-subtract.c
++
++   An integer constant that is subtracted from a pointer constant gets the
++   checks of an integer constant that is added. For a pointer to void the
++   compiler warns that it takes the size of void as 1.
++ */
++
++#ifdef __SDCC
++/* warning 88 is for the cast of a literal to a generic pointer */
++#pragma disable_warning 88
++#endif
++
++#ifdef TEST1
++void *p;
++
++void f (void)
++{
++  p = (void *) 0x4000 + 0x100; /* WARNING */
++  p = (void *) 0x4000 - 0x100; /* WARNING */
++}
++#endif
