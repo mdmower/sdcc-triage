@@ -1,0 +1,465 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Thu, 3 Dec 2026 09:40:48 -0800
+Subject: [PATCH] [feature-requests #342] mcs51: do not emit initial data or
+ code for all-zero initializers
+
+The mcs51 start-up code clears the internal RAM (crtclear.s), and PSEG
+and XSEG (crtxclear.s), before the initialization code of the modules
+runs. An object with static storage duration whose initializer has only
+zero values is zero without that initializer when it is allocated in
+this memory.
+
+emitRegularMap() does not add the copy of such a file-scope xdata
+object to XINIT, and it allocates the object in XSEG instead of XISEG.
+For file-scope objects in data, idata, pdata, or bit memory, it does
+not generate GSINIT code. gatherAutoInit() does not generate GSINIT
+code for block-scope static objects.
+
+storesOnlyZero() tests the assignment tree that initAggregates() makes
+for the initializer, or the assignment to a scalar. Each assignment in
+it must store a constant whose bytes are all zero. Initializers keep
+their data or code when they have an address, a value that is not zero,
+or -0.0. A string literal that initializes a pointer is an address.
+
+clearedAtStartup() names the memory that the start-up code clears. It
+returns false for absolute objects, objects in a named address space,
+and constexpr objects. It returns false when SDCC_NOGENRAMCLEAR is in
+the environment, and for xdata and pdata with --no-xinit-opt, because
+the module that has main() then does not request the code that clears
+that memory. It returns false for the other ports, so their output
+stays as it is.
+
+A program that replaces the start-up code and does not clear XSEG or
+the internal RAM no longer gets zero in these objects.
+
+The second warning for an initializer with excess elements, which
+named the __xinit_ copy of the object, is not printed for these
+objects.
+
+Adds regression test zero-initializer.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCast.c                               |  31 +++
+ src/SDCCast.h                               |   1 +
+ src/SDCCglue.c                              |  27 ++-
+ src/SDCCmem.c                               |  27 +++
+ src/SDCCmem.h                               |   1 +
+ support/regression/tests/zero-initializer.c | 223 ++++++++++++++++++++
+ 6 files changed, 301 insertions(+), 9 deletions(-)
+ create mode 100644 support/regression/tests/zero-initializer.c
+
+diff --git a/src/SDCCast.c b/src/SDCCast.c
+index 60bcba80a..6f3726ea1 100644
+--- a/src/SDCCast.c
++++ b/src/SDCCast.c
+@@ -2117,6 +2117,34 @@ initAggregates (symbol *sym, initList *ival, ast *wid)
+   return createIval (newAst, sym->type, ival, wid, newAst, 1);
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* storesOnlyZero - true if the initialization code in tree, which */
++/*                  is from initAggregates() or is the assignment  */
++/*                  to a scalar, stores nothing but constants      */
++/*                  whose bytes are all zero                       */
++/*-----------------------------------------------------------------*/
++bool
++storesOnlyZero (ast *tree)
++{
++  int i;
++
++  /* the left operand of a NULLOP is the code for the parts ahead */
++  for (; IS_AST_OP (tree) && tree->opval.op == NULLOP; tree = tree->left)
++    if (!storesOnlyZero (tree->right))
++      return false;
++  if (!tree)
++    return true;
++
++  /* -0.0 has a byte that is not zero, and a string literal is an address */
++  if (!IS_AST_OP (tree) || tree->opval.op != '=' || !IS_AST_LIT_VALUE (tree->right) ||
++      IS_ARRAY (AST_VALUE (tree->right)->type))
++    return false;
++  for (i = 0; i < 8; i++)
++    if (byteOfVal (AST_VALUE (tree->right), i))
++      return false;
++  return true;
++}
++
+ /*-----------------------------------------------------------------*/
+ /* gatherAutoInit - creates assignment expressions for initial     */
+ /*                  values. BLOCK is the block AUTOCHAIN belongs   */
+@@ -2200,6 +2228,9 @@ gatherAutoInit (symbol * autoChain, ast * block, int *stack)
+           setAstFileLine (work, sym->fileDef, sym->lineDef);
+ 
+           sym->ival = NULL;
++          /* the object is zero without code when the start-up code clears it */
++          if (clearedAtStartup (sym) && storesOnlyZero (work))
++            continue;
+           if (staticAutos)
+             staticAutos = newNode (NULLOP, staticAutos, work);
+           else
+diff --git a/src/SDCCast.h b/src/SDCCast.h
+index e52846f39..d5a90ece6 100644
+--- a/src/SDCCast.h
++++ b/src/SDCCast.h
+@@ -248,6 +248,7 @@ symbol *funcOfType (const char *name, sym_link *rtype, sym_link *argtype, int nA
+ symbol *funcOfType2 (const char *name, sym_link *rtype, sym_link *largtype, sym_link *rargtype, int rent);
+ symbol *funcOfTypeVarg (const char *name, const char *, int, const char **);
+ ast *initAggregates (symbol *, initList *, ast *);
++bool storesOnlyZero (ast *);
+ bool astHasVolatile (ast *tree);
+ bool hasSEFcalls (ast *);
+ void addSymToBlock (symbol *, ast *);
+diff --git a/src/SDCCglue.c b/src/SDCCglue.c
+index ab7842f14..072d79b42 100644
+--- a/src/SDCCglue.c
++++ b/src/SDCCglue.c
+@@ -175,6 +175,7 @@ emitRegularMap (memmap *map, bool addPublics, bool arFlag)
+   for (sym = setFirstItem (map->syms); sym; sym = setNextItem (map->syms))
+     {
+       symbol *newSym = NULL;
++      struct dbuf_s *oBuf = &map->oBuf;
+ 
+       /* if allocation required check is needed
+          then check if the symbol really requires
+@@ -251,6 +252,12 @@ emitRegularMap (memmap *map, bool addPublics, bool arFlag)
+                     }
+                 }
+ 
++              /* An object whose initializer is all zero does not get XINIT data
++                 when the start-up code clears xdata. It is allocated at the end
++                 of xdata, which emitMaps() emits ahead of xidata. */
++              if (clearedAtStartup (sym) && storesOnlyZero (ival))
++                oBuf = &xdata->oBuf;
++
+               /* create a new "XINIT (CODE)" symbol, that will be emitted later
+                  in the static seg */
+               newSym = copySymbol (sym);
+@@ -273,8 +280,9 @@ emitRegularMap (memmap *map, bool addPublics, bool arFlag)
+               resolveIvalSym (newSym->ival, newSym->type);
+               --noAlloc;
+ 
+-              // add it to the "XINIT (CODE)" segment
+-              addSet ((SPEC_OCLS (sym->etype) == xidata) ? &xinit->syms : &initializer->syms, newSym);
++              // add it to the "XINIT (CODE)" segment, unless sym is allocated in xdata
++              if (oBuf == &map->oBuf)
++                addSet ((SPEC_OCLS (sym->etype) == xidata) ? &xinit->syms : &initializer->syms, newSym);
+ 
+               if (!SPEC_ABSA (sym->etype))
+                 {
+@@ -332,7 +340,8 @@ emitRegularMap (memmap *map, bool addPublics, bool arFlag)
+                       werrorfl (ival->filename, ival->lineno, E_CONST_EXPECTED, "found expression");
+                       // Don't try to do it anyway, as this is likely to result in a segfault in codegen later, especially if the expression contains function calls.
+                     }
+-                  else
++                  /* the object is zero without code when the start-up code clears it */
++                  else if (!clearedAtStartup (sym) || !storesOnlyZero (ival))
+                     {
+                       allocInfo = 0;
+                       if (!astErrors (ival))
+@@ -367,19 +376,19 @@ emitRegularMap (memmap *map, bool addPublics, bool arFlag)
+           /* allocate space */
+           if (SPEC_ABSA (sym->etype))
+             {
+-              dbuf_tprintf (&map->oBuf, "\t!org\n", SPEC_ADDR (sym->etype));
++              dbuf_tprintf (oBuf, "\t!org\n", SPEC_ADDR (sym->etype));
+             }
+           /* print extra debug info if required */
+           if (options.debug)
+             {
+-              emitDebugSym (&map->oBuf, sym);
+-              dbuf_printf (&map->oBuf, "==.\n");
++              emitDebugSym (oBuf, sym);
++              dbuf_printf (oBuf, "==.\n");
+             }
+           if (IS_STATIC (sym->etype) || sym->level)
+-            dbuf_tprintf (&map->oBuf, "!slabeldef\n", sym->rname);
++            dbuf_tprintf (oBuf, "!slabeldef\n", sym->rname);
+           else
+-            dbuf_tprintf (&map->oBuf, "!labeldef\n", sym->rname);
+-          dbuf_tprintf (&map->oBuf, "\t!ds\n", (unsigned int) size & 0xffff);
++            dbuf_tprintf (oBuf, "!labeldef\n", sym->rname);
++          dbuf_tprintf (oBuf, "\t!ds\n", (unsigned int) size & 0xffff);
+         }
+ 
+       sym->ival = NULL;
+diff --git a/src/SDCCmem.c b/src/SDCCmem.c
+index a4ee24d5a..eb5a0805e 100644
+--- a/src/SDCCmem.c
++++ b/src/SDCCmem.c
+@@ -515,6 +515,33 @@ defaultOClass (symbol *sym)
+   return true;
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* clearedAtStartup - true if the start-up code clears the memory  */
++/*                    of sym when sym is allocated without initial */
++/*                    data, so that sym is zero when main() starts */
++/*-----------------------------------------------------------------*/
++bool
++clearedAtStartup (symbol *sym)
++{
++  memmap *map = SPEC_OCLS (sym->etype);
++
++  /* Only the mcs51 start-up code is known to clear all of this memory. */
++  if (!TARGET_IS_MCS51)
++    return false;
++  if (SPEC_ABSA (sym->etype) || SPEC_ADDRSPACE (sym->etype) || IS_CONSTEXPR (sym->etype))
++    return false;
++  /* crtclear.s clears the internal RAM, and crtxclear.s clears PSEG and
++     XSEG. The module that has main() requests them: none of them when
++     SDCC_NOGENRAMCLEAR is in the environment, and crtxclear.s only
++     together with the copy of XINIT (see _mcs51_genInitStartup()). */
++  if (getenv ("SDCC_NOGENRAMCLEAR"))
++    return false;
++  if (map == data || map == idata || map == bit)
++    return true;
++  /* an xidata object that does not get XINIT data is allocated in xdata */
++  return port->genXINIT && (map == pdata || map == xdata || map == xidata);
++}
++
+ /*-----------------------------------------------------------------*/
+ /* allocDefault - assigns the output segment based on SCLASS       */
+ /*-----------------------------------------------------------------*/
+diff --git a/src/SDCCmem.h b/src/SDCCmem.h
+index 4e21af89c..f2fdcb8dc 100644
+--- a/src/SDCCmem.h
++++ b/src/SDCCmem.h
+@@ -115,6 +115,7 @@ struct sym_link;
+ memmap *allocMap (char, char, char, char, char, char, unsigned, const char *, char, int);
+ void initMem (void);
+ bool defaultOClass (struct symbol *);
++bool clearedAtStartup (struct symbol *);
+ void allocGlobal (struct symbol *);
+ void allocLocal (struct symbol *);
+ void allocParms (struct value *, struct sym_link *ftype);
+diff --git a/support/regression/tests/zero-initializer.c b/support/regression/tests/zero-initializer.c
+new file mode 100644
+index 000000000..12addd0dd
+--- /dev/null
++++ b/support/regression/tests/zero-initializer.c
+@@ -0,0 +1,223 @@
++/** zero-initializer.c
++    Objects with static storage duration whose initializers have only zero
++    values. The mcs51 start-up code clears the memory of objects without an
++    initializer, so the compiler allocates these objects in that memory and
++    emits neither initial data in code memory nor initialization code for
++    them. An object keeps its initializer when it has another value or an
++    address in it. In this test, such an object follows each object that is
++    zero.
++ */
++
++#include <testfwk.h>
++#ifdef __SDCC
++#pragma std_c23
++#endif
++
++#include <stdbool.h>
++#include <stddef.h>
++
++enum color { RED, GREEN };
++
++struct fields
++{
++  unsigned int a : 3;
++  unsigned int b : 5;
++  unsigned char c;
++};
++
++union alt
++{
++  unsigned char c;
++  unsigned long l;
++};
++
++struct nested
++{
++  struct fields f;
++  union alt u[2];
++  char s[3];
++  const char *p;
++};
++
++unsigned char target = 0x5a;
++
++/* The memory model selects the memory of these objects. */
++unsigned char zArray[3] = {0};
++unsigned char vArray[3] = {0, 0, 3};
++unsigned long zLong = 0;
++unsigned char *zPointer = NULL;
++unsigned char *vPointer = &target;
++float zFloat = 0.0f;
++float vNegative = -0.0f;
++bool zBool = false;
++bool vBool = true;
++
++__xdata struct fields zxEmpty = {};
++__xdata struct fields zxFields = {0, 0, 0};
++__xdata struct fields vxFields = {0, 1, 0};
++__xdata struct fields zxMember = {.b = 0};
++__xdata struct fields vxMember = {.c = 7};
++__xdata union alt zxUnion = {0};
++__xdata union alt zxLater = {.l = 0};
++__xdata union alt vxLater = {.l = 0x01000000};
++__xdata struct nested zxNested = {{0}, {{0}, {.l = 0}}, "", NULL};
++__xdata struct nested vxNested = {{0}, {{0}, {.l = 0}}, "", ""};
++__xdata struct nested zxElements[2] = {{.s = {0, 0}}, [1] = {.p = 0}};
++__xdata struct nested vxElements[2] = {[1] = {.u = {[1] = {.c = 9}}}};
++__xdata char zxString[3] = "";
++__xdata char vxString[3] = "a";
++const char * __xdata vxLiteral = "";
++__xdata unsigned char zxUnsized[] = {0, 0};
++__xdata unsigned char vxUnsized[] = {0, 4};
++__xdata enum color zxEnum = RED;
++__xdata enum color vxEnum = GREEN;
++__xdata unsigned int zxElement[3] = {[1] = 0};
++__xdata unsigned int vxElement[3] = {[2] = 0x0100};
++void (* __xdata zxFunction) (void) = 0;
++__xdata unsigned char zxExpression = sizeof (zxUnsized) - 2;
++__xdata unsigned char vxExpression = sizeof (zxUnsized) - 1;
++
++__idata unsigned char ziArray[2] = {0};
++__idata unsigned char viArray[2] = {0, 6};
++__pdata unsigned int zpInt = 0;
++__pdata unsigned int vpInt = 0x0200;
++__data unsigned char zdChar = 0;
++__data unsigned char vdChar = 8;
++#ifdef __SDCC_mcs51
++__bit zBit = 0;
++__bit vBit = 1;
++
++/* The objects in xdata that have initial values in code memory are one
++   block, in the order of their definitions. */
++__xdata unsigned char vxAhead = 1;
++__xdata unsigned char zxBetween = 0;
++__xdata unsigned char vxBehind = 2;
++#endif
++
++static bool
++allZero (const void *object, size_t size)
++{
++  const unsigned char *p = object;
++
++  while (size--)
++    if (*p++)
++      return false;
++  return true;
++}
++
++static unsigned char
++calls (void)
++{
++  static unsigned char zCalls = 0;
++
++  return ++zCalls;
++}
++
++void
++testFileScope (void)
++{
++  ASSERT (target == 0x5a);
++
++  ASSERT (allZero (zArray, sizeof (zArray)));
++  ASSERT (vArray[0] == 0 && vArray[1] == 0 && vArray[2] == 3);
++  ASSERT (zLong == 0);
++  ASSERT (zPointer == NULL);
++  ASSERT (vPointer == &target);
++  ASSERT (allZero (&zFloat, sizeof (zFloat)));
++  ASSERT (vNegative == 0.0f);
++  ASSERT (!allZero (&vNegative, sizeof (vNegative)));
++  ASSERT (!zBool);
++  ASSERT (vBool);
++
++  ASSERT (allZero (&zxEmpty, sizeof (zxEmpty)));
++  ASSERT (allZero (&zxFields, sizeof (zxFields)));
++  ASSERT (vxFields.a == 0 && vxFields.b == 1 && vxFields.c == 0);
++  ASSERT (allZero (&zxMember, sizeof (zxMember)));
++  ASSERT (vxMember.a == 0 && vxMember.b == 0 && vxMember.c == 7);
++  ASSERT (allZero (&zxUnion, sizeof (zxUnion)));
++  ASSERT (allZero (&zxLater, sizeof (zxLater)));
++  ASSERT (vxLater.l == 0x01000000);
++  ASSERT (allZero (&zxNested, sizeof (zxNested)));
++  ASSERT (allZero (&vxNested, offsetof (struct nested, p)));
++  ASSERT (vxNested.p != NULL && *vxNested.p == 0);
++  ASSERT (allZero (zxElements, sizeof (zxElements)));
++  ASSERT (allZero (&vxElements[0], sizeof (vxElements[0])));
++  ASSERT (vxElements[1].u[0].l == 0 && vxElements[1].u[1].c == 9 && vxElements[1].p == NULL);
++  ASSERT (allZero (zxString, sizeof (zxString)));
++  ASSERT (vxString[0] == 'a' && vxString[1] == 0 && vxString[2] == 0);
++  ASSERT (vxLiteral != NULL && *vxLiteral == 0);
++  ASSERT (sizeof (zxUnsized) == 2);
++  ASSERT (allZero (zxUnsized, sizeof (zxUnsized)));
++  ASSERT (vxUnsized[0] == 0 && vxUnsized[1] == 4);
++  ASSERT (zxEnum == RED);
++  ASSERT (vxEnum == GREEN);
++  ASSERT (allZero (zxElement, sizeof (zxElement)));
++  ASSERT (vxElement[0] == 0 && vxElement[1] == 0 && vxElement[2] == 0x0100);
++  ASSERT (zxFunction == 0);
++  ASSERT (zxExpression == 0);
++  ASSERT (vxExpression == 1);
++
++  ASSERT (allZero (ziArray, sizeof (ziArray)));
++  ASSERT (viArray[0] == 0 && viArray[1] == 6);
++  ASSERT (zpInt == 0);
++  ASSERT (vpInt == 0x0200);
++  ASSERT (zdChar == 0);
++  ASSERT (vdChar == 8);
++#ifdef __SDCC_mcs51
++  ASSERT (!zBit);
++  ASSERT (vBit);
++#endif
++}
++
++void
++testBlockScope (void)
++{
++  static unsigned char zCount = 0;
++  static unsigned char vCount = 10;
++  static __xdata unsigned char zxArray[3] = {0};
++  static __xdata unsigned char vxArray[3] = {0, 0, 5};
++  static __xdata struct nested zxStruct = {.u = {{0}, {.l = 0}}, .s = ""};
++  static __xdata struct nested vxStruct = {.p = ""};
++  static const char * __xdata zxNull = NULL;
++  static __idata unsigned int ziInt = 0;
++  static __idata unsigned int viInt = 0x0300;
++  static float zReal = 0.0f;
++  static float vReal = -0.0f;
++#ifdef __SDCC_mcs51
++  static __bit zFlag = 0;
++  static __bit vFlag = 1;
++
++  ASSERT (!zFlag);
++  ASSERT (vFlag);
++#endif
++
++  ASSERT (zCount == 0);
++  ASSERT (vCount == 10);
++  ASSERT (allZero (zxArray, sizeof (zxArray)));
++  ASSERT (vxArray[0] == 0 && vxArray[1] == 0 && vxArray[2] == 5);
++  ASSERT (allZero (&zxStruct, sizeof (zxStruct)));
++  ASSERT (allZero (&vxStruct, offsetof (struct nested, p)));
++  ASSERT (vxStruct.p != NULL && *vxStruct.p == 0);
++  ASSERT (zxNull == NULL);
++  ASSERT (ziInt == 0);
++  ASSERT (viInt == 0x0300);
++  ASSERT (allZero (&zReal, sizeof (zReal)));
++  ASSERT (!allZero (&vReal, sizeof (vReal)));
++
++  /* The object is zero once, when the program starts. */
++  ASSERT (calls () == 1);
++  ASSERT (calls () == 2);
++  ASSERT (calls () == 3);
++}
++
++void
++testNoInitialData (void)
++{
++#ifdef __SDCC_mcs51
++  ASSERT (vxAhead == 1);
++  ASSERT (zxBetween == 0);
++  ASSERT (vxBehind == 2);
++  /* zxBetween does not have initial data, so it is not in the block. */
++  ASSERT ((&vxAhead < &zxBetween) != (&zxBetween < &vxBehind));
++#endif
++}

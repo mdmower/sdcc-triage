@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 2 Dec 2026 17:13:54 -0800
+Subject: [PATCH] [local #0047] stm8: Write 1 byte for the last byte of a
+ partial move to the stack
+
+genMove_o() copies size bytes from one operand to another. For the
+last byte, it stored 2 bytes when the result was on the stack, the
+source was a literal, an object in memory, or an address, and Y was
+dead. The branch that loads a word to Y and stores it did not test
+i + 1 < size, which the branch for X tests. The second byte replaced
+the byte of the result that follows the bytes to copy.
+
+genOr() handles the byte in A first. Where one operand has a byte that
+is known to be 0, it copies the other operand's byte with genMove_o():
+
+    short data = *pdata;
+    ...
+    *pdata = ((unsigned int) data & 0xff00) | 0x0080 | retval;
+
+    ld   (0x03, sp), a      ; high byte of data
+    ldw  y, #0x0080
+    ldw  (0x03, sp), y      ; the high byte is 0
+
+The high byte of *pdata was 0. With an object in memory in place of
+0x0080, it was the high byte of that object. The fault depends on the
+register allocation.
+
+The branch for Y now tests i + 1 < size, so cheapMove() copies the last
+byte.
+
+Adds regression test or-zero-byte.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/stm8/gen.c                          |  2 +-
+ support/regression/tests/or-zero-byte.c | 82 +++++++++++++++++++++++++
+ 2 files changed, 83 insertions(+), 1 deletion(-)
+ create mode 100644 support/regression/tests/or-zero-byte.c
+
+diff --git a/src/stm8/gen.c b/src/stm8/gen.c
+index 80f8c4857..58c2c94bb 100644
+--- a/src/stm8/gen.c
++++ b/src/stm8/gen.c
+@@ -2740,7 +2740,7 @@ genMove_o (asmop *result, int roffset, asmop *source, int soffset, int size, boo
+           emit3_o (A_CLR, result, roffset + i, 0, 0);
+           i++;
+         }
+-      else if (y_dead && aopOnStack (result, roffset + i, 2) &&
++      else if (y_dead && i + 1 < size && aopOnStack (result, roffset + i, 2) &&
+         (source->type == AOP_LIT || source->type == AOP_DIR && soffset + i + 1 < source->size || source->type == AOP_IMMD))
+         {
+           if (source->type == AOP_LIT || aopIsLitVal (source, soffset + i, 2, 0x0000))
+diff --git a/support/regression/tests/or-zero-byte.c b/support/regression/tests/or-zero-byte.c
+new file mode 100644
+index 000000000..9b8ed25c6
+--- /dev/null
++++ b/support/regression/tests/or-zero-byte.c
+@@ -0,0 +1,82 @@
++/* or-zero-byte.c
++   The low byte of the left operand of | is known to be 0, so the low
++   byte of the result is a copy of the right operand's low byte. The
++   high byte of the result has the bits of both operands.
++ */
++
++#include <testfwk.h>
++
++unsigned short bench (short seed, unsigned short crc);
++unsigned short crcu16 (unsigned short newval, unsigned short crc);
++
++unsigned int low = 0x0080;
++
++/* The right operand is a constant. */
++short
++calcConst (short *pdata, unsigned short *crc)
++{
++  short data = *pdata;
++  short retval;
++
++  if ((data >> 7) & 1)
++    return data & 0x007f;
++  if ((data & 7) == 0)
++    retval = bench (data, *crc);
++  else
++    retval = data;
++  *crc = crcu16 (retval, *crc);
++  retval &= 0x007f;
++  *pdata = ((unsigned int) data & 0xff00) | 0x0080 | retval;
++  return retval;
++}
++
++/* The right operand is an object in memory. */
++short
++calcObject (short *pdata, unsigned short *crc)
++{
++  short data = *pdata;
++  short retval;
++
++  if ((data >> 7) & 1)
++    return data & 0x007f;
++  if ((data & 7) == 0)
++    retval = bench (data, *crc);
++  else
++    retval = data;
++  *crc = crcu16 (retval, *crc);
++  retval &= 0x007f;
++  *pdata = ((unsigned int) data & 0xff00) | low | retval;
++  return retval;
++}
++
++unsigned short
++bench (short seed, unsigned short crc)
++{
++  return seed + crc;
++}
++
++unsigned short
++crcu16 (unsigned short newval, unsigned short crc)
++{
++  return newval ^ crc;
++}
++
++unsigned short gcrc;
++
++void
++testConst (void)
++{
++  short d = 0x1234;
++
++  ASSERT (calcConst (&d, &gcrc) == 0x34);
++  ASSERT (d == 0x12b4);
++}
++
++void
++testObject (void)
++{
++  short d = 0x1234;
++
++  ASSERT (calcObject (&d, &gcrc) == 0x34);
++  ASSERT (d == 0x12b4);
++}

@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Thu, 3 Dec 2026 14:20:50 -0800
+Subject: [PATCH] [local #0051] mcs51: restore the registers that an interrupt
+ routine saves on the external stack
+
+With --xstack, interrupt routines that have __using or that call a
+function save PSW, a register bank, bits, DPL, DPH, and B on the
+external stack. saveRBank() writes them and unsaveRBank() reads them.
+r16859 added the parameters for PSW, bits, DPL, DPH, and B to both
+functions, and their code for the external stack had four faults:
+
+- saveRBank() did not count B. It reserved one byte too few, and it
+  did not increment r0 after it stored DPH, so B replaced DPH.
+  unsaveRBank() then loaded DPH with the value of DPL, DPL with the
+  value in the slot below it, and PSW with the byte below the first
+  slot, which the routine did not write.
+- unsaveRBank() wrote PSW and then copied r0 to spx. In routines with
+  __using, PSW selected the register bank of the code before the
+  interrupt after that write, so spx got the value of that bank's r0.
+- In routines without __using that call a function, r0 is the pointer
+  to the external stack, and saveRBank() pushes its value first.
+  saveRBank() wrote that value to the slot of r7, did not save r7, and
+  wrote the pointer to the slot of r0. It tested for index 0 of
+  regs8051[], which is r7.
+- In routines without __using that call a function, unsaveRBank()
+  pushed the values of all eight registers on the internal stack and
+  popped one. sdcc stopped with the internal error "stack
+  over/underflow".
+
+After a routine with __using returned, the code that it had suspended
+continued with other values in DPTR, PSW, and spx.
+
+saveRBank() now counts B. Both functions identify r0 by its register
+index. unsaveRBank() copies r0 to spx before it writes PSW. Interrupt
+routines without __using that do not call a function push their
+registers on the internal stack, and their code does not change.
+
+Adds tests/interrupt-registers.c.in. The faults occur only with
+--xstack, which only the mcs51-xstack-auto variant of the regression
+suite uses. In that variant, tests/critical.c failed because of the
+first two faults, and tests/bug1348008.c did not compile because of
+the fourth.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/mcs51/gen.c                               |  10 +-
+ .../regression/tests/interrupt-registers.c.in | 144 ++++++++++++++++++
+ 2 files changed, 150 insertions(+), 4 deletions(-)
+ create mode 100644 support/regression/tests/interrupt-registers.c.in
+
+diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
+index 20b7ff4b0..4cfd63f70 100644
+--- a/src/mcs51/gen.c
++++ b/src/mcs51/gen.c
+@@ -3615,7 +3615,7 @@ static void
+ saveRBank (int bank, bool r0free, int newBank, bool pushBits, bool pushDpl, bool pushDph, bool pushB)
+ {
+   int i;
+-  int count = (bank >= 0 ? 8 : 0) + (newBank >= 0 ? 1 : 0) + (pushBits ? 1 : 0) + (pushDpl ? 1 : 0) + (pushDph ? 1 : 0);
++  int count = (bank >= 0 ? 8 : 0) + (newBank >= 0 ? 1 : 0) + (pushBits ? 1 : 0) + (pushDpl ? 1 : 0) + (pushDph ? 1 : 0) + (pushB ? 1 : 0);
+   reg_info *r = NULL;
+ 
+   if (count == 0)
+@@ -3661,7 +3661,7 @@ saveRBank (int bank, bool r0free, int newBank, bool pushBits, bool pushDpl, bool
+         {
+           for (i = 0; i < 8; i++)
+             {
+-              if (!r0free && i == 0)
++              if (!r0free && regs8051[i].rIdx == R0_IDX)
+                 emitpop ("acc");
+               else
+                 emitcode ("mov", "a,(rbank%d+%d)", bank, regs8051[i].offset);
+@@ -3796,7 +3796,7 @@ unsaveRBank (int bank, bool r0free, bool popPsw, bool popBits, bool popDpl, bool
+             {
+               emitcode ("dec", "%s", r->name);
+               emitcode ("movx", "a,@%s", r->name);
+-              if (r0free)
++              if (r0free || regs8051[i].rIdx != R0_IDX)
+                 emitcode ("mov", "(rbank%d+%d),a", bank, regs8051[i].offset);
+               else
+                 emitpush ("acc");
+@@ -3808,11 +3808,13 @@ unsaveRBank (int bank, bool r0free, bool popPsw, bool popBits, bool popDpl, bool
+         {
+           emitcode ("dec", "%s", r->name);
+           emitcode ("movx", "a,@%s", r->name);
+-          emitcode ("mov", "psw,a");
+           _G.stack.xpushed--;
+         }
+ 
++      /* psw selects the register bank, so r0 is read before psw is written. */
+       emitcode ("mov", "%s,%s", spname, r->name);
++      if (popPsw)
++        emitcode ("mov", "psw,a");
+       if (!r0free && bank >= 0)
+         emitpop (r->dname);
+     }
+diff --git a/support/regression/tests/interrupt-registers.c.in b/support/regression/tests/interrupt-registers.c.in
+new file mode 100644
+index 000000000..2670d32ea
+--- /dev/null
++++ b/support/regression/tests/interrupt-registers.c.in
+@@ -0,0 +1,144 @@
++/** An interrupt routine restores the registers of the code that it suspends.
++    With --xstack the routine saves them on the external stack when it has
++    __using or calls a function.
++
++    regbank: 0, 2
++    call: 0, 1
++ */
++#include <testfwk.h>
++
++#if defined(__SDCC_mcs51)
++#include <8052.h>
++
++#if {regbank}
++#define USING __using ({regbank})
++#else
++#define USING
++#endif
++
++__data unsigned char sp_before, sp_after;
++__data unsigned char spx_before, spx_after;
++__data unsigned char psw_after, a_after, b_after, dpl_after, dph_after;
++__data unsigned char r_after[8];
++__data unsigned char count_after;
++
++__data volatile unsigned char isr_count;
++__data volatile unsigned char isr_factor = 5;
++__xdata volatile unsigned int isr_product;
++
++#if {call}
++/* Changes each register that a function may change. */
++void
++changeRegisters (void)
++{
++  __asm
++	mov	r0, #0xa0
++	mov	r1, #0xa1
++	mov	r2, #0xa2
++	mov	r3, #0xa3
++	mov	r4, #0xa4
++	mov	r5, #0xa5
++	mov	r6, #0xa6
++	mov	r7, #0xa7
++	mov	dptr, #0xa8a9
++	mov	b, #0xaa
++	mov	a, #0xab
++	cpl	c
++  __endasm;
++}
++#endif
++
++/* Timer 2 interrupt routine. The product needs B, and the store needs DPTR. */
++void
++T2_isr (void) __interrupt (5) USING
++{
++  TF2 = 0;
++  isr_count++;
++  isr_product = isr_factor * isr_count;
++#if {call}
++  changeRegisters ();
++#endif
++}
++
++/* Loads each register with a value of its own, requests the interrupt, and
++   records the registers after the interrupt routine has returned. */
++void
++interrupted (void)
++{
++  __asm
++	mov	_sp_before, sp
++#ifdef __SDCC_USE_XSTACK
++	mov	_spx_before, spx
++#endif
++	mov	r0, #0x10
++	mov	r1, #0x11
++	mov	r2, #0x12
++	mov	r3, #0x13
++	mov	r4, #0x14
++	mov	r5, #0x15
++	mov	r6, #0x16
++	mov	r7, #0x17
++	mov	dptr, #0x2122
++	mov	b, #0x23
++	mov	a, #0x24
++	mov	psw, #0xe6
++	setb	_TF2
++	nop
++	nop
++	nop
++	mov	_psw_after, psw
++	mov	psw, #0x00
++	mov	_a_after, a
++	mov	_b_after, b
++	mov	_dpl_after, dpl
++	mov	_dph_after, dph
++	mov	_r_after, r0
++	mov	(_r_after + 1), r1
++	mov	(_r_after + 2), r2
++	mov	(_r_after + 3), r3
++	mov	(_r_after + 4), r4
++	mov	(_r_after + 5), r5
++	mov	(_r_after + 6), r6
++	mov	(_r_after + 7), r7
++	mov	_sp_after, sp
++#ifdef __SDCC_USE_XSTACK
++	mov	_spx_after, spx
++#endif
++	mov	_count_after, _isr_count
++  __endasm;
++}
++#endif
++
++void
++testInterruptRegisters (void)
++{
++#if defined(__SDCC_mcs51)
++  ET2 = 1;
++  EA = 1;
++  interrupted ();
++  ET2 = 0;
++
++  ASSERT (count_after == 1);
++  ASSERT (sp_after == sp_before);
++#ifdef __SDCC_USE_XSTACK
++  ASSERT (spx_after == spx_before);
++#endif
++  /* CY, AC, F0, OV, and F1 are set. A has even parity. */
++  ASSERT (psw_after == 0xe6);
++  ASSERT (a_after == 0x24);
++  ASSERT (b_after == 0x23);
++  ASSERT (dpl_after == 0x22);
++  ASSERT (dph_after == 0x21);
++  ASSERT (r_after[0] == 0x10);
++  ASSERT (r_after[1] == 0x11);
++  ASSERT (r_after[2] == 0x12);
++  ASSERT (r_after[3] == 0x13);
++  ASSERT (r_after[4] == 0x14);
++  ASSERT (r_after[5] == 0x15);
++  ASSERT (r_after[6] == 0x16);
++  ASSERT (r_after[7] == 0x17);
++  ASSERT (isr_product == 5);
++#else
++  ASSERT (1);
++#endif
++}

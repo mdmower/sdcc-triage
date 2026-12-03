@@ -1,0 +1,420 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Thu, 3 Dec 2026 09:28:28 -0800
+Subject: [PATCH] [local #0049] mcs51: do not store the result of a generic
+ pointer comparison through an operand
+
+When the result of a comparison of generic pointers is an object in
+external data, sdcc stored the result through one of the pointers:
+
+    struct D { unsigned char a, b; } d1 = {0x55, 0x66};
+    struct D *p = &d1;
+    __xdata unsigned char g;
+
+    g = p == &d1;       /* wrote 1 to d1.a, and g kept its value */
+
+The code loaded dptr with the address of g, then loaded dptr and b
+with p for the call of sdcc_gptr_cmp, and stored the result with
+movx @dptr,a. The operators ==, <, and > had the fault, also for
+pointers to banked functions. With --model-large and --model-huge,
+objects without a storage class are in external data, and so are the
+second and later parameters of non-reentrant functions. An argument
+such as the second one of f ('d', p == &d1) therefore had the fault
+too.
+
+aopOp() loads dptr with the address of a result in far space. For that
+reason, packRegsForAssign() makes a symbol in far space the result of
+an iCode only when farSpacePackable() accepts the iCode, and that
+function rejects the iCodes for which the code generator uses dptr. It
+did not reject the comparisons for which genCmp() and gencjneshort()
+call sdcc_gptr_cmp.
+
+farSpacePackable() now rejects them, so the result of the comparison
+is an iTemp, and the code loads dptr with the address of the object
+after the call. mcs51CmpUsesDptr() in gen.c identifies these
+comparisons with the test that genCmp() and gencjneshort() use.
+
+Adds tests/pointer-compare-store.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/mcs51/gen.c                               |  10 +
+ src/mcs51/gen.h                               |   3 +
+ src/mcs51/ralloc.c                            |   5 +
+ .../regression/tests/pointer-compare-store.c  | 316 ++++++++++++++++++
+ 4 files changed, 334 insertions(+)
+ create mode 100644 support/regression/tests/pointer-compare-store.c
+
+diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
+index 488602e22..20b7ff4b0 100644
+--- a/src/mcs51/gen.c
++++ b/src/mcs51/gen.c
+@@ -1125,6 +1125,16 @@ opIsGptr (const operand *op)
+   return (op && getSize (operandType (op)) == GPTRSIZE && (IS_GENPTR (operandType (op)) || IFFUNC_ISBANKEDCALL (operandType (op))));
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* mcs51CmpUsesDptr: returns true if the code for the comparison   */
++/* ic passes an operand to sdcc_gptr_cmp in dptr.                  */
++/*-----------------------------------------------------------------*/
++bool
++mcs51CmpUsesDptr (const iCode *ic)
++{
++  return (opIsGptr (IC_LEFT (ic)) || opIsGptr (IC_RIGHT (ic)));
++}
++
+ /*-----------------------------------------------------------------*/
+ /* aopOp - allocates an asmop for an operand  :                    */
+ /*-----------------------------------------------------------------*/
+diff --git a/src/mcs51/gen.h b/src/mcs51/gen.h
+index 5f2c08797..95783dc62 100644
+--- a/src/mcs51/gen.h
++++ b/src/mcs51/gen.h
+@@ -96,6 +96,9 @@ bool mcs51IsRegArg (struct sym_link *ftype, int i, const char *what);
+ // Check if what is part of the any argument (counting from 1) to a function of type ftype.
+ bool mcs51IsParmInCall(sym_link *ftype, const char *what);
+ 
++// Check if the code for the comparison ic passes an operand to sdcc_gptr_cmp in dptr.
++bool mcs51CmpUsesDptr (const iCode *ic);
++
+ extern const char *fReturn8051[];
+ extern unsigned fReturnSizeMCS51;
+ 
+diff --git a/src/mcs51/ralloc.c b/src/mcs51/ralloc.c
+index 7b79a017a..5fdfcf62e 100644
+--- a/src/mcs51/ralloc.c
++++ b/src/mcs51/ralloc.c
+@@ -2149,6 +2149,11 @@ farSpacePackable (iCode * ic)
+       if ((dic->op == LEFT_OP || dic->op == RIGHT_OP) && IC_RESULT (dic)->key == IC_RIGHT (ic)->key)
+         return NULL;
+ 
++      /* if comparison of generic pointers then not:
++         dptr has one of them for the call of sdcc_gptr_cmp */
++      if (IS_CONDITIONAL (dic) && IC_RESULT (dic)->key == IC_RIGHT (ic)->key && mcs51CmpUsesDptr (dic))
++        return NULL;
++
+       /* if pointer get and size > 1 */
+       if (POINTER_GET (dic) && getSize (aggrToPtr (operandType (IC_LEFT (dic)), FALSE)) > 1)
+         return NULL;
+diff --git a/support/regression/tests/pointer-compare-store.c b/support/regression/tests/pointer-compare-store.c
+new file mode 100644
+index 000000000..73d0c6408
+--- /dev/null
++++ b/support/regression/tests/pointer-compare-store.c
+@@ -0,0 +1,316 @@
++/** pointer-compare-store.c
++    The result of a pointer comparison is stored in an object or passed
++    as an argument. For mcs51, the pointers are generic pointers. The
++    object xg is in external data, and so are the other objects in the
++    large and huge models.
++ */
++
++#include <testfwk.h>
++
++struct d
++{
++  unsigned char a, b;
++};
++
++struct d d[2] = {{0x55, 0x66}, {0x77, 0x88}};
++const struct d cd = {0x99, 0xaa};
++struct d *p = &d[0];
++struct d *q = &d[1];
++struct d *n;
++const struct d *cp = &cd;
++
++unsigned char g;
++__xdata unsigned char xg;
++_Bool b;
++unsigned int w;
++struct
++{
++  unsigned char x, r;
++} s;
++unsigned char gotC, got;
++
++static void
++take (unsigned char c, unsigned char v)
++{
++  gotC = c;
++  got = v;
++}
++
++static void
++first (unsigned char c)
++{
++  gotC = c;
++}
++
++static void
++second (unsigned char c)
++{
++  got = c;
++}
++
++void (*fp) (unsigned char) = first;
++void (*fq) (unsigned char) = second;
++void (*fr) (unsigned char) = first;
++
++/* The comparisons do not write to the objects that the pointers point to. */
++static unsigned char
++intact (void)
++{
++  return d[0].a == 0x55 && d[0].b == 0x66 && d[1].a == 0x77 && d[1].b == 0x88;
++}
++
++static void
++reset (void)
++{
++  d[0].a = 0x55;
++  d[0].b = 0x66;
++  d[1].a = 0x77;
++  d[1].b = 0x88;
++  g = 2;
++  xg = 2;
++  b = 1;
++  w = 0x202;
++  s.x = 2;
++  s.r = 2;
++  gotC = 2;
++  got = 2;
++}
++
++static void
++testEqual (void)
++{
++  reset ();
++  g = p == &d[0];
++  ASSERT (intact ());
++  ASSERT (g == 1);
++
++  g = p == &d[1];
++  ASSERT (intact ());
++  ASSERT (g == 0);
++
++  reset ();
++  g = p == q;
++  ASSERT (intact ());
++  ASSERT (g == 0);
++
++  g = q == &d[1];
++  ASSERT (intact ());
++  ASSERT (g == 1);
++
++  reset ();
++  g = p != q;
++  ASSERT (intact ());
++  ASSERT (g == 1);
++
++  g = p != &d[0];
++  ASSERT (intact ());
++  ASSERT (g == 0);
++
++  reset ();
++  g = cp == &cd;
++  ASSERT (g == 1);
++
++  g = cp == p;
++  ASSERT (intact ());
++  ASSERT (g == 0);
++}
++
++static void
++testNull (void)
++{
++  reset ();
++  g = n == p;
++  ASSERT (intact ());
++  ASSERT (g == 0);
++
++  g = n == 0;
++  ASSERT (g == 1);
++
++  reset ();
++  g = p == 0;
++  ASSERT (intact ());
++  ASSERT (g == 0);
++}
++
++static void
++testRelational (void)
++{
++  reset ();
++  g = p < q;
++  ASSERT (intact ());
++  ASSERT (g == 1);
++
++  g = q < p;
++  ASSERT (intact ());
++  ASSERT (g == 0);
++
++  reset ();
++  g = p > q;
++  ASSERT (intact ());
++  ASSERT (g == 0);
++
++  g = q > p;
++  ASSERT (intact ());
++  ASSERT (g == 1);
++
++  reset ();
++  g = p <= q;
++  ASSERT (intact ());
++  ASSERT (g == 1);
++
++  g = q <= p;
++  ASSERT (intact ());
++  ASSERT (g == 0);
++
++  reset ();
++  g = p >= q;
++  ASSERT (intact ());
++  ASSERT (g == 0);
++
++  g = p >= &d[0];
++  ASSERT (intact ());
++  ASSERT (g == 1);
++
++  reset ();
++  g = p < &d[1];
++  ASSERT (intact ());
++  ASSERT (g == 1);
++
++  g = p > &d[1];
++  ASSERT (intact ());
++  ASSERT (g == 0);
++}
++
++static void
++testExternal (void)
++{
++  reset ();
++  xg = p == &d[0];
++  ASSERT (intact ());
++  ASSERT (xg == 1);
++
++  xg = p == q;
++  ASSERT (intact ());
++  ASSERT (xg == 0);
++
++  reset ();
++  xg = q > p;
++  ASSERT (intact ());
++  ASSERT (xg == 1);
++
++  xg = q < p;
++  ASSERT (intact ());
++  ASSERT (xg == 0);
++
++  reset ();
++  xg = cp == &cd;
++  ASSERT (xg == 1);
++
++  xg = fp == fq;
++  ASSERT (xg == 0);
++}
++
++static void
++testArgument (void)
++{
++  reset ();
++  take ('d', p == &d[0]);
++  ASSERT (intact ());
++  ASSERT (gotC == 'd');
++  ASSERT (got == 1);
++
++  take ('e', p == q);
++  ASSERT (intact ());
++  ASSERT (gotC == 'e');
++  ASSERT (got == 0);
++
++  reset ();
++  take ('f', p < q);
++  ASSERT (intact ());
++  ASSERT (gotC == 'f');
++  ASSERT (got == 1);
++
++  take ('g', p > q);
++  ASSERT (intact ());
++  ASSERT (gotC == 'g');
++  ASSERT (got == 0);
++}
++
++static void
++testObjects (void)
++{
++  reset ();
++  b = p == q;
++  ASSERT (intact ());
++  ASSERT (!b);
++
++  b = p < q;
++  ASSERT (intact ());
++  ASSERT (b);
++
++  reset ();
++  w = p == &d[0];
++  ASSERT (intact ());
++  ASSERT (w == 1);
++
++  w = p > q;
++  ASSERT (intact ());
++  ASSERT (w == 0);
++
++  reset ();
++  s.r = p == &d[0];
++  ASSERT (intact ());
++  ASSERT (s.r == 1);
++  ASSERT (s.x == 2);
++
++  s.r = q < p;
++  ASSERT (intact ());
++  ASSERT (s.r == 0);
++  ASSERT (s.x == 2);
++}
++
++static void
++testFunction (void)
++{
++  reset ();
++  g = fp == first;
++  ASSERT (intact ());
++  ASSERT (g == 1);
++
++  g = fp == second;
++  ASSERT (intact ());
++  ASSERT (g == 0);
++
++  reset ();
++  take ('h', fp != second);
++  ASSERT (gotC == 'h');
++  ASSERT (got == 1);
++
++  take ('i', fp == second);
++  ASSERT (intact ());
++  ASSERT (gotC == 'i');
++  ASSERT (got == 0);
++
++  reset ();
++  g = fp == fq;
++  ASSERT (intact ());
++  ASSERT (g == 0);
++
++  g = fp != fq;
++  ASSERT (intact ());
++  ASSERT (g == 1);
++
++  reset ();
++  take ('j', fp == fr);
++  ASSERT (intact ());
++  ASSERT (gotC == 'j');
++  ASSERT (got == 1);
++
++  b = fp == fr;
++  ASSERT (intact ());
++  ASSERT (b);
++
++  b = fp == fq;
++  ASSERT (intact ());
++  ASSERT (!b);
++}

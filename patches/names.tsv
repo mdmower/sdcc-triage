@@ -55,6 +55,7 @@ bugs-4248.patch	f8f80c5c9cc5767b642c7b70c9a2eb7fb3bae525	series	[bugs #4248] Ini
 bugs-4249.patch	caed04fd75f2ed4e22a94412bbb36a7c8c2a5acc	series	[bugs #4249] The address of an array points to the array, not to its first element
 bugs-4253.patch	0dfda5375deec1e18389171ed8ff07218b018df9	series	[bugs #4253] mcs51: keep the result of a call in A and B while registers are restored from the external stack
 bugs-4261.patch	a32b18c34aeac59d92217608af18ccd55d613cfd	series	[bugs #4261] mcs51: do not give a bool cast result the registers of its operand
+feature-requests-342.patch	e760f9fa0f2f9833a88c8a1e38d8fd08bf924ad0	series	[feature-requests #342] mcs51: do not emit initial data or code for all-zero initializers
 feature-requests-1038.patch	444056165e47f8906d6b42821f9b40358629ce25	series	[feature-requests #1038] Compile a case range as one case with two bounds
 local-0001.patch	fa084cd7bf1444cc39a9cd87e8b758657dcffc1c	series	[local #0001] Initialize a pointer of any type with the label of a string literal
 local-0002.patch	251f6cdfc3dffa90f4891fa092faf6f420345a33	series	[local #0002] Do not crash on an initializer that is computed by code
@@ -93,4 +94,9 @@ local-0035.patch	39091a2aabc6941a802934006e95f5f77e288502	series	[local #0035] M
 local-0037.patch	462583827a21dd0fee9ddeaebeddcd4d8c2bffd0	series	[local #0037] Convert a constant for a bool bit-field to 0 or 1
 local-0042.patch	c0e2ee2670784980cfd78a8639ad4907fbbc2d5a	series	[local #0042] Subtract 0x10000 for the surrogate pairs of UTF-16 string literals
 local-0044.patch	f2dbaf5ee2823504a35c622bda94df26f8175c7d	series	[local #0044] Give '|' and '^' of a bit-field and a char a type that holds the result
+local-0045.patch	69aeb3efc2ec12bb39648a04796a034924318ae1	series	[local #0045] Keep an unsigned int or long literal unsigned for &, |, and ^
 local-0046.patch	33f9772140648c7f3eb65d74f060793ec6b10265	series	[local #0046] Keep the int result of the conditional operator signed
+local-0047.patch	4ed5ff4c000284aafd9a5325ba52343cfce2b84d	series	[local #0047] stm8: Write 1 byte for the last byte of a partial move to the stack
+local-0049.patch	eada454ddca7d1dd3e482e736f2b99efb460d03d	series	[local #0049] mcs51: do not store the result of a generic pointer comparison through an operand
+local-0050.patch	d67b000864f8bd36d05ee036406d7735416758dd	series	[local #0050] Do not emit an object for a compound literal in the operand of sizeof
+local-0051.patch	5fdabcb374abdefaa2a33ea0cefa0761abe55630	series	[local #0051] mcs51: restore the registers that an interrupt routine saves on the external stack
