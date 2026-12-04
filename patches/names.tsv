@@ -100,3 +100,4 @@ local-0047.patch	4ed5ff4c000284aafd9a5325ba52343cfce2b84d	series	[local #0047] s
 local-0049.patch	eada454ddca7d1dd3e482e736f2b99efb460d03d	series	[local #0049] mcs51: do not store the result of a generic pointer comparison through an operand
 local-0050.patch	d67b000864f8bd36d05ee036406d7735416758dd	series	[local #0050] Do not emit an object for a compound literal in the operand of sizeof
 local-0051.patch	5fdabcb374abdefaa2a33ea0cefa0761abe55630	series	[local #0051] mcs51: restore the registers that an interrupt routine saves on the external stack
+local-0052.patch	45cbaa261f48ad047e9003a5e0f9dd5811ba9db8	series	[local #0052] ucsim: wait for console input with select() while the simulation is stopped

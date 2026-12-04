@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Thu, 3 Dec 2026 21:17:10 -0800
+Subject: [PATCH] [local #0052] ucsim: wait for console input with select()
+ while the simulation is stopped
+
+While the simulation is stopped and the program has run for more than
+2 s, cl_app::run_nogo() called loop_delay() when no console had input.
+loop_delay() sleeps for 100 ms, and input that arrived on a console
+did not end the sleep. A program that sent one command at a time
+through a pipe or a socket and waited for each answer got 10 answers
+per second.
+
+run_nogo() now calls cl_commander::wait_input(), which calls
+wait_inputs() with the input files of the active consoles. In fuio.cc,
+wait_inputs() calls select() on those files with a timeout of 100 ms.
+The wait ends when input arrives, and without input the loop keeps its
+rate of 10 passes per second.
+
+select() also reports files on which read() fails as readable, for
+example the standard input that nohup opens for writing only.
+cl_io::check_dev() records the failure in read_failed, and
+wait_inputs() leaves those files out, so that the loop does not run
+without a wait.
+
+In fwio.cc, wait_inputs() sleeps for the whole time, so ucsim for
+Windows waits 100 ms as before. The branch of cl_app::run() for an
+application without a simulator calls loop_delay() as before.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ sim/ucsim/src/core/cmd.src/newcmdcl.h      |  1 +
+ sim/ucsim/src/core/cmd.src/newcmdposix.cc  | 10 +++++
+ sim/ucsim/src/core/cmd.src/newcmdposixcl.h |  1 +
+ sim/ucsim/src/core/utils.src/app.cc        |  2 +-
+ sim/ucsim/src/core/utils.src/fiocl.h       |  1 +
+ sim/ucsim/src/core/utils.src/fuio.cc       | 45 +++++++++++++++++++++-
+ sim/ucsim/src/core/utils.src/fuiocl.h      |  2 +
+ sim/ucsim/src/core/utils.src/fwio.cc       |  8 ++++
+ 8 files changed, 68 insertions(+), 2 deletions(-)
+
+diff --git a/sim/ucsim/src/core/cmd.src/newcmdcl.h b/sim/ucsim/src/core/cmd.src/newcmdcl.h
+index c3f17e156..a51f04f5a 100644
+--- a/sim/ucsim/src/core/cmd.src/newcmdcl.h
++++ b/sim/ucsim/src/core/cmd.src/newcmdcl.h
+@@ -318,6 +318,7 @@ public:
+   virtual void update_active(void) = 0;
+   virtual int proc_input(void) = 0;
+   virtual int input_avail(void) = 0;
++  virtual void wait_input(void) = 0;
+   virtual void check(void) { return; }
+ };
+ 
+diff --git a/sim/ucsim/src/core/cmd.src/newcmdposix.cc b/sim/ucsim/src/core/cmd.src/newcmdposix.cc
+index 66d0f76e2..5995ea55b 100644
+--- a/sim/ucsim/src/core/cmd.src/newcmdposix.cc
++++ b/sim/ucsim/src/core/cmd.src/newcmdposix.cc
+@@ -575,6 +575,16 @@ cl_commander::input_avail(void)
+   return ret;
+ }
+ 
++/* The main loop waits here while the simulation is stopped, until
++   input arrives on a console and for 100 ms at most. Call it after
++   input_avail() returned false. */
++
++void
++cl_commander::wait_input(void)
++{
++  wait_inputs(active_inputs, 100);
++}
++
+ int
+ cl_commander::proc_input(void)
+ {
+diff --git a/sim/ucsim/src/core/cmd.src/newcmdposixcl.h b/sim/ucsim/src/core/cmd.src/newcmdposixcl.h
+index b0a42ab2e..f04331667 100644
+--- a/sim/ucsim/src/core/cmd.src/newcmdposixcl.h
++++ b/sim/ucsim/src/core/cmd.src/newcmdposixcl.h
+@@ -111,6 +111,7 @@ class cl_commander: public cl_commander_base
+   virtual int init(void);
+   virtual void update_active(void);
+   virtual int input_avail(void);
++  virtual void wait_input(void);
+   virtual int proc_input(void);
+   virtual void check(void);
+ };
+diff --git a/sim/ucsim/src/core/utils.src/app.cc b/sim/ucsim/src/core/utils.src/app.cc
+index 1f1324d68..eb8383ab0 100644
+--- a/sim/ucsim/src/core/utils.src/app.cc
++++ b/sim/ucsim/src/core/utils.src/app.cc
+@@ -332,7 +332,7 @@ cl_app::run_nogo(void)
+   if (commander->input_avail())
+     done = commander->proc_input();
+   else if (dnow() - app_start_at > 2.0)
+-    loop_delay();
++    commander->wait_input();
+   if (sim->uc)
+     sim->uc->touch();
+   return done;
+diff --git a/sim/ucsim/src/core/utils.src/fiocl.h b/sim/ucsim/src/core/utils.src/fiocl.h
+index 86d93ac6a..9caf46fe3 100644
+--- a/sim/ucsim/src/core/utils.src/fiocl.h
++++ b/sim/ucsim/src/core/utils.src/fiocl.h
+@@ -237,6 +237,7 @@ extern int srv_accept(class cl_f *listen_io,
+ 		      class cl_f **fin, class cl_f **fout);
+ 
+ extern bool check_inputs(class cl_list *active, class cl_list *avail);
++extern void wait_inputs(class cl_list *active, int msec);
+ 
+ extern void msleep(int msec);
+ extern void loop_delay();
+diff --git a/sim/ucsim/src/core/utils.src/fuio.cc b/sim/ucsim/src/core/utils.src/fuio.cc
+index 644d46c79..b0a775a90 100644
+--- a/sim/ucsim/src/core/utils.src/fuio.cc
++++ b/sim/ucsim/src/core/utils.src/fuio.cc
+@@ -89,14 +89,17 @@ void deb(const char *format, ...)
+ 
+ cl_io::cl_io(): cl_f()
+ {
++  read_failed= false;
+ }
+ 
+ cl_io::cl_io(chars fn, chars mode): cl_f(fn, mode)
+ {
++  read_failed= false;
+ }
+ 
+ cl_io::cl_io(int the_server_port): cl_f(the_server_port)
+ {
++  read_failed= false;
+ }
+ 
+ int
+@@ -221,7 +224,7 @@ cl_io::check_dev(void)
+ 	    return ret;
+ 	  if (ret)
+ 	    {
+-	      pick();
++	      read_failed= pick() < 0;
+ 	    }
+ 	  return last_used != first_free;
+ 	}
+@@ -439,6 +442,46 @@ check_inputs(class cl_list *active, class cl_list *avail)
+   return ret;
+ }
+ 
++/* Wait until input arrives on one of the files in the list, msec at
++   most. Call it after check_inputs() returned false, because data that
++   a file has already buffered does not end the wait. */
++
++void
++wait_inputs(class cl_list *active, int msec)
++{
++  struct timeval tv;
++  fd_set s;
++  int i, m= -1;
++
++  FD_ZERO(&s);
++  if (active)
++    for (i= 0; i < active->count; i++)
++      {
++	class cl_io *fio= (class cl_io *)active->at(i);
++	switch (fio->type)
++	  {
++	  case F_CHAR:
++	  case F_SOCKET:
++	  case F_LISTENER:
++	  case F_PIPE:
++	    // Files on which read() fails are always readable for
++	    // select(), and the wait would end at once.
++	    if (fio->file_id >= 0 && !fio->read_failed)
++	      {
++		FD_SET(fio->file_id, &s);
++		if (fio->file_id > m)
++		  m= fio->file_id;
++	      }
++	    break;
++	  default:
++	    break;
++	  }
++      }
++  tv.tv_sec= msec/1000;
++  tv.tv_usec= (msec%1000)*1000;
++  select(m+1, &s, NULL, NULL, &tv);
++}
++
+ void
+ msleep(int msec)
+ {
+diff --git a/sim/ucsim/src/core/utils.src/fuiocl.h b/sim/ucsim/src/core/utils.src/fuiocl.h
+index c488ee638..a9555da6a 100644
+--- a/sim/ucsim/src/core/utils.src/fuiocl.h
++++ b/sim/ucsim/src/core/utils.src/fuiocl.h
+@@ -43,6 +43,8 @@ class cl_io: public cl_f
+   virtual ~cl_io(void);
+  protected:
+   struct termios saved_attributes;
++ public:
++  bool read_failed; // check_dev() could not read the file
+  public:
+   virtual enum file_type determine_type(void);
+   virtual int close(void);
+diff --git a/sim/ucsim/src/core/utils.src/fwio.cc b/sim/ucsim/src/core/utils.src/fwio.cc
+index 23b5db2d6..12d947fcd 100644
+--- a/sim/ucsim/src/core/utils.src/fwio.cc
++++ b/sim/ucsim/src/core/utils.src/fwio.cc
+@@ -670,6 +670,14 @@ msleep(int msec)
+   Sleep(msec);
+ }
+ 
++/* Input on the files does not end the wait. */
++
++void
++wait_inputs(class cl_list *active, int msec)
++{
++  msleep(msec);
++}
++
+ void
+ loop_delay()
+ {
