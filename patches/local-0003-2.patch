@@ -1,0 +1,325 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Fri, 4 Dec 2026 10:12:25 -0800
+Subject: [PATCH] [local #0003] Report the diagnostics for a compound literal
+ in the operand of sizeof
+
+In a function, placeCompLitInit() discards the initialization of a
+compound literal in the operand of sizeof or _Countof, because the
+operand is not evaluated. sdcc reports part of the diagnostics for an
+initialization when it decorates the assignment to a scalar, and part
+when it generates the iCode of an assignment, in checkTypes() and
+geniCodeCast(). The initialization of such a literal was not decorated
+and did not become iCode, so sdcc accepted
+
+    char c;
+
+    return sizeof ((int *){&c});
+
+without warning 244. It did not report warnings 158, 88, 154, 155,
+and 322 for such a literal either, and it accepted a literal of type
+void without error 124.
+
+The new function checkCompLitInit() takes the initialization before
+placeCompLitInit() discards it. It decorates the assignment to a
+scalar, and for each assignment it runs the checks of checkTypes() and
+geniCodeCast(): the range of a constant for an integer object, and
+checkPtrCast() for an implicit conversion.
+
+For a literal in an operand of ?:, &&, or ||, placeCompLitInit() makes
+the initialization the left operand of a comma operator in that
+operand. decorateType() returned a comma node whose right operand had
+an error without a type and without the error flag. For
+
+    return c ? g ((int){1}) : 0;    /* g has two parameters */
+
+sdcc reported error 102, then read the type of the comma node in the
+code for the conditional operator, and ended with "Internal error:
+validateLink failed". decorateType() now marks a comma node as an
+error when its right operand has one. The change also applies to a
+comma operator in the source, as in c ? (0, p * 2) : 0 with a
+pointer p.
+
+Adds the valdiag test compound-literal-unevaluated.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCast.c                                 |  60 +++++-
+ .../tests/compound-literal-unevaluated.c      | 181 ++++++++++++++++++
+ 2 files changed, 239 insertions(+), 2 deletions(-)
+ create mode 100644 support/valdiag/tests/compound-literal-unevaluated.c
+
+diff --git a/src/SDCCast.c b/src/SDCCast.c
+index 6f3726ea1..e52813d6a 100644
+--- a/src/SDCCast.c
++++ b/src/SDCCast.c
+@@ -3524,6 +3524,54 @@ getLeftResultType (ast * tree, RESULT_TYPE resultType)
+     }
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* checkCompLitInit - reports the diagnostics for TREE, which      */
++/*                    initializes the object of a compound literal */
++/*                    in an operand that is not evaluated. The     */
++/*                    initializer of a literal that is evaluated   */
++/*                    gets them from decorateType() and, when its  */
++/*                    iCode is generated, from checkTypes() and    */
++/*                    geniCodeCast()                               */
++/*-----------------------------------------------------------------*/
++static void
++checkCompLitInit (ast *tree)
++{
++  sym_link *ltype, *rtype;
++  bool lit;
++
++  if (!tree || !IS_AST_OP (tree))
++    return;
++
++  if (tree->opval.op == NULLOP)
++    {
++      checkCompLitInit (tree->left);
++      checkCompLitInit (tree->right);
++      return;
++    }
++
++  if (tree->opval.op != '=')
++    return;
++
++  /* initAggregates() has decorated the assignments to elements and members,
++     and resolveIvalSym() has decorated the value for a scalar. */
++  tree = decorateType (tree, RESULT_TYPE_NONE, true);
++  if (!IS_AST_OP (tree) || tree->opval.op != '=' || tree->isError || !tree->left || !tree->right ||
++      tree->right->isError || !LTYPE (tree) || !RTYPE (tree))
++    return;
++
++  ltype = LTYPE (tree);
++  rtype = RTYPE (tree);
++  lit = IS_AST_LIT_VALUE (tree->right);
++  filename = tree->filename;
++  lineno = tree->lineno;
++
++  if (IS_INTEGRAL (ltype) && lit && IS_LITERAL (rtype) && checkConstantRange (ltype, rtype, '=', false) == CCR_OVL)
++    werror (W_LIT_OVERFLOW);
++
++  if (compareType (ltype, rtype, false) == -1 && !IS_VOID (rtype) && !(lit && !IS_PTR (ltype) && !IS_PTR (rtype)))
++    checkPtrCast (ltype, rtype, true, lit && !AST_FLOAT_VALUE (tree->right));
++}
++
+ /*-----------------------------------------------------------------*/
+ /* placeCompLitInit - puts INIT, which initializes the object SYM  */
+ /*                    of a compound literal, in front of the       */
+@@ -3562,9 +3610,11 @@ placeCompLitInit (ast **place, long op, ast *tree, symbol *sym, ast *init)
+       case SIZEOF:
+       case COUNTOF:
+         /* The operand is not evaluated, so a literal in it needs neither its value
+-           nor its object. The stack frame keeps the space of an object on the stack. */
++           nor its object. Its initializer gets the diagnostics only. The stack frame
++           keeps the space of an object on the stack. */
+         if (!astHasSymbol (tree->right, sym))
+           return false;
++        checkCompLitInit (init);
+         if (!sym->onStack)
+           deleteFromSeg (sym);
+         return true;
+@@ -4747,7 +4797,13 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+     if (dtr != tree->right)
+       tree->right = dtr;
+     if ((dtl && dtl->isError) || (dtr && dtr->isError))
+-      return tree;
++      {
++        /* The value of a comma operator is its right operand, so an error in that
++           operand is an error in this node. */
++        if (tree->opval.op == ',' && dtr && dtr->isError)
++          goto errorTreeReturn;
++        return tree;
++      }
+   }
+ 
+   /* depending on type of operator do */
+diff --git a/support/valdiag/tests/compound-literal-unevaluated.c b/support/valdiag/tests/compound-literal-unevaluated.c
+new file mode 100644
+index 000000000..1777e287b
+--- /dev/null
++++ b/support/valdiag/tests/compound-literal-unevaluated.c
+@@ -0,0 +1,181 @@
++/* compound-literal-unevaluated.c
++
++   In a function, the initializer of a compound literal in the operand of
++   sizeof or _Countof is not evaluated. It gets the diagnostics that the
++   initializer of a literal in an expression that is evaluated gets.
++ */
++
++#ifdef __SDCC
++#pragma std_c2y
++#endif
++
++struct s
++{
++  unsigned char a;
++  unsigned int b;
++};
++
++struct w
++{
++  unsigned char a;
++  int *p;
++};
++
++char c;
++int *gp;
++int r;
++
++/* A pointer to char initializes a pointer to int. */
++#ifdef TEST1
++unsigned char
++p1 (void)
++{
++  return sizeof ((int *){&c}); /* WARNING(SDCC) */ /* IGNORE(GCC) */
++}
++
++unsigned char
++p2 (unsigned char x)
++{
++  return x ? sizeof ((int *){&c}) : 0; /* WARNING(SDCC) */ /* IGNORE(GCC) */
++}
++
++unsigned char
++p3 (void)
++{
++  return sizeof ((struct w){1, (int *){&c}}); /* WARNING(SDCC) */ /* IGNORE(GCC) */
++}
++
++unsigned char
++p4 (void)
++{
++  return sizeof ((int *){&c} + 1); /* WARNING(SDCC) */ /* IGNORE(GCC) */
++}
++
++unsigned char
++p5 (unsigned char x)
++{
++  unsigned char i;
++
++  for (i = 0; i < sizeof ((int *){&c}); i++) /* WARNING(SDCC) */ /* IGNORE(GCC) */
++    x++;
++  return x;
++}
++#endif
++
++/* A constant that the type of the object does not have. */
++#ifdef TEST2
++unsigned char
++o1 (void)
++{
++  return sizeof ((unsigned char){300}); /* WARNING(SDCC) */ /* IGNORE(GCC) */
++}
++
++unsigned char
++o2 (void)
++{
++  return sizeof ((unsigned char[]){300, 2}); /* WARNING(SDCC) */ /* IGNORE(GCC) */
++}
++
++unsigned char
++o3 (void)
++{
++  return _Countof ((unsigned char[]){300, 2}); /* WARNING(SDCC) */ /* IGNORE(GCC) */
++}
++
++unsigned char
++o4 (void)
++{
++  return sizeof ((struct s){300, 2}); /* WARNING(SDCC) */ /* IGNORE(GCC) */
++}
++#endif
++
++/* An integer for a pointer and a pointer for an integer, without a cast. */
++#ifdef TEST3
++unsigned char
++i1 (void)
++{
++  return sizeof ((int *){5}); /* WARNING(SDCC) */ /* IGNORE(GCC) */
++}
++
++unsigned char
++i2 (void)
++{
++  return sizeof ((int){gp}); /* WARNING(SDCC) */ /* IGNORE(GCC) */
++}
++
++unsigned char
++i3 (void)
++{
++  return _Countof ((int *[]){5}); /* WARNING(SDCC) */ /* IGNORE(GCC) */
++}
++
++unsigned char
++i4 (void)
++{
++  return sizeof ((struct s){.b = gp}); /* WARNING(SDCC) */ /* IGNORE(GCC) */
++}
++#endif
++
++/* void is not an object type. */
++#ifdef TEST4
++void
++v1 (void)
++{
++  r = sizeof ((void){}); /* ERROR(SDCC) */ /* IGNORE(GCC) */
++}
++#endif
++
++/* Initializers that do not need a diagnostic. The operand does not read y. */
++#ifdef TEST5
++int two (int a, int b);
++
++unsigned char
++n1 (int x)
++{
++  return sizeof ((int[]){x, 2});
++}
++
++unsigned char
++n2 (void)
++{
++  int y;
++
++  return sizeof ((int[]){y, 2});
++}
++
++unsigned char
++n3 (void)
++{
++  return sizeof ((const char *[]){"ab", "cd"});
++}
++
++unsigned char
++n4 (void)
++{
++  return _Countof ((int *[]){gp, 0}); /* IGNORE(GCC) */
++}
++
++unsigned char
++n5 (void)
++{
++  return sizeof ((int[]){two (1, 2), 2});
++}
++#endif
++
++/* After an error in an operand of the conditional operator that has a
++   compound literal, the compiler goes on to the next function. */
++#ifdef TEST6
++int two (int a, int b); /* IGNORE(GCC) */
++
++void
++e1 (int x)
++{
++  r = x ? two ((int){1}) : 0; /* ERROR */
++}
++
++void
++e2 (int x)
++{
++  r = x + nosuch; /* ERROR */
++}
++#endif

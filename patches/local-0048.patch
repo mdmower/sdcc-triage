@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Fri, 4 Dec 2026 09:43:21 -0800
+Subject: [PATCH] [local #0048] sdld: place parts of code areas in the space
+ before absolute areas
+
+For the 8051 targets, sdld searched space for each part of a
+relocatable code area from the end of the part before it. A part that
+did not fit before an absolute area was placed after that area, and the
+space before the area stayed empty, although parts that followed fit
+there.
+
+lnksect2() now searches for each part from the base address of the last
+code area that has one, and it places the part at the lowest address
+where the part fits. The search skips the range of each area that
+follows in link order and has a base address, so sdld can place that
+area at its base address. Before this change, a part could occupy that
+range, and sdld then placed the area with the base address elsewhere.
+
+The parts of HOME, of GSINIT0 to GSFINAL, and of XINIT are placed as
+before, in link order, because HOME starts with the reset vector, the
+startup code runs from GSINIT0 to GSFINAL in address order, and it
+copies XINIT as one block.
+
+find_empty_space() now returns the lowest address where the part fits.
+It continued after the highest address in use in a word of the bitmap,
+and it did not find space between two addresses in use in one word.
+lnksect() calls the same function for hc08 and s08.
+
+The address of an area whose parts are not in link order is the lowest
+address of its parts, in the map file and in s_<area>. The size and
+l_<area> remain the sum of the sizes of the parts. summary2() takes the
+End column of the .mem file for code from the parts, because the parts
+of an area are not always adjacent.
+
+Adds regression test code-absolute.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ sdas/linksrc/lkarea.c                    | 104 ++++++++++++++++++-----
+ sdas/linksrc/lkmem.c                     |   7 ++
+ support/regression/tests/code-absolute.c |  34 ++++++++
+ 3 files changed, 125 insertions(+), 20 deletions(-)
+ create mode 100644 support/regression/tests/code-absolute.c
+
+diff --git a/sdas/linksrc/lkarea.c b/sdas/linksrc/lkarea.c
+index 15bc5a1ea..147c53dad 100644
+--- a/sdas/linksrc/lkarea.c
++++ b/sdas/linksrc/lkarea.c
+@@ -640,11 +640,26 @@ lnkarea(void)
+ }
+ 
+ /* sdld specific */
++/* Returns the number of the first clear bit of w after the lowest bit that is
++   set in both w and mask, or 32 when each bit after it is set */
++static
++a_uint skip_used(unsigned long w, unsigned long mask)
++{
++        a_uint k;
++
++        for (k = 0; k < 32 && !(w & mask & (1UL << k)); k++)
++                ;
++        for (; k < 32 && (w & (1UL << k)); k++)
++                ;
++        return k;
++}
++
++/* Returns the lowest address from start on where size addresses are unused */
+ static
+ a_uint find_empty_space(a_uint start, a_uint size, char *id, unsigned long *map, unsigned int map_size)
+ {
+-        a_uint i, j, k;
+-        unsigned long mask, b;
++        a_uint i, j;
++        unsigned long mask;
+         map_size /= sizeof(*map); /* Convert from bytes to number of elements */
+ 
+         while (1) {
+@@ -660,12 +675,7 @@ a_uint find_empty_space(a_uint start, a_uint size, char *id, unsigned long *map,
+                 else {
+                         while (i < j) {
+                                 if (map[i] & mask) {
+-                                        k = 32;
+-                                        for (b=0x80000000; b!=0; b>>=1, k--) {
+-                                                if (map[i] & b)
+-                                                        break;
+-					}
+-                                        start = (a & ~0x1F) + k;
++                                        start = (a & ~0x1F) + skip_used(map[i], mask);
+ 					break;
+ 				}
+                                 i++;
+@@ -677,12 +687,7 @@ a_uint find_empty_space(a_uint start, a_uint size, char *id, unsigned long *map,
+ 
+                         mask &= (1 << ((start + size) & 0x1F)) - 1;
+                         if (i < map_size && map[i] & mask) {
+-                                k = 32;
+-                                for (b=0x80000000; b!=0; b>>=1, k--) {
+-                                        if (map[i] & b)
+-                                                break;
+-				}
+-                                start = (a & ~0x1F) + k;
++                                start = (a & ~0x1F) + skip_used(map[i], mask);
+                                 continue;
+ 			}
+                         break;
+@@ -925,6 +930,9 @@ unsigned long xdatamap[131216];
+ struct area *dseg_ap = NULL;
+ a_uint dram_start = 0;
+ a_uint iram_start = 0;
++/*The base address of the last relocatable code area that has one. The areas
++that follow it in link order are placed from this address on.*/
++static a_uint code_base = 0;
+ 
+ /*The addresses from the start of the placement of a relocatable area in code
+ or xdata to the end of the area*/
+@@ -1056,6 +1064,10 @@ void lnkarea2 (void)
+                                 ap->a_addr = rloc[locIndex];
+ 				ap->a_bset = 1;
+ 			}
++                        else if (locIndex == 1)
++                        {
++                                code_base = ap->a_addr;
++			}
+ 
+                         addr = ap->a_addr;
+                         rloc[locIndex] = lnksect2(ap, locIndex);
+@@ -1102,11 +1114,10 @@ void lnkarea2 (void)
+ 		ap = ap->a_ap;
+ 	}
+ 
+-        /*When a part of an area does not fit before addresses in use, the
+-        space before them stays empty, because the areas that follow are
+-        placed after that area. Count this space. An area with a base address
+-        can be placed in it, so the count is made after each area has its
+-        address.*/
++        /*When a part of an area does not fit before addresses in use, it is
++        placed after them. Count the space before them that stays empty. Parts
++        of the areas that follow and an area with a base address can be placed
++        in it, so the count is made after each area has its address.*/
+         for (rp = ranges; rp; rp = rp->next)
+         {
+                 if (rp->locIndex == 1)
+@@ -1126,11 +1137,39 @@ void lnkarea2 (void)
+         if(sp_dseg_l!=NULL) sp_dseg_l->s_addr=dseg_ap->a_size;
+ }
+ 
++/*Returns the lowest address from code_base on where size bytes of code memory
++are unused and outside each area that follows tap in link order and has a base
++address, so that this area can be placed at its base address.*/
++static
++a_uint find_code_space(struct area *tap, a_uint size)
++{
++        a_uint start, end;
++        struct area *xp;
++        struct areax *xxp;
++
++        start = find_empty_space(code_base, size, tap->a_id, codemap8051, sizeof (codemap8051));
++        for (xp = tap->a_ap; xp; xp = xp->a_ap)
++        {
++                if (!xp->a_bset || !(xp->a_flag & A_CODE))
++                        continue;
++                end = xp->a_addr;
++                for (xxp = xp->a_axp; xxp; xxp = xxp->a_axp)
++                        end += xxp->a_size;
++                if (start < end && xp->a_addr < start + size)
++                {
++                        start = find_empty_space(end, size, tap->a_id, codemap8051, sizeof (codemap8051));
++                        xp = tap;
++		}
++	}
++        return start;
++}
++
+ a_uint lnksect2 (struct area *tap, int locIndex)
+ {
+-	a_uint size, addr;
++	a_uint size, addr, low;
+ 	struct areax *taxp;
+         int j, k, ramlimit, ramstart;
++        int fill = 0;
+         char fchar=' ', dchar='a';
+         char ErrMsg[]="?ASlink-Error-Could not get %d consecutive byte%s"
+                                   " in internal RAM for area %s.\n";
+@@ -1191,6 +1230,10 @@ a_uint lnksect2 (struct area *tap, int locIndex)
+         {
+                 /**/ if(!strcmp(tap->a_id, "GSINIT"))
+                         fchar='G';
++                /*HOME starts with the reset vector, the startup code runs
++                from GSINIT0 to GSFINAL, and XINIT is copied as one block. The
++                parts of the other areas do not depend on their order.*/
++                fill = strcmp(tap->a_id, "HOME") && strncmp(tap->a_id, "GS", 2) && strcmp(tap->a_id, "XINIT");
+ 	}
+         else if (locIndex == 2)
+         {
+@@ -1444,6 +1487,21 @@ a_uint lnksect2 (struct area *tap, int locIndex)
+                                         {
+                                                 taxp->a_size = 256-(addr & 0xFF);
+ 					}
++                                        /*Place the part at the lowest address where it fits.
++                                        A part before it that did not fit before addresses
++                                        in use left space empty, so the address can be below
++                                        the end of that part.*/
++                                        if (fill)
++                                        {
++                                                low = find_code_space(tap, taxp->a_size);
++                                                allocate_space(low, taxp->a_size, tap->a_id, codemap8051, sizeof (codemap8051));
++                                                taxp->a_addr = low;
++                                                size += taxp->a_size;
++                                                if (low + taxp->a_size > addr)
++                                                        addr = low + taxp->a_size;
++                                                taxp = taxp->a_axp;
++                                                continue;
++					}
+                                         //find next unused address now
+                                         if (locIndex == 1)
+                                         {
+@@ -1476,6 +1534,12 @@ a_uint lnksect2 (struct area *tap, int locIndex)
+         {
+                 tap->a_addr = taxp->a_addr;
+ 	}
++        /*A part that is not placed in link order can have the lowest address*/
++        for (; fill && taxp; taxp = taxp->a_axp)
++        {
++                if (taxp->a_size && taxp->a_addr < tap->a_addr)
++                        tap->a_addr = taxp->a_addr;
++	}
+ 
+         if ((tap->a_flag & A3_PAG) && (size > 256))
+         {
+diff --git a/sdas/linksrc/lkmem.c b/sdas/linksrc/lkmem.c
+index bee88eaea..879a4596a 100644
+--- a/sdas/linksrc/lkmem.c
++++ b/sdas/linksrc/lkmem.c
+@@ -479,6 +479,7 @@ int summary2(struct area * areap)
+     unsigned int spare_begin = 0, spare_size = 0;
+ 
+     struct area * xp;
++    struct areax * xxp;
+     struct area * xstack_xp = NULL;
+     FILE * of;
+ 
+@@ -529,6 +530,12 @@ int summary2(struct area * areap)
+                     Rom.Start = xp->a_addr;
+                 if (xp->a_addr + xp->a_size > Rom.End)
+                     Rom.End = xp->a_addr + xp->a_size;
++                /*The parts of a code area are not always adjacent*/
++                for (xxp = xp->a_axp; xxp; xxp = xxp->a_axp)
++                {
++                    if (xxp->a_size && xxp->a_addr + xxp->a_size > Rom.End)
++                        Rom.End = xxp->a_addr + xxp->a_size;
++                }
+             }
+         }
+ 
+diff --git a/support/regression/tests/code-absolute.c b/support/regression/tests/code-absolute.c
+new file mode 100644
+index 000000000..d579f1eb6
+--- /dev/null
++++ b/support/regression/tests/code-absolute.c
+@@ -0,0 +1,34 @@
++/** code-absolute.c
++    The mcs51 linker places a part of a code area that does not fit before
++    an absolute object after that object. A part of an area that follows in
++    link order has to be placed in the space before the object when it fits
++    there.
++ */
++
++#include <testfwk.h>
++
++#ifdef __SDCC_mcs51
++
++__code __at (0x2000) const unsigned char fixed = 1;
++
++/* The constants of this file do not fit before the absolute byte, so the
++   space from the constants of the test framework to that byte stays empty. */
++const unsigned char big[0x2000] = {[0] = 0x5a, [0x1fff] = 0xa5};
++
++/* The functions of this file get an area that follows the constants in link
++   order. */
++#pragma codeseg CSEG_TST
++
++#endif
++
++void
++testCodeSpace (void)
++{
++#ifdef __SDCC_mcs51
++  ASSERT ((unsigned int) big > 0x2000);
++  ASSERT ((unsigned int) testCodeSpace < 0x2000);
++  ASSERT (big[0] == 0x5a);
++  ASSERT (big[0x1fff] == 0xa5);
++  ASSERT (fixed == 1);
++#endif
++}

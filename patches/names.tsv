@@ -60,6 +60,7 @@ feature-requests-1038.patch	444056165e47f8906d6b42821f9b40358629ce25	series	[fea
 local-0001.patch	fa084cd7bf1444cc39a9cd87e8b758657dcffc1c	series	[local #0001] Initialize a pointer of any type with the label of a string literal
 local-0002.patch	251f6cdfc3dffa90f4891fa092faf6f420345a33	series	[local #0002] Do not crash on an initializer that is computed by code
 local-0003.patch	b56e8c60534f2e31b14e8f2103a6398c17e759d8	series	[local #0003] Initialize the object of a compound literal each time the literal is evaluated
+local-0003-2.patch	69331a49dac6d3855a1abd29da931b7b7bd4f3b7	series	[local #0003] Report the diagnostics for a compound literal in the operand of sizeof
 local-0004.patch	b04e56cf15f163a4dd8f3e10e8a3a8c7da12c8e5	series	[local #0004] Clear the register parameter flags when reg_parm returns 0
 local-0005.patch	e786f3ee0bd5f233831abeea2cd4ac17475b9042	series	[local #0005] mcs51: remove the struct return pointer from the external stack after a call through a pointer
 local-0006.patch	1240e305a9a283b55ff67755e42e9f1538800660	series	[local #0006] mcs51 peephole: count sjmp as 3 bytes in range checks
@@ -92,11 +93,13 @@ local-0033.patch	b795ee320a47a6ba6490dd9f61836b1c3b303b2a	series	[local #0033] m
 local-0034.patch	925b9f8cdde53e0385c361d491dca55ec4ac6728	series	[local #0034] Treat __data as part of __idata and __pdata as part of __xdata in alias checks
 local-0035.patch	39091a2aabc6941a802934006e95f5f77e288502	series	[local #0035] Multiply a constant that is subtracted from a pointer constant by the element size
 local-0037.patch	462583827a21dd0fee9ddeaebeddcd4d8c2bffd0	series	[local #0037] Convert a constant for a bool bit-field to 0 or 1
+local-0038.patch	57409d68ab29f210d7580a76ce5cceb056dbee79	series	[local #0038] Add each declarator to the symbol table before the next one is parsed
 local-0042.patch	c0e2ee2670784980cfd78a8639ad4907fbbc2d5a	series	[local #0042] Subtract 0x10000 for the surrogate pairs of UTF-16 string literals
 local-0044.patch	f2dbaf5ee2823504a35c622bda94df26f8175c7d	series	[local #0044] Give '|' and '^' of a bit-field and a char a type that holds the result
 local-0045.patch	69aeb3efc2ec12bb39648a04796a034924318ae1	series	[local #0045] Keep an unsigned int or long literal unsigned for &, |, and ^
 local-0046.patch	33f9772140648c7f3eb65d74f060793ec6b10265	series	[local #0046] Keep the int result of the conditional operator signed
 local-0047.patch	4ed5ff4c000284aafd9a5325ba52343cfce2b84d	series	[local #0047] stm8: Write 1 byte for the last byte of a partial move to the stack
+local-0048.patch	38a85fac567d5cb7892ce0720ab1ba70115ee828	series	[local #0048] sdld: place parts of code areas in the space before absolute areas
 local-0049.patch	eada454ddca7d1dd3e482e736f2b99efb460d03d	series	[local #0049] mcs51: do not store the result of a generic pointer comparison through an operand
 local-0050.patch	d67b000864f8bd36d05ee036406d7735416758dd	series	[local #0050] Do not emit an object for a compound literal in the operand of sizeof
 local-0051.patch	5fdabcb374abdefaa2a33ea0cefa0761abe55630	series	[local #0051] mcs51: restore the registers that an interrupt routine saves on the external stack

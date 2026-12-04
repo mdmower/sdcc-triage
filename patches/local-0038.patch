@@ -1,0 +1,321 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Fri, 4 Dec 2026 10:28:56 -0800
+Subject: [PATCH] [local #0038] Add each declarator to the symbol table before
+ the next one is parsed
+
+The parser added the declarators of one declaration to the symbol table
+together, after the end of the declaration. The actions for typeof and
+&*, the constant expression test for the initializers of compound
+literals and constexpr objects, and the lexer look up identifiers
+during the parse. In "int *p = a, *q = &*p;" they did not find p, which
+gave error 20, or they found an object or a typedef name p of an
+enclosing scope, and the generated code read that object.
+
+The rule for init_declarator_list now calls the new function
+beginDeclaratorScope() at each comma. It adds the declarator before the
+comma with prepareDeclarationSymbol() and addSymChain(), and both
+functions skip that declarator at the end of the declaration. Typedef
+names and functions are added at the end of the declaration as before.
+The declarations of K&R parameters have their own list rule, because
+their declarators are not added to the symbol table.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCC.y                                  |  20 ++-
+ src/SDCCsymt.c                              |  43 ++++++
+ src/SDCCsymt.h                              |   2 +
+ support/regression/tests/declarator-scope.c | 147 ++++++++++++++++++++
+ 4 files changed, 209 insertions(+), 3 deletions(-)
+ create mode 100644 support/regression/tests/declarator-scope.c
+
+diff --git a/src/SDCC.y b/src/SDCC.y
+index 9498d8b21..2d1e8626c 100644
+--- a/src/SDCC.y
++++ b/src/SDCC.y
+@@ -143,7 +143,7 @@ static void checkTagKind (symbol *tag, int kind);
+ %type <sym> member_declarator_list member_declaration member_declaration_list
+ %type <sym> declaration init_declarator_list init_declarator simple_declaration
+ %type <sym> declaration_list identifier_list
+-%type <sym> kr_declaration kr_declaration_list
++%type <sym> kr_declaration kr_declaration_list kr_init_declarator_list
+ %type <sym> declaration_after_statement
+ %type <sym> declarator2_function_attributes if switch while do for critical
+ %type <sym> addressmod
+@@ -598,7 +598,15 @@ declaration_specifiers_
+ 
+ init_declarator_list
+    : init_declarator
+-   | init_declarator_list ',' init_declarator      { $3->next = $1; $$ = $3;}
++   | init_declarator_list ','
++      {
++         /* The scope of an identifier includes the declarators that follow its own. The */
++         /* actions for typeof and &* and the lexer look up identifiers during the parse, */
++         /* so the declarator is added to the symbol table before the next one is parsed. */
++         /* $0 is the declaration_specifiers. */
++         $1 = beginDeclaratorScope ($<lnk>0, $1);
++      }
++     init_declarator      { $4->next = $1; $$ = $4;}
+    ;
+ 
+ init_declarator
+@@ -3252,7 +3260,7 @@ declaration_list
+ //  void f(x) [[attribute]] int x; {}
+ // it would be unclear if the attribute applies to the type of f vs. the declaration of x.
+ kr_declaration
+-   : declaration_specifiers init_declarator_list ';'
++   : declaration_specifiers kr_init_declarator_list ';'
+       {
+          /* add the specifier list to the id */
+          symbol *sym1 = prepareDeclarationSymbol (NULL, $1, $2);
+@@ -3261,6 +3269,12 @@ kr_declaration
+       }
+    ;
+ 
++// The declarators of parameters are not added to the symbol table here.
++kr_init_declarator_list
++   : init_declarator
++   | kr_init_declarator_list ',' init_declarator      { $3->next = $1; $$ = $3;}
++   ;
++
+ kr_declaration_list
+    : kr_declaration
+      {
+diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
+index 69298b877..d4b4235b2 100644
+--- a/src/SDCCsymt.c
++++ b/src/SDCCsymt.c
+@@ -1571,6 +1571,9 @@ addSymChain (symbol **symHead)
+ 
+   for (sym = *symHead; sym; sym = sym->next)
+     {
++      if (sym->isdeclared)
++        continue;
++
+       changePointer (sym->type);
+       checkTypeSanity (sym->etype, sym->name);
+ #if 0
+@@ -6354,6 +6357,9 @@ prepareDeclarationSymbol (attribute *attr, sym_link *declSpecs, symbol *initDecl
+ 
+   for (sym1 = sym = reverseSyms (initDeclList); sym != NULL; sym = sym->next)
+     {
++      if (sym->isdeclared)
++        continue;
++
+       sym_link *lnk = copyLinkChain (declSpecs);
+       sym_link *l0 = NULL, *l1 = NULL, *l2 = NULL;
+       /* check illegal declaration */
+@@ -6426,3 +6432,40 @@ prepareDeclarationSymbol (attribute *attr, sym_link *declSpecs, symbol *initDecl
+ 
+   return sym1;
+ }
++
++/*-------------------------------------------------------------------*/
++/* beginDeclaratorScope - add the last declarator of a list that is  */
++/*                        in reverse order to the symbol table,      */
++/*                        before the declarators that follow it are  */
++/*                        parsed                                     */
++/*-------------------------------------------------------------------*/
++symbol *
++beginDeclaratorScope (sym_link *declSpecs, symbol *initDeclList)
++{
++  symbol *sym = initDeclList;
++  symbol *next = sym->next;
++  symbol *earlier;
++  sym_link *type = sym->type ? sym->type : declSpecs;
++
++  /* The rules that use a declaration process typedef names and functions before
++     they call addSymChain(), so these wait for the end of the declaration. */
++  if (IS_TYPEDEF (getSpec (declSpecs)) || IS_FUNC (type))
++    return initDeclList;
++  /* addSymChain() takes the first of two declarators of one identifier out of the
++     list, so it needs both of them in one list. */
++  for (earlier = next; earlier; earlier = earlier->next)
++    if (!strcmp (earlier->name, sym->name))
++      return initDeclList;
++
++  sym->next = NULL;
++  prepareDeclarationSymbol (NULL, declSpecs, sym);
++  addSymChain (&sym);
++  /* addSymChain() takes a symbol out of the list when it declares an identifier of
++     this block again. */
++  if (!sym)
++    return next;
++  sym->isdeclared = 1;
++  sym->next = next;
++
++  return initDeclList;
++}
+diff --git a/src/SDCCsymt.h b/src/SDCCsymt.h
+index 36892db90..e33b8be3b 100644
+--- a/src/SDCCsymt.h
++++ b/src/SDCCsymt.h
+@@ -341,6 +341,7 @@ typedef struct symbol
+   unsigned udChked:1;               /* use def checking has been already done */
+   unsigned generated:1;             /* code generated (function symbols only) */
+   unsigned isinscope:1;             /* is in scope */
++  unsigned isdeclared:1;            /* is processed by beginDeclaratorScope () */
+   unsigned anonunionalias:1;        /* promoted out of an anonymous union, but not part of
+                                        its first alternative: aliases storage initialized
+                                        through that alternative (set in promoteAnonStructs,
+@@ -818,6 +819,7 @@ void convertArrayToPointerType (sym_link *);
+ void leaveBlockScope (int block);
+ void mergeKRDeclListIntoFuncDecl (symbol *funcDecl, symbol *kr_decls);
+ symbol *prepareDeclarationSymbol (attribute *attr, sym_link *declSpecs, symbol *initDeclList);
++symbol *beginDeclaratorScope (sym_link *declSpecs, symbol *initDeclList);
+ 
+ extern const char *nounName (sym_link *);     /* noun strings */
+ extern void printFromToType (sym_link *, sym_link *);
+diff --git a/support/regression/tests/declarator-scope.c b/support/regression/tests/declarator-scope.c
+new file mode 100644
+index 000000000..5a20afcaf
+--- /dev/null
++++ b/support/regression/tests/declarator-scope.c
+@@ -0,0 +1,147 @@
++/* declarator-scope.c
++   The scope of an identifier includes the declarators that follow its own in
++   the same declaration. The parser looks up identifiers before the
++   declaration ends for the operand of &* and of typeof and for the
++   initializers of compound literals and of constexpr objects, and the lexer
++   looks them up to tell typedef names from other identifiers. The earlier
++   declarators have to be in the symbol table by then. Otherwise the
++   identifier is undefined there, or an object or a typedef name of an
++   enclosing scope is used in its place.
++ */
++
++#include <testfwk.h>
++
++#ifdef __SDCC
++#pragma std_c23
++#elif !defined (__STDC_VERSION__) || __STDC_VERSION__ < 202311L
++#define SKIP_C23
++#endif
++
++struct s
++{
++  int m;
++};
++
++static int a[4] = {10, 20, 30, 40};
++static struct s st = {5};
++
++/* The declarations in the tests hide these. */
++static long v = 7;
++typedef int T;
++
++#ifndef SKIP_C23
++static unsigned char fx = 1, fy = sizeof (typeof (fx)) + 1;
++#endif
++
++static int
++hideObject (void)
++{
++  int *p = a + 3;
++
++  {
++    int *p = a, *q = &*p;
++
++    return *q;
++  }
++}
++
++static int
++hideParameter (int *p)
++{
++  {
++    int *p = a, *q = &*p;
++
++    return *q;
++  }
++}
++
++void
++testHide (void)
++{
++  ASSERT (hideObject () == 10);
++  ASSERT (hideParameter (a + 2) == 10);
++}
++
++void
++testAddressOfDeref (void)
++{
++  int *p = a + 1, *q = &*p, **r = &q, i = *&*q, *t = &**r;
++  struct s *sp = &st, *sq = &*sp;
++
++  ASSERT (q == a + 1);
++  ASSERT (i == 20);
++  ASSERT (t == a + 1);
++  ASSERT (sq->m == 5);
++}
++
++void
++testAfterStatement (void)
++{
++  unsigned char n = 0;
++
++  n++;
++  int *w = a + 2, *q = &*w;
++  ASSERT (*q == 30);
++
++  for (int *w = a, *e = &*w + 2; w != e && n < 10; w++)
++    n++;
++  ASSERT (n == 3);
++}
++
++void
++testStatic (void)
++{
++  static int b[2] = {1, 2}, *q = &*b;
++
++  ASSERT (q[1] == 2);
++}
++
++void
++testTypeof (void)
++{
++#ifndef SKIP_C23
++  {
++    unsigned char v = 1, n = sizeof (typeof (v));
++    int *p = a, m = sizeof (typeof (*p));
++    typeof (p) q = a + 3, r = &*q;
++
++    ASSERT (n == 1);
++    ASSERT (m == sizeof (int));
++    ASSERT (*r == 40);
++    ASSERT (fy == 2);
++  }
++#endif
++  ASSERT (sizeof (v) == sizeof (long));
++}
++
++void
++testTypedefName (void)
++{
++  {
++    /* T is an object in the second initializer, and (T) does not start a cast. */
++    unsigned char T = 2, n = (T) + 1;
++
++    ASSERT (n == 3);
++  }
++  ASSERT (sizeof (T) == sizeof (int));
++}
++
++void
++testCompoundLiteral (void)
++{
++  int n = 2, *p = (int []){n, n + 1};
++
++  ASSERT (p[0] == 2);
++  ASSERT (p[1] == 3);
++}
++
++void
++testConstexpr (void)
++{
++#ifndef SKIP_C23
++  constexpr int n = 4, m = n + 1;
++  char b[m];
++
++  ASSERT (sizeof (b) == 5);
++#endif
++}
