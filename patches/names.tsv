@@ -31,6 +31,7 @@ bugs-3849.patch	6b4731e3a4e26170e0bf88a24519ddf596a85620	series	[bugs #3849] Ret
 bugs-3875.patch	d27cb2ab49734456a4b6efa31e6dde82d7bb2175	r17291	[bugs #3875] Re-enable the bug-3873 test for mcs51
 bugs-3885.patch	69687765555ae2c3807f732862c3128635d87a66	series	[bugs #3885] mcs51: keep the stack balanced when pushing a struct through a busy pointer register
 bugs-3903.patch	6202a7eb1857faab8fb99af36cb0dcffc4fe4938	r17292	[bugs #3903] mcs51: compare addresses of banked functions without an internal error
+bugs-3917.patch	60023b7fef927566cfcefe6ffca8a55c101586f4	series	[bugs #3917] Accept function type names such as int (int) as type names
 bugs-3971.patch	40cabab53318bd3a31c8ede7c86ac66ecdc00d89	series	[bugs #3971] Fix crash on a string literal plus an offset in a static initializer
 bugs-3973.patch	55ee9b855fc8aa226aa899739ec5806e007ca7ad	series	[bugs #3973] Initialize an integer with the label of a string literal
 bugs-3979.patch	a307b6e4102e6108c5236be9e5de625c812a1027	series	[bugs #3979] Initialize every designated member of an anonymous struct in a union
@@ -107,3 +108,4 @@ local-0051.patch	5fdabcb374abdefaa2a33ea0cefa0761abe55630	series	[local #0051] m
 local-0052.patch	45cbaa261f48ad047e9003a5e0f9dd5811ba9db8	series	[local #0052] ucsim: wait for console input with select() while the simulation is stopped
 local-0057.patch	5b75b9d96314260294fae68f27340a5cb73e9e03	series	[local #0057] Remove unreachable iCodes from their operands' use and definition sets
 local-0058.patch	f16608e9c6a6a222345fb8f5a43c4b6870e565d8	series	[local #0058] Skip noPath blocks after an empty block in eBBSuccessors()
+local-0059.patch	b70bb44388d9adc93b5356a748ed28767fec623f	series	[local #0059] Clear the other operand's use when killiCode() keeps a volatile read

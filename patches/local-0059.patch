@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 9 Dec 2026 01:28:11 -0800
+Subject: [PATCH] [local #0059] Clear the other operand's use when killiCode()
+ keeps a volatile read
+
+killiCode() keeps the iCodes that have a volatile operand. It changes
+their operator to DUMMY_READ_VOLATILE and sets the operands that are not
+volatile to NULL. It did not clear the iCode's key from OP_USES of those
+operands.
+
+Since the fix for bug #3998, killDeadCode() calls killiCode() for each
+iCode that has a temporary as an operand and is in an unreachable block.
+iCodeFromeBBlock() then leaves the block out, and unsetDefsAndUses()
+clears the key only for the operands that the iCode has. The key stayed
+in OP_USES of the temporary. The second pass of generalized constant
+propagation did not find an iCode for that key, and the assertion in
+optimizeNarrowOpNet() failed. In this function the first pass finds
+that the second condition is false:
+
+    __data volatile unsigned char port;
+    unsigned char result, flag;
+
+    void f (unsigned char x)
+    {
+      unsigned char next = x + 1;
+
+      if (next == 7)
+        flag = 1;
+      if ((x & 3) > 5)
+        result = next + port;
+    }
+
+The assertion failed for it on mcs51 with the small and large memory
+models, on z80, and on stm8. Without __data and with --model-large, port
+is in external data memory. geniCodeRValue() copies such an object to a
+temporary before the addition, and sdcc compiled the function.
+
+The key also stayed in OP_USES when the iCode is reachable. For
+u = t + port, where nothing reads u, packRegsForOneuse() in the mcs51
+port counted two uses of t when a return statement was its only use.
+
+killiCode() now clears the key from OP_USES of each operand that it sets
+to NULL.
+
+Adds tests/unreachable-volatile.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCopt.c                                 | 13 +++-
+ .../regression/tests/unreachable-volatile.c   | 66 +++++++++++++++++++
+ 2 files changed, 77 insertions(+), 2 deletions(-)
+ create mode 100644 support/regression/tests/unreachable-volatile.c
+
+diff --git a/src/SDCCopt.c b/src/SDCCopt.c
+index 1d8f0dca3..56092fb4e 100644
+--- a/src/SDCCopt.c
++++ b/src/SDCCopt.c
+@@ -2097,10 +2097,19 @@ killiCode (eBBlock **ebbs, int i, int count, iCode *ic)
+       /* and change the operator instead */
+       ic->op = DUMMY_READ_VOLATILE;
+       /* keep only the volatile operands */
++      /* and remove the usage for the others */
+       if (!volLeft)
+-        ic->left = NULL;
++        {
++          if (IS_SYMOP (ic->left))
++            bitVectUnSetBit (OP_USES (ic->left), ic->key);
++          ic->left = NULL;
++        }
+       if (!volRight)
+-        ic->right = NULL;
++        {
++          if (IS_SYMOP (ic->right))
++            bitVectUnSetBit (OP_USES (ic->right), ic->key);
++          ic->right = NULL;
++        }
+     }
+   else
+     {
+diff --git a/support/regression/tests/unreachable-volatile.c b/support/regression/tests/unreachable-volatile.c
+new file mode 100644
+index 000000000..ecaf76252
+--- /dev/null
++++ b/support/regression/tests/unreachable-volatile.c
+@@ -0,0 +1,66 @@
++/* unreachable-volatile.c
++   Dead code elimination changed an unreachable operation that has a volatile
++   operand to a read of that operand, and it kept the operation in the use
++   set of the other operand. The next pass of generalized constant
++   propagation then failed an assertion in the compiler.
++ */
++
++#include <testfwk.h>
++
++/* port is in internal data memory on mcs51. For an object in external data
++   memory the compiler reads the object to a temporary first, and the object
++   is then not an operand of the addition or subtraction. */
++__data volatile unsigned char port;
++unsigned char result;
++unsigned char flag;
++
++/* (x & 3) > 5 is false for every x. The compiler finds that in generalized
++   constant propagation, and the store to result is then unreachable. */
++
++void
++volatileRight (unsigned char x)
++{
++  unsigned char next = x + 1;
++
++  if (next == 7)
++    flag = 1;
++  if ((x & 3) > 5)
++    result = next + port;
++}
++
++void
++volatileLeft (unsigned char x)
++{
++  unsigned char next = x + 1;
++
++  if ((x & 3) > 5)
++    result = port - next;
++  if (next == 7)
++    flag = 1;
++}
++
++void
++testVolatileRight (void)
++{
++  port = 2;
++  result = 0;
++  flag = 0;
++  volatileRight (5);
++  ASSERT (flag == 0);
++  volatileRight (6);
++  ASSERT (flag == 1);
++  ASSERT (result == 0);
++}
++
++void
++testVolatileLeft (void)
++{
++  port = 2;
++  result = 0;
++  flag = 0;
++  volatileLeft (5);
++  ASSERT (flag == 0);
++  volatileLeft (6);
++  ASSERT (flag == 1);
++  ASSERT (result == 0);
++}

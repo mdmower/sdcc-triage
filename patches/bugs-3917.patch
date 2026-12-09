@@ -1,0 +1,516 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 9 Dec 2026 01:51:26 -0800
+Subject: [PATCH] [bugs #3917] Accept function type names such as int (int) as
+ type names
+
+The two rules of function_abstract_declarator for a parameter list that
+does not follow a declarator returned a null declarator. For the type
+name int (int), type_name and parameter_declaration reported a syntax
+error, and sdcc then stopped with an internal error for typeof
+(bugs #3916) and typeof_unqual. For int *(int), abstract_declarator
+read through the null pointer.
+
+Both rules now return a function declarator. The rule with parameters
+opens a scope for them, as the rule for a list after a declarator does,
+and an empty list is a function without a prototype up to C17.
+abstract_declarator does not change a pointer before a function
+declarator to a code pointer, because that pointer is part of the
+return type.
+
+A parameter list after a parameter list is the Keil spelling of a
+pointer to a function, (void (code *) (void)), and the rules recognized
+it by the null declarator. They now recognize it by a declarator that
+is only a function, so the spelling keeps its meaning.
+
+The rules for a list after a declarator had two more faults. An empty
+list replaced every part of the declarator after the first one, so
+int (*(int))() became a function that returns a function. A list that
+is only an ellipsis, as in int (*)(...), read the variable arguments
+flag through a null pointer.
+
+In support/valdiag/tests/_Optional-draft-2026-04-17.c, the examples
+that were disabled for this defect are enabled, and the lines after
+them that sdcc did not reach are marked with their diagnostics.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCC.y                                    |  47 ++++--
+ support/regression/tests/bug-3917.c           | 149 ++++++++++++++++++
+ .../tests/_Optional-draft-2026-04-17.c        |  48 +++---
+ support/valdiag/tests/bug-3917.c              |  74 +++++++++
+ 4 files changed, 279 insertions(+), 39 deletions(-)
+ create mode 100644 support/regression/tests/bug-3917.c
+ create mode 100644 support/valdiag/tests/bug-3917.c
+
+diff --git a/src/SDCC.y b/src/SDCC.y
+index 2d1e8626c..9fb1717af 100644
+--- a/src/SDCC.y
++++ b/src/SDCC.y
+@@ -1959,8 +1959,6 @@ abstract_declarator
+             ;
+           p->next = $1;
+           $$ = $2;
+-          if (IS_PTR ($1) && IS_FUNC ($2))
+-            DCL_TYPE ($1) = CPOINTER;
+         }
+    ;
+ 
+@@ -2024,20 +2022,47 @@ array_abstract_declarator
+    ;
+ 
+ function_abstract_declarator
+-   : '(' ')'                        { $$ = NULL;}
++   : '(' ')'
++     {
++       $$ = newLink (DECLARATOR);
++       DCL_TYPE ($$) = FUNCTION;
++
++       // Up to C17, this was a function declarator without a prototype.
++       if (!options.std_c23)
++         FUNC_NOPROTOTYPE ($$) = true;
++     }
+    | direct_abstract_declarator '(' ')' {
+      // $1 must be a pointer to a function
+-     sym_link *p=newLink(DECLARATOR);
++     sym_link *p=newLink(DECLARATOR), *q;
+      DCL_TYPE(p) = FUNCTION;
+-     if (!$1) {
+-       // ((void (code *) ()) 0) ()
++     if (IS_FUNC ($1) && !$1->next) {
++       // $1 is only a parameter list: ((void (code *) ()) 0) ()
+        $1=newLink(DECLARATOR);
+        DCL_TYPE($1)=CPOINTER;
+        $$ = $1;
+      }
+-     $1->next=p;
++     for (q = $1; q->next; q = q->next);
++     q->next=p;
+    }
+-   | '(' parameter_type_list ')'    { $$ = NULL;}
++   | '('
++        {
++          NestLevel += LEVEL_UNIT;
++          STACK_PUSH(blockNum, currBlockno);
++          btree_add_child(currBlockno, ++blockNo);
++          currBlockno = blockNo;
++        }
++     parameter_type_list ')'
++        {
++          $$ = newLink (DECLARATOR);
++          DCL_TYPE ($$) = FUNCTION;
++
++          FUNC_HASVARARGS ($$) = !$3 || IS_VARG ($3);
++          FUNC_ARGS ($$) = $3;
++
++          /* nest level was incremented to take care of the parms  */
++          NestLevel -= LEVEL_UNIT;
++          currBlockno = STACK_POP(blockNum);
++        }
+    | direct_abstract_declarator '('
+         {
+           NestLevel += LEVEL_UNIT;
+@@ -2050,15 +2075,15 @@ function_abstract_declarator
+           sym_link *p = newLink(DECLARATOR), *q;
+           DCL_TYPE(p) = FUNCTION;
+ 
+-          FUNC_HASVARARGS(p) = IS_VARG($4);
++          FUNC_HASVARARGS(p) = !$4 || IS_VARG($4);
+           FUNC_ARGS(p) = $4;
+ 
+           /* nest level was incremented to take care of the parms  */
+           NestLevel -= LEVEL_UNIT;
+           currBlockno = STACK_POP(blockNum);
+-          if (!$1)
++          if (IS_FUNC ($1) && !$1->next)
+             {
+-              /* ((void (code *) (void)) 0) () */
++              /* $1 is only a parameter list: ((void (code *) (void)) 0) () */
+               $1 = newLink(DECLARATOR);
+               DCL_TYPE($1) = CPOINTER;
+               $$ = $1;
+diff --git a/support/regression/tests/bug-3917.c b/support/regression/tests/bug-3917.c
+new file mode 100644
+index 000000000..a33baf0ef
+--- /dev/null
++++ b/support/regression/tests/bug-3917.c
+@@ -0,0 +1,149 @@
++/* bug-3917.c
++   Function type names such as int (int) were not accepted as type names.
++   typeof_unqual (int (int)) gave a syntax error and then an internal error,
++   and a parameter without a name could not have a function type. The type
++   name int (*)(...) gave a segmentation fault.
++ */
++
++#include <testfwk.h>
++
++#ifdef __SDCC
++#pragma std_c23
++#elif !defined (__STDC_VERSION__) || __STDC_VERSION__ < 202311L
++#define SKIP_C23
++#endif
++
++#ifndef SKIP_C23
++
++typeof_unqual (int (int)) incr;
++typeof_unqual (int (int)) *pincr = incr;
++typeof_unqual (int (*)(int)) pincr2 = incr;
++
++typeof (int (int)) decr;
++typeof (int (int)) *pdecr = decr;
++
++/* The parameters keep their order. */
++typeof (long (char, long)) diff;
++typeof_unqual (long (long, char)) rdiff;
++
++/* The pointer belongs to the return type. */
++typeof (char *(char *)) next;
++typeof_unqual (char *(char *)) *pnext = next;
++
++typeof (int (void)) seven;
++typeof_unqual (int ()) eight;
++
++int nine (...);
++typeof (int (...)) *pnine = nine;
++typeof_unqual (int (*)(...)) pnine2 = nine;
++
++/* Parameters of function type do not need names. */
++int apply (int (int), int);
++char *applyNext (char *(char *), char *);
++
++static char buf[3];
++
++int
++incr (int i)
++{
++  return i + 1;
++}
++
++int
++decr (int i)
++{
++  return i - 1;
++}
++
++long
++diff (char c, long l)
++{
++  return l - c;
++}
++
++long
++rdiff (long l, char c)
++{
++  return c - l;
++}
++
++char *
++next (char *p)
++{
++  return p + 1;
++}
++
++int
++seven (void)
++{
++  return 7;
++}
++
++int
++eight (void)
++{
++  return 8;
++}
++
++int
++nine (...)
++{
++  return 9;
++}
++
++int
++apply (int f (int), int i)
++{
++  return f (i);
++}
++
++char *
++applyNext (char *g (char *), char *p)
++{
++  return g (p);
++}
++
++#endif
++
++void
++testTypeofUnqual (void)
++{
++#ifndef SKIP_C23
++  ASSERT (incr (10) == 11);
++  ASSERT (pincr (20) == 21);
++  ASSERT (pincr2 (30) == 31);
++  ASSERT (rdiff (100000L, 3) == -99997L);
++  buf[1] = 5;
++  ASSERT (*pnext (buf) == 5);
++  ASSERT (eight () == 8);
++  ASSERT (pnine2 (1, 2L) == 9);
++#endif
++}
++
++void
++testTypeof (void)
++{
++#ifndef SKIP_C23
++  typeof (int (int i)) *p = decr;
++
++  ASSERT (decr (10) == 9);
++  ASSERT (pdecr (20) == 19);
++  ASSERT (p (30) == 29);
++  ASSERT (diff (3, 100000L) == 99997L);
++  buf[2] = 6;
++  ASSERT (*next (buf + 1) == 6);
++  ASSERT (seven () == 7);
++  ASSERT (pnine (1, 2L) == 9);
++#endif
++}
++
++void
++testParameter (void)
++{
++#ifndef SKIP_C23
++  ASSERT (apply (incr, 1) == 2);
++  ASSERT (apply (decr, 1) == 0);
++  buf[1] = 4;
++  ASSERT (*applyNext (next, buf) == 4);
++#endif
++}
+diff --git a/support/valdiag/tests/_Optional-draft-2026-04-17.c b/support/valdiag/tests/_Optional-draft-2026-04-17.c
+index e9f64788b..66d095714 100644
+--- a/support/valdiag/tests/_Optional-draft-2026-04-17.c
++++ b/support/valdiag/tests/_Optional-draft-2026-04-17.c
+@@ -145,26 +145,22 @@ int *foxton(_Optional int *poi)
+ // a diagnostic message for the expression pof(), because of the optional-qualified referenced
+ // type and unconstrained value of pof:
+ #ifdef TEST8
+-#if 0 // BUG
+ void anna(_Optional typeof(void (void)) *pof)
+ {
+-  pof(); // recommended diagnostic /* IGNORE */ // BUG, should be warning!
++  pof(); // recommended diagnostic /* WARNING */
+ }
+ #endif
+-#endif
+ 
+ // EXAMPLE 2 No diagnostic message is recommended for the expression pof(), despite the
+ // optional-qualified referenced type and unconstrained value of pof, because the operand of
+ // typeof is not evaluated:
+ #ifdef TEST9
+-#if 0 // BUG
+ int *barton(_Optional typeof(int (void)) *pof)
+ {
+   static typeof(pof()) retval;
+   return &retval;
+ }
+ #endif
+-#endif
+ 
+ // EXAMPLE 1 The expression pos->i has type _Optional int because pos is a pointer to a
+ // qualified type, therefore the result of the -> operator has the so-qualified version of the type of
+@@ -613,8 +609,8 @@ _Optional int oi; // constraint violation /* ERROR */
+ 
+ // function declarations
+ const typeof(int (float)) cfri;     // undefined behavior /* IGNORE */
+-volatile typeof(int (float)) vfri;  // undefined behavior
+-_Optional typeof(int (float)) ofri; // constraint violation // compilation already stops two lines above here, so we never get to emit a diagnostic for this line
++volatile typeof(int (float)) vfri;  // undefined behavior /* IGNORE */
++_Optional typeof(int (float)) ofri; // constraint violation /* ERROR */
+ 
+ // typedef declares neither an object nor a function
+ typedef _Optional int TOI;                   // valid
+@@ -636,7 +632,7 @@ struct SPO {
+   TAOI *paoi; // pointer to array of optional int
+   _Optional int (*paoi2)[10]; // as above
+   _Optional TAI *poai; // pointer to optional array of int
+-  _Optional typeof(int (void)) *pofri; // ptr to optional fn /* IGNORE */ // bug - incomplete support
++  _Optional typeof(int (void)) *pofri; // ptr to optional fn
+ };
+ 
+ // valid: pointer to optional structure
+@@ -644,15 +640,15 @@ _Optional struct { int i; } *pos;
+ 
+ // constraint violation: member type is optional-qualified
+ struct SO {
+-  _Optional int oi; // bug - we never make it here due to running into bug above
+-  TOI oi2;
+-  TAOI aoi; // array of optional int
+-  _Optional int aoi2[10]; // as above
+-  _Optional TAI oai; // optional array of int
++  _Optional int oi; /* ERROR */
++  TOI oi2; /* ERROR */
++  TAOI aoi; // array of optional int /* ERROR */
++  _Optional int aoi2[10]; // as above /* ERROR */
++  _Optional TAI oai; // optional array of int /* ERROR */
+ };
+ 
+ // constraint violation: member type is optional-qualified
+-struct { _Optional int oi; } *pso;
++struct { _Optional int oi; } *pso; /* ERROR */
+ #endif
+ 
+ // EXAMPLE 1 The following snippet illustrates the result of applying the typeof operators to a
+@@ -672,29 +668,25 @@ static_assert(_Generic(pi, int *: 1, default: 0));
+ // ensure that the replacement list expands to a syntactically valid sequence of tokens if invoked
+ // with a type name that is not a type specifier, such as int [10]:
+ #ifdef TEST38
+-#if 0 // Incomplete support for _Optional for function types.
+ #define DECL_PTR(T, N) \
+   static typeof (T) *N; \
+   void set_##N (typeof (T) *arg_##N) { N = arg_##N; } \
+   typeof (T) *get_##N (void) { return N; }
+ 
+-DECL_PTR(int (double), round) // type "int (*)(double)"
++DECL_PTR(int (double), round) // type "int (*)(double)" /* IGNORE */ // We only care about diagnostics for _Optional, not double.
+ DECL_PTR(_Optional int, opt_limit) // type "_Optional int *"
+ #endif
+-#endif
+ 
+ // EXAMPLE 3 The typeof operators can be used to declare a pointer to an optional-qualified
+ // function type, but not to declare an optional-qualified function type:
+ #ifdef TEST39
+-#if 0 // Incomplete support for _Optional for function types.
+ // valid: referenced type is qualified
+ _Optional typeof(int (float)) *pofri;
+ _Optional typeof_unqual(int (float)) *pofri2;
+ 
+ // constraint violation: function type is optional-qualified
+-_Optional typeof(int (float)) ofri;
+-_Optional typeof_unqual(int (float)) ofri2;
+-#endif
++_Optional typeof(int (float)) ofri; /* ERROR */
++_Optional typeof_unqual(int (float)) ofri2; /* ERROR */
+ #endif
+ 
+ // EXAMPLE 4 A function-like macro is defined that removes only the _Optional qualifier from
+@@ -1346,7 +1338,7 @@ _Optional TAAI oaai; // as above /* ERROR */
+ // valid: referenced type of pointer is optional-qualified
+ void fpoi( _Optional int *poi);
+ void fpaaoi(_Optional int (*paaoi)[2][3]);
+-void fpofri(_Optional typeof(int (float)) *pofri); /* IGNORE */ // TODO: Implement!
++void fpofri(_Optional typeof(int (float)) *pofri);
+ 
+ // valid after adjustment to pointer-to-array type
+ void faaoi(_Optional int aaoi[2][3]);
+@@ -1361,9 +1353,9 @@ static_assert(_Generic(fofri,
+               default:0));
+ 
+ // constraint violation: parameter type is optional-qualified
+-void foi(_Optional int oi); // TODO: error, but we currently never get here due to stopping at bug above.
+-void fopi(int *_Optional opi); // TODO: error, but we currently never get here due to stopping at bug above.
+-void fopaai(int (*_Optional opaai)[2][3]); // TODO: error, but we currently never get here due to stopping at bug above.
++void foi(_Optional int oi); /* ERROR */
++void fopi(int *_Optional opi); /* ERROR */
++void fopaai(int (*_Optional opaai)[2][3]); /* ERROR */
+ #endif
+ 
+ // EXAMPLE 2 The following declarations of an identifier for a function are valid because the
+@@ -1386,7 +1378,7 @@ static_assert(_Generic(roundup, int (*)(float): 1, default: 0));
+ #ifdef TEST72
+ _Optional int *frpoi(float);
+ _Optional int (*frpaoi(void))[10];
+-_Optional typeof(int (void)) *frpofri(void); /* IGNORE */ // TODO: Implement!
++_Optional typeof(int (void)) *frpofri(void);
+ #endif
+ 
+ // EXAMPLE 4 The value of poi is either a null pointer or it points to the first element of an array
+@@ -1419,9 +1411,9 @@ int galileo(_Optional int aoi[1])
+   return aoi[0]; // recommended diagnostic /* WARNING */
+ }
+ 
+-int gold(_Optional typeof(int (float)) ofri) /* IGNORE */ // TODO: Implement!
++int gold(_Optional typeof(int (float)) ofri)
+ {
+-  return ofri(3.14); // recommended diagnostic // TODO: warning, but we currently never get here due to bug above.
++  return ofri(3.14); // recommended diagnostic /* WARNING */
+ }
+ #endif
+ 
+diff --git a/support/valdiag/tests/bug-3917.c b/support/valdiag/tests/bug-3917.c
+new file mode 100644
+index 000000000..b72e917b9
+--- /dev/null
++++ b/support/valdiag/tests/bug-3917.c
+@@ -0,0 +1,74 @@
++/* bug-3917.c
++
++   Function type names such as int (int) were not accepted as type names.
++   typeof_unqual (int (int)) gave a syntax error and then an internal error.
++ */
++
++#pragma std_c23
++
++#ifdef TEST1
++/* The declarations from the reports of bugs 3916 and 3917 */
++int foo (int);
++typeof_unqual (int (*)(int)) pfoo1;
++typeof_unqual (int (int)) foo;
++typeof_unqual (int (int)) *pfoo2;
++typeof (int (int)) foo;
++typeof (int (int)) *pfoo3;
++typeof (int (*)(int)) pfoo4;
++#endif
++
++#ifdef TEST2
++/* Function type names and function declarators give compatible types. */
++typeof (int (void)) f0;
++int f0 (void);
++typeof (int ()) f1;
++int f1 (void);
++typeof (char *(char *, long)) f2;
++char *f2 (char *, long);
++typeof (int (int, ...)) f3;
++int f3 (int, ...);
++typeof (int (...)) f4;
++int f4 (...);
++typeof (int (*(int))(long)) f5;
++int (*f5 (int))(long);
++typeof (void (int (int), char *(void))) f6;
++void f6 (int (*)(int), char *(*)(void));
++typeof (int (*)(...)) p7;
++int (*p7)(...);
++void f8 (int (int), char *(void));
++void f8 (int (*)(int), char *(*)(void));
++#endif
++
++#ifdef TEST3
++/* An empty parameter list applies to the whole declarator before it. */
++typeof (int (*(int))()) f;
++int (*f (int))(void);
++static_assert (sizeof (int (*[2])()) == sizeof (int (*[2])(void)));
++#endif
++
++#ifdef TEST4
++typeof (int (int)) g; /* IGNORE */
++long g (int); /* ERROR */
++#endif
++
++#ifdef TEST5
++typeof (int (int, long)) g; /* IGNORE */
++int g (long, int); /* ERROR */
++#endif
++
++#ifdef TEST6
++int z = sizeof (int (int)); /* ERROR */
++#endif
++
++#ifdef TEST7
++/* Functions do not return arrays. */
++typeof (int (int)[3]) g; /* ERROR */
++#endif
++
++#ifdef TEST8
++/* Tags that a parameter list declares have prototype scope. */
++typeof (int (struct s { int i; } *)) g;
++struct s { char c; };
++void h (int (struct t { int i; } *));
++struct t { char c; };
++#endif
