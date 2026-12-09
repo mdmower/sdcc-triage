@@ -1,0 +1,207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Fri, 4 Dec 2026 14:16:56 -0800
+Subject: [PATCH] [bugs #4273] Clear the pointer's use when killiCode() removes
+ a pointer set
+
+Since the fix for bug #3998, killDeadCode() removes the iCodes that
+have a temporary as an operand from unreachable blocks, and it calls
+killiCode() for each one. killiCode() handled every result as a
+definition. It cleared the key of the iCode from OP_DEFS of the result
+and set the result to NULL, so unsetDefsAndUses() did not see it. The
+result of a pointer set is a use of the pointer, and the key stayed in
+OP_USES of the pointer. The second pass of generalized constant
+propagation did not find an iCode for that key, and the assertion in
+optimizeNarrowOpNet() failed:
+
+    void f (struct s *p)
+    {
+      if (p->y < 0)
+        {
+          p->y += 1;
+          if (p->y > 0)   /* always false */
+            p->y = 0;
+        }
+    }
+
+With a pointer to a global object in place of the parameter, as in the
+ticket's program, the assertion failed on z80 and stm8 and not on
+mcs51. There the first pass gives the pointer the type for the object's
+memory, and optimizeNarrowOpNet() reads the uses of integers and
+generic pointers only.
+
+For a store through a literal address in an unreachable block, such as
+*(signed char *)0x20 = c, sdcc stopped in killiCode() with
+"validateOpType failed in OP_DEFS(ic->result)".
+
+For a pointer set, killiCode() now clears the key from OP_USES of the
+pointer when the pointer is a symbol.
+
+Adds tests/bug-4273.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCopt.c                       |   8 +-
+ support/regression/tests/bug-4273.c | 134 ++++++++++++++++++++++++++++
+ 2 files changed, 141 insertions(+), 1 deletion(-)
+ create mode 100644 support/regression/tests/bug-4273.c
+
+diff --git a/src/SDCCopt.c b/src/SDCCopt.c
+index 7afa4790c..1d8f0dca3 100644
+--- a/src/SDCCopt.c
++++ b/src/SDCCopt.c
+@@ -2063,7 +2063,13 @@ killiCode (eBBlock **ebbs, int i, int count, iCode *ic)
+   /* and defset of the block */
+   bitVectUnSetBit (ebbs[i]->defSet, ic->key);
+ 
+-  if (ic->result)
++  if (POINTER_SET (ic))
++    {
++      /* the result of a pointer set is a use of the pointer */
++      if (IS_SYMOP (ic->result))
++        bitVectUnSetBit (OP_USES (ic->result), ic->key);
++    }
++  else if (ic->result)
+     bitVectUnSetBit (OP_DEFS (ic->result), ic->key);
+ 
+   /* If this is the last of a register equivalent, */
+diff --git a/support/regression/tests/bug-4273.c b/support/regression/tests/bug-4273.c
+new file mode 100644
+index 000000000..325382ab9
+--- /dev/null
++++ b/support/regression/tests/bug-4273.c
+@@ -0,0 +1,134 @@
++/* bug-4273.c
++   Dead code elimination removed a store through a pointer from an unreachable
++   block and kept the store in the use set of the pointer. The next pass of
++   generalized constant propagation then failed an assertion in the compiler.
++   For a store through a literal address, dead code elimination stopped with
++   an internal error.
++ */
++
++#include <testfwk.h>
++
++typedef struct Sprite
++{
++  signed char speedX;
++  signed char speedY;
++} Sprite;
++
++typedef struct Player
++{
++  Sprite sprite;
++} Player;
++
++Player player;
++
++/* In each function the second comparison of the first branch is always
++   false, and the store after it is unreachable. */
++
++void
++slowPlayer (void)
++{
++  Sprite *p_sprite = &(player.sprite);
++
++  if (p_sprite->speedY < 0)
++    {
++      p_sprite->speedY += 1;
++
++      if (p_sprite->speedY > 0)
++        p_sprite->speedY = 0;
++    }
++  else
++    {
++      p_sprite->speedY -= 1;
++
++      if (p_sprite->speedY < 0)
++        p_sprite->speedY = 0;
++    }
++}
++
++void
++slowSprite (Sprite *p_sprite)
++{
++  if (p_sprite->speedY < 0)
++    {
++      p_sprite->speedY += 1;
++
++      if (p_sprite->speedY > 0)
++        p_sprite->speedY = 0;
++    }
++  else
++    {
++      p_sprite->speedY -= 1;
++
++      if (p_sprite->speedY < 0)
++        p_sprite->speedY = 0;
++    }
++}
++
++signed char
++slowValue (signed char speed)
++{
++  if (speed < 0)
++    {
++      speed += 1;
++
++      if (speed > 0)
++        *(signed char *)0x20 = speed;
++    }
++  return speed;
++}
++
++static signed char
++viaObject (signed char speed)
++{
++  player.sprite.speedX = 77;
++  player.sprite.speedY = speed;
++  slowPlayer ();
++  ASSERT (player.sprite.speedX == 77);
++  return player.sprite.speedY;
++}
++
++static signed char
++viaParameter (signed char speed)
++{
++  Sprite sprite;
++
++  sprite.speedX = 77;
++  sprite.speedY = speed;
++  slowSprite (&sprite);
++  ASSERT (sprite.speedX == 77);
++  return sprite.speedY;
++}
++
++void
++testObject (void)
++{
++  ASSERT (viaObject (-128) == -127);
++  ASSERT (viaObject (-5) == -4);
++  ASSERT (viaObject (-1) == 0);
++  ASSERT (viaObject (0) == 0);
++  ASSERT (viaObject (1) == 0);
++  ASSERT (viaObject (5) == 4);
++  ASSERT (viaObject (127) == 126);
++}
++
++void
++testParameter (void)
++{
++  ASSERT (viaParameter (-128) == -127);
++  ASSERT (viaParameter (-5) == -4);
++  ASSERT (viaParameter (-1) == 0);
++  ASSERT (viaParameter (0) == 0);
++  ASSERT (viaParameter (1) == 0);
++  ASSERT (viaParameter (5) == 4);
++  ASSERT (viaParameter (127) == 126);
++}
++
++void
++testLiteralAddress (void)
++{
++  ASSERT (slowValue (-128) == -127);
++  ASSERT (slowValue (-5) == -4);
++  ASSERT (slowValue (-1) == 0);
++  ASSERT (slowValue (0) == 0);
++  ASSERT (slowValue (5) == 5);
++}

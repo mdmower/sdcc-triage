@@ -55,6 +55,7 @@ bugs-4248.patch	f8f80c5c9cc5767b642c7b70c9a2eb7fb3bae525	series	[bugs #4248] Ini
 bugs-4249.patch	caed04fd75f2ed4e22a94412bbb36a7c8c2a5acc	series	[bugs #4249] The address of an array points to the array, not to its first element
 bugs-4253.patch	0dfda5375deec1e18389171ed8ff07218b018df9	series	[bugs #4253] mcs51: keep the result of a call in A and B while registers are restored from the external stack
 bugs-4261.patch	a32b18c34aeac59d92217608af18ccd55d613cfd	series	[bugs #4261] mcs51: do not give a bool cast result the registers of its operand
+bugs-4273.patch	0e83cf54cb95b7dd5e80e4262edcd1f65aa13681	series	[bugs #4273] Clear the pointer's use when killiCode() removes a pointer set
 feature-requests-342.patch	e760f9fa0f2f9833a88c8a1e38d8fd08bf924ad0	series	[feature-requests #342] mcs51: do not emit initial data or code for all-zero initializers
 feature-requests-1038.patch	444056165e47f8906d6b42821f9b40358629ce25	series	[feature-requests #1038] Compile a case range as one case with two bounds
 local-0001.patch	fa084cd7bf1444cc39a9cd87e8b758657dcffc1c	series	[local #0001] Initialize a pointer of any type with the label of a string literal
@@ -104,3 +105,5 @@ local-0049.patch	eada454ddca7d1dd3e482e736f2b99efb460d03d	series	[local #0049] m
 local-0050.patch	d67b000864f8bd36d05ee036406d7735416758dd	series	[local #0050] Do not emit an object for a compound literal in the operand of sizeof
 local-0051.patch	5fdabcb374abdefaa2a33ea0cefa0761abe55630	series	[local #0051] mcs51: restore the registers that an interrupt routine saves on the external stack
 local-0052.patch	45cbaa261f48ad047e9003a5e0f9dd5811ba9db8	series	[local #0052] ucsim: wait for console input with select() while the simulation is stopped
+local-0057.patch	5b75b9d96314260294fae68f27340a5cb73e9e03	series	[local #0057] Remove unreachable iCodes from their operands' use and definition sets
+local-0058.patch	f16608e9c6a6a222345fb8f5a43c4b6870e565d8	series	[local #0058] Skip noPath blocks after an empty block in eBBSuccessors()

@@ -1,0 +1,203 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Fri, 4 Dec 2026 14:41:23 -0800
+Subject: [PATCH] [local #0057] Remove unreachable iCodes from their operands'
+ use and definition sets
+
+iCodeFromeBBlock() leaves out each unreachable block that has an iCode
+other than a label, and it did not clear the keys of the block's iCodes
+from OP_USES and OP_DEFS of their operands. labelUnreach() removes the
+iCodes after a jump or a return up to the next label, and for a store
+through a pointer it cleared the key from OP_DEFS of the pointer. The
+store is a use of the pointer, so the key stayed in OP_USES.
+
+computeLiveRanges() builds iCodehTab from the iCodes of the function.
+The second pass of generalized constant propagation then did not find
+an iCode for such a key, and the assertion in optimizeNarrowOpNet()
+failed. In this function the statements after the loop are unreachable,
+and the compiler finds that after the label optimizer replaced the
+switch statement by a jump:
+
+    unsigned char f (unsigned char x)
+    {
+      unsigned char count;
+      unsigned char next = x + 1;
+
+      do
+        {
+          if (input () == next)
+            return 1;
+          count = 0;
+          switch (count)
+            {
+            case 0: v = 1; break;
+            case 1: v = 2; break;
+            case 2: v = 3; break;
+            case 3: v = 4; break;
+            }
+          count++;
+        }
+      while (count < 8);
+      v = next;
+      return 0;
+    }
+
+The assertion failed for it on mcs51 with every memory model, on z80,
+and on stm8. With "*p = 2" in case 1 of such a switch statement and
+another store through p after it, the assertion failed on mcs51.
+
+iCodeFromeBBlock() now calls unsetDefsAndUses() for each iCode of a
+block that it leaves out, and labelUnreach() clears the key of a
+pointer set from OP_USES of the pointer.
+
+Adds tests/unreachable-uses.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCBBlock.c                            |   8 ++
+ src/SDCClabel.c                             |   2 +-
+ support/regression/tests/unreachable-uses.c | 103 ++++++++++++++++++++
+ 3 files changed, 112 insertions(+), 1 deletion(-)
+ create mode 100644 support/regression/tests/unreachable-uses.c
+
+diff --git a/src/SDCCBBlock.c b/src/SDCCBBlock.c
+index 506f4c6ff..ab4eb50de 100644
+--- a/src/SDCCBBlock.c
++++ b/src/SDCCBBlock.c
+@@ -803,6 +803,14 @@ iCodeFromeBBlock (eBBlock ** ebbs, int count)
+             {
+               if (!ic->mergedElsewhere)
+                 werrorfl (ic->filename, ic->lineno, W_CODE_UNREACH);
++              /* the block is left out of the chain, so its iCodes */
++              /* must not stay in the def & use sets of their operands */
++              for (; ic; ic = ic->next)
++                {
++                  unsetDefsAndUses (ic);
++                  if (ic == ebbs[i]->ech)
++                    break;
++                }
+               continue;
+             }
+         }
+diff --git a/src/SDCClabel.c b/src/SDCClabel.c
+index 924f9ccda..52831f773 100644
+--- a/src/SDCClabel.c
++++ b/src/SDCClabel.c
+@@ -558,7 +558,7 @@ labelUnreach (iCode *ic)
+                   if (POINTER_SET (tic))
+                     {
+                       if (IS_SYMOP (IC_RESULT (tic)) && OP_USES (IC_RESULT (tic)))
+-                        bitVectUnSetBit (OP_DEFS (IC_RESULT (tic)), tic->key);
++                        bitVectUnSetBit (OP_USES (IC_RESULT (tic)), tic->key);
+                     }
+                   else
+                     {
+diff --git a/support/regression/tests/unreachable-uses.c b/support/regression/tests/unreachable-uses.c
+new file mode 100644
+index 000000000..c5dac20fc
+--- /dev/null
++++ b/support/regression/tests/unreachable-uses.c
+@@ -0,0 +1,103 @@
++/* unreachable-uses.c
++   The optimizer removed unreachable intermediate code from a function and
++   kept it in the use sets of its operands. The next pass of generalized
++   constant propagation then failed an assertion in the compiler.
++ */
++
++#include <testfwk.h>
++
++volatile unsigned char trace;
++unsigned char calls;
++unsigned char buffer[2];
++unsigned char *bufferPtr;
++
++unsigned char
++readInput (void)
++{
++  return calls++;
++}
++
++/* count is 1 at the comparison that ends the loop, so the statements after
++   the loop are unreachable. The compiler finds that after it replaced the
++   switch statement by a jump, and it then removes their basic block. */
++unsigned char
++afterLoop (unsigned char x)
++{
++  unsigned char count;
++  unsigned char next = x + 1;
++
++  do
++    {
++      if (readInput () == next)
++        return 1;
++      count = 0;
++      switch (count)
++        {
++        case 0:
++          trace = 1;
++          break;
++        case 1:
++          trace = 2;
++          break;
++        case 2:
++          trace = 3;
++          break;
++        case 3:
++          trace = 4;
++          break;
++        }
++      count++;
++    }
++  while (count < 8);
++  trace = next;
++  return 0;
++}
++
++/* The cases 1 to 3 are unreachable. The compiler removes them when it
++   replaces the switch statement by a jump. */
++void
++inSwitch (void)
++{
++  unsigned char *p = bufferPtr;
++  unsigned char selector = 0;
++
++  switch (selector)
++    {
++    case 0:
++      trace = 1;
++      break;
++    case 1:
++      *p = 2;
++      break;
++    case 2:
++      trace = 3;
++      break;
++    case 3:
++      trace = 4;
++      break;
++    }
++  *p = 5;
++}
++
++void
++testAfterLoop (void)
++{
++  calls = 0;
++  trace = 0;
++  ASSERT (afterLoop (2) == 1);
++  ASSERT (calls == 4);
++  ASSERT (trace == 1);
++}
++
++void
++testInSwitch (void)
++{
++  buffer[0] = 9;
++  buffer[1] = 9;
++  bufferPtr = buffer + 1;
++  trace = 0;
++  inSwitch ();
++  ASSERT (buffer[0] == 9);
++  ASSERT (buffer[1] == 5);
++  ASSERT (trace == 1);
++}
