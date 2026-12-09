@@ -41,6 +41,8 @@ bugs-3979.patch	a307b6e4102e6108c5236be9e5de625c812a1027	series	[bugs #3979] Ini
 bugs-3986.patch	f0283209e0911f2646d9cef35485fb8b7f4e539c	series	[bugs #3986] Do not cast literal operands to char before a constant is folded
 bugs-3992.patch	6c5c61c3fd79d4b571ff28f71517d70efeb0b749	series	[bugs #3992] Limit the scope exemption of bug #3289 to enumeration constants
 bugs-4054.patch	e7ec4eae2c7ade56027616ce4b5cd99528a92b7e	series	[bugs #4054] Do not read through the pointer for a struct value
+bugs-4061.patch	b46bd831135e43f6be07627e5c4d81778b107f81	series	[bugs #4061] Copy the inlined flag with the source location of an iCode
+bugs-4064.patch	bd94e6449b93e1fb7c129e6c515d939ffd4b8a42	series	[bugs #4064] Warn when an inline function has assembler code and a parameter its C code does not read
 bugs-4070.patch	cc144be2acb5753a3a22a26ba43fc779cd84f685	series	[bugs #4070] sdas8051: evaluate expressions with 32 bits
 bugs-4118.patch	927e81ebc04ea9fb02f556c605c94cbf75ba71ff	series	[bugs #4118] Do not crash on a parameter that is declared constexpr
 bugs-4131.patch	9056c67d08821749d3d845e0d535bc0affc5e64c	series	[bugs #4131] Select between generic pointers for a conditional expression of struct type

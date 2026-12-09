@@ -1,0 +1,407 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 9 Dec 2026 09:44:21 -0800
+Subject: [PATCH] [bugs #4064] Warn when an inline function has assembler code
+ and a parameter its C code does not read
+
+expandInlineFuncs() replaces the calls of an inline function with the
+function's body. The parameters are variables of the calling function
+there, and the calls do not pass their arguments by the calling
+convention. Assembler code in the body cannot take an argument from a
+register or from the stack at such calls. Where sdcc inlines this mcs51
+function, it stores the value that DPL has in the calling function, and
+not the argument:
+
+    inline void put (unsigned char x)
+    {
+      (void)x;
+      __asm__("mov a, dpl");
+      __asm__("mov dptr, #_g");
+      __asm__("movx @dptr, a");
+    }
+
+createFunction() now gives warning 379 (W_INLINE_ASM_PARM) for each
+parameter that the C code of such a function does not use, or uses only
+in a cast to void. The warning is for the definitions of functions that
+are inline, do not have variable arguments, and contain assembler code
+of their own. Functions that have assembler code only from the inline
+functions that they call do not get the warning. The generated code
+does not change.
+
+Adds valdiag/tests/bug-4064.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCast.c                    |  62 +++++++-
+ src/SDCCerr.c                    |   2 +
+ src/SDCCerr.h                    |   1 +
+ support/valdiag/tests/bug-4064.c | 241 +++++++++++++++++++++++++++++++
+ 4 files changed, 305 insertions(+), 1 deletion(-)
+ create mode 100644 support/valdiag/tests/bug-4064.c
+
+diff --git a/src/SDCCast.c b/src/SDCCast.c
+index 5e5913d8f..0fc21c83c 100644
+--- a/src/SDCCast.c
++++ b/src/SDCCast.c
+@@ -8940,6 +8940,48 @@ markInlineStatics (ast * tree)
+   markInlineStatics (tree->right);
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* astHasInlineAsm - return true if the ast has inline assembler   */
++/*                   code                                          */
++/*-----------------------------------------------------------------*/
++static bool
++astHasInlineAsm (ast * tree)
++{
++  if (!IS_AST_OP (tree))
++    return false;
++
++  if (tree->opval.op == INLINEASM)
++    return true;
++
++  return astHasInlineAsm (tree->left) || astHasInlineAsm (tree->right);
++}
++
++/*-----------------------------------------------------------------*/
++/* astUsesParm - return true if the ast uses the parameter. Casts  */
++/*               of the parameter to void are not uses. The        */
++/*               symbols of the ast must be resolved.              */
++/*-----------------------------------------------------------------*/
++static bool
++astUsesParm (ast * tree, symbol * parm)
++{
++  if (!tree || IS_AST_LINK (tree))
++    return false;
++
++  if (IS_AST_VALUE (tree))
++    return AST_SYMBOL (tree) == parm;
++
++  if (IS_AST_OP (tree) && tree->opval.op == CAST && tree->left && IS_AST_LINK (tree->left) &&
++      IS_VOID (tree->left->opval.lnk) && IS_AST_SYM_VALUE (tree->right))
++    return false;
++
++  if (IS_FOR_STMT (tree) &&
++      (astUsesParm (AST_FOR (tree, initExpr), parm) || astUsesParm (AST_FOR (tree, condExpr), parm) ||
++       astUsesParm (AST_FOR (tree, loopExpr), parm)))
++    return true;
++
++  return astUsesParm (tree->left, parm) || astUsesParm (tree->right, parm);
++}
++
+ /*------------------------------------------------------------*/
+ /* createFunctionDecl - Handle all of a function declaration  */
+ /*                      except for the function body.         */
+@@ -9013,6 +9055,7 @@ createFunction (symbol * name, ast * body)
+   int stack = 0;
+   sym_link *fetype;
+   iCode *piCode = NULL;
++  bool asmParms = false;
+ 
+   if (!name)
+     return NULL;
+@@ -9062,7 +9105,11 @@ createFunction (symbol * name, ast * body)
+   inlineState.count = 0;
+   /* The body from createExternalDefinition() is a copy of funcTree, where the calls of inline functions are expanded already */
+   if (!name->funcTree)
+-    expandInlineFuncs (body, NULL);
++    {
++      /* The test is for the function's own assembler code, before expandInlineFuncs() adds the code of other inline functions */
++      asmParms = FUNC_ISINLINE (name->type) && !IFFUNC_HASVARARGS (name->type) && astHasInlineAsm (body);
++      expandInlineFuncs (body, NULL);
++    }
+ 
+   gatherImplicitVariables (body, NULL); /* move implicit variables into blocks */
+ 
+@@ -9088,6 +9135,19 @@ createFunction (symbol * name, ast * body)
+   SNPRINTF (name->rname, sizeof (name->rname), "%s%s", port->fun_prefix, name->name);
+ 
+   body = resolveSymbols (body); /* resolve the symbols */
++
++  /* Calls that expandInlineFuncs() replaces with the function's body do not pass arguments by
++     the calling convention. Only assembler code can use parameters that C code does not read,
++     and that code cannot get the arguments at such calls. */
++  if (asmParms)
++    {
++      value *args;
++
++      for (args = FUNC_ARGS (name->type); args; args = args->next)
++        if (args->sym && !astUsesParm (body, args->sym))
++          werrorfl (name->fileDef, name->lineDef, W_INLINE_ASM_PARM, name->name, args->sym->name);
++    }
++
+   body = decorateType (body, RESULT_TYPE_NONE, true); /* propagateType & do semantic checks */
+ 
+   /* save the stack information */
+diff --git a/src/SDCCerr.c b/src/SDCCerr.c
+index cc0c04750..da06393e8 100644
+--- a/src/SDCCerr.c
++++ b/src/SDCCerr.c
+@@ -821,6 +821,8 @@ struct
+      "initialiser for constexpr integer object is not an integer constant expression", 0},
+   {W_NULL_TO_NONOPTIONAL, ERROR_LEVEL_WARNING,
+      "null pointer constant converted to a pointer whose referenced type is not '_Optional'-qualified", 1},
++  {W_INLINE_ASM_PARM, ERROR_LEVEL_WARNING,
++     "inline function '%s' contains assembler code, and its C code does not read parameter '%s'; the calling convention does not apply where the function is inlined", 0},
+ };
+ 
+ /* -------------------------------------------------------------------------------
+diff --git a/src/SDCCerr.h b/src/SDCCerr.h
+index 666f763b1..a3f3e74ad 100644
+--- a/src/SDCCerr.h
++++ b/src/SDCCerr.h
+@@ -407,6 +407,7 @@ enum {
+   E_SIZEOF_FUNCTION            = 376, // sizeof applied to a function type
+   E_CONSTEXPR_INTEGER          = 377, // constexpr integer requires integer constant expression
+   W_NULL_TO_NONOPTIONAL        = 378, // null pointer constant converted to a pointer whose referenced type is not '_Optional'-qualified
++  W_INLINE_ASM_PARM            = 379, // inline function contains assembler code and has a parameter that its C code does not read
+ 
+   // If you get a merge conflict here, some #pragma disable_warning in support/valdiag and support/regression will likely need to be adapted to the resolution. Check there!
+ 
+diff --git a/support/valdiag/tests/bug-4064.c b/support/valdiag/tests/bug-4064.c
+new file mode 100644
+index 000000000..ebdd46ef5
+--- /dev/null
++++ b/support/valdiag/tests/bug-4064.c
+@@ -0,0 +1,241 @@
++/* bug-4064.c
++
++   sdcc replaces the calls of an inline function with the function's body, and
++   the calling convention does not apply to these calls. Assembler code in the
++   body then cannot take an argument from a register or from the stack. sdcc
++   warns about inline functions that contain assembler code and have a
++   parameter that their C code does not read.
++ */
++
++#ifdef TEST1
++/* The function from the report */
++inline void gotoxy (unsigned char x, unsigned char y) /* WARNING(SDCC) */
++{
++  (void)x;
++  (void)y;
++  __asm__("nop");
++}
++
++void textframexy (unsigned char x, unsigned char y)
++{
++  gotoxy (x, y + 6);
++}
++#endif
++
++#ifdef TEST2
++/* A parameter that the body does not name */
++#ifdef __SDCC
++#pragma disable_warning 85
++#endif
++inline void f (unsigned char x) /* WARNING(SDCC) */
++{
++  __asm__("nop");
++}
++#endif
++
++#ifdef TEST3
++/* C code reads one of the two parameters. */
++unsigned char g;
++
++inline void f (unsigned char x, unsigned char y) /* WARNING(SDCC) */
++{
++  g = x;
++  (void)y;
++  __asm__("nop");
++}
++#endif
++
++#ifdef TEST4
++/* A static function, assembler code in a loop, and the format with __asm and
++   __endasm */
++static inline void f1 (unsigned char x) /* WARNING(SDCC) */
++{
++  (void)x;
++  __asm__("nop");
++}
++
++inline void f2 (unsigned char x) /* WARNING(SDCC) */
++{
++  (void)x;
++  for (unsigned char i = 0; i < 3; i++)
++    {
++      if (i)
++        __asm__("nop");
++    }
++}
++
++#ifdef __SDCC
++inline void f3 (unsigned char x) /* WARNING(SDCC) */
++{
++  (void)x;
++  __asm
++    nop
++  __endasm;
++}
++#endif
++
++void c (unsigned char a)
++{
++  f1 (a);
++}
++#endif
++
++#ifdef TEST5
++/* A variable of an inner block and a parameter of another inline function
++   have the name of the parameter. */
++unsigned char g;
++
++inline unsigned char twice (unsigned char x)
++{
++  return x + x;
++}
++
++inline void f (unsigned char x) /* WARNING(SDCC) */
++{
++  {
++    unsigned char x = twice (3);
++
++    g = x;
++  }
++  (void)x;
++  __asm__("nop");
++}
++#endif
++
++#ifdef TEST6
++/* A later declaration with extern generates the external definition. */
++inline void f (unsigned char x) /* WARNING(SDCC) */
++{
++  (void)x;
++  __asm__("nop");
++}
++
++void c (unsigned char a)
++{
++  f (a);
++}
++
++extern void f (unsigned char x);
++#endif
++
++#ifdef TEST7
++/* C code reads the parameter. */
++unsigned char g;
++unsigned char h (unsigned char);
++
++inline void f1 (unsigned char x)
++{
++  g = x;
++  __asm__("nop");
++}
++
++inline void f2 (unsigned char x)
++{
++  unsigned char i = x;
++
++  __asm__("nop");
++  g = i;
++}
++
++inline void f3 (unsigned char x)
++{
++  unsigned char i;
++
++  for (i = x; i; i--)
++    __asm__("nop");
++}
++
++inline void f4 (unsigned char x)
++{
++  unsigned char i;
++
++  for (i = 0; i < x; i++)
++    __asm__("nop");
++}
++
++inline void f5 (unsigned char x)
++{
++  for (; g; x--)
++    __asm__("nop");
++}
++
++inline void f6 (unsigned char x)
++{
++  for (unsigned char i = x; i; i--)
++    __asm__("nop");
++}
++
++inline void f7 (unsigned char x)
++{
++  while (x--)
++    __asm__("nop");
++}
++
++inline void f8 (unsigned char x)
++{
++  __asm__("nop");
++  h (x);
++}
++
++inline unsigned char f9 (unsigned char x)
++{
++  __asm__("nop");
++  return x;
++}
++
++inline void f10 (unsigned char *p)
++{
++  __asm__("nop");
++  *p = 0;
++}
++
++inline void f11 (unsigned char x)
++{
++  __asm__("nop");
++  f1 (x);
++}
++
++inline void f12 (unsigned char a);
++
++inline void f12 (unsigned char x)
++{
++  g = x;
++  __asm__("nop");
++}
++#endif
++
++#ifdef TEST8
++/* sdcc does not inline functions without inline and functions with variable
++   arguments. */
++void f1 (unsigned char x)
++{
++  (void)x;
++  __asm__("nop");
++}
++
++inline void f2 (unsigned char x, ...)
++{
++  (void)x;
++  __asm__("nop");
++}
++#endif
++
++#ifdef TEST9
++/* Functions without assembler code of their own, and a function without
++   parameters */
++inline void wait (void)
++{
++  __asm__("nop");
++}
++
++inline void f1 (unsigned char x)
++{
++  (void)x;
++}
++
++inline void f2 (unsigned char x)
++{
++  (void)x;
++  wait ();
++}
++#endif
