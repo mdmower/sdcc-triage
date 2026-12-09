@@ -1,0 +1,394 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 9 Dec 2026 03:23:02 -0800
+Subject: [PATCH] [bugs #3877] Allocate a static object of an inline function
+ once
+
+expandInlineFuncs() puts a copy of an inline function's body in place of
+each call, and the copy has the declarations of its blocks. allocLocal()
+allocated a static object for each such declaration under the name of
+the calling function. The function definition and each function with a
+call then had separate objects, and each one had its own initialization.
+
+createFunction() now marks the static objects that the body of an inline
+function declares, before it copies the body. The new symbol field
+staticdef has the symbol of the function definition, and copySymbol()
+copies the field. allocLocal() does not allocate an object for a
+declaration in a copy of the body, and it drops the initializer.
+resolveSymbols() replaces the symbol of such a declaration with the
+symbol of the function definition. All expressions of a function then
+use one symbol for the object, which the optimizer requires.
+
+An inline definition without static or extern does not get code, and its
+static objects get space when a function that gets code inlines it.
+allocLocal() now requests the space for the symbol of the function
+definition, and the address operator in another inline definition does
+not withdraw the request. The initialization code of such an object,
+which createFunction() emits with the next function, names the symbol
+of the function definition. That object did not get space before, and
+the linker reported an undefined symbol.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCast.c                       |  47 +++++-
+ src/SDCCmem.c                       |  11 ++
+ src/SDCCsymt.h                      |   2 +
+ support/regression/tests/bug-3877.c | 233 ++++++++++++++++++++++++++++
+ 4 files changed, 288 insertions(+), 5 deletions(-)
+ create mode 100644 support/regression/tests/bug-3877.c
+
+diff --git a/src/SDCCast.c b/src/SDCCast.c
+index e52813d6a..4325cdbf5 100644
+--- a/src/SDCCast.c
++++ b/src/SDCCast.c
+@@ -713,10 +713,16 @@ resolveSymbols (ast *tree)
+ 
+       /* The symbol of an object that a block declares extern is here from an earlier
+          call. It has the level and block of its declaration, and a search with those
+-         can find another symbol. */
+-      if (!IS_BLOCK_EXTERN (csym))
++         can find another symbol. The same holds for the symbol of a static object of
++         an inline function. */
++      if (!IS_BLOCK_EXTERN (csym) && !csym->staticdef)
+         csym = findSymWithLevel (SymbolTab, csym);
+ 
++      /* The body of an inline function declares its static objects again wherever it
++         is inlined. All expressions use the symbol of the function definition. */
++      if (csym && csym->staticdef)
++        csym = csym->staticdef;
++
+       /* The declarations of an object with extern in blocks and its declaration at file
+          scope declare one object. All expressions of a function use one symbol for it,
+          because the optimizer treats operands with different symbols as different objects. */
+@@ -5167,8 +5173,11 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+           AST_SYMBOL (tree->left)->addrtaken = 1;
+           // Do not require allocated space for static variables in inline function definitions for which no code will be emitted.
+           // Allocated space will be requested if and where it gets inlined.
+-          AST_SYMBOL (tree->left)->allocreq =
+-            !(AST_SYMBOL (tree->left)->level && currFunc && FUNC_ISINLINE (currFunc->type) && !IS_EXTERN (getSpec (currFunc->type)) && !IS_STATIC (getSpec (currFunc->type)));
++          // The static objects of an inline function keep a request from a function that the inline function was inlined into.
++          if (!(AST_SYMBOL (tree->left)->level && currFunc && FUNC_ISINLINE (currFunc->type) && !IS_EXTERN (getSpec (currFunc->type)) && !IS_STATIC (getSpec (currFunc->type))))
++            AST_SYMBOL (tree->left)->allocreq = 1;
++          else if (!AST_SYMBOL (tree->left)->staticdef)
++            AST_SYMBOL (tree->left)->allocreq = 0;
+         }
+ 
+       p->next = copyLinkChain (LTYPE (tree));
+@@ -8903,6 +8912,31 @@ expandInlineFuncs (ast * tree, ast * block)
+     }
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* markInlineStatics - mark the static objects that the body of an */
++/*                     inline function declares. Copies of the     */
++/*                     body then declare the same objects.         */
++/*-----------------------------------------------------------------*/
++static void
++markInlineStatics (ast * tree)
++{
++  if (!tree)
++    return;
++
++  if (IS_AST_OP (tree) && tree->opval.op == BLOCK)
++    {
++      symbol *sym;
++
++      /* A declaration from a function that was inlined here is marked already. */
++      for (sym = tree->values.sym; sym; sym = sym->next)
++        if (IS_STATIC (sym->etype) && !IS_FUNC (sym->type) && !sym->staticdef)
++          sym->staticdef = sym;
++    }
++
++  markInlineStatics (tree->left);
++  markInlineStatics (tree->right);
++}
++
+ /*------------------------------------------------------------*/
+ /* createFunctionDecl - Handle all of a function declaration  */
+ /*                      except for the function body.         */
+@@ -9027,7 +9061,10 @@ createFunction (symbol * name, ast * body)
+   gatherImplicitVariables (body, NULL); /* move implicit variables into blocks */
+ 
+   if (FUNC_ISINLINE (name->type))
+-    name->funcTree = copyAst (body);
++    {
++      markInlineStatics (body);
++      name->funcTree = copyAst (body);
++    }
+ 
+   allocParms (FUNC_ARGS (name->type), name->type); // allocate the parameters
+ 
+diff --git a/src/SDCCmem.c b/src/SDCCmem.c
+index eb5a0805e..c93580bd7 100644
+--- a/src/SDCCmem.c
++++ b/src/SDCCmem.c
+@@ -921,6 +921,17 @@ allocLocal (symbol *sym)
+   /* if this is a static variable */
+   if (IS_STATIC (sym->etype))
+     {
++      /* The body of an inline function declares this object again where it is
++         inlined. The symbol of the function definition has the space and the
++         initial value. */
++      if (sym->staticdef && sym->staticdef != sym)
++        {
++          sym->ival = NULL;
++          if (!(FUNC_ISINLINE (currFunc->type) && !IS_EXTERN (getSpec (currFunc->type)) && !IS_STATIC (getSpec (currFunc->type))))
++            sym->staticdef->allocreq = 1;
++          return;
++        }
++
+       allocGlobal (sym);
+       // Do not require allocated space for static variables in inline function definitions for which no code will be emitted. Allocated space will be requested if and where it gets inlined.
+       sym->allocreq = !(currFunc && FUNC_ISINLINE (currFunc->type) && !IS_EXTERN (getSpec (currFunc->type)) && !IS_STATIC (getSpec (currFunc->type)));
+diff --git a/src/SDCCsymt.h b/src/SDCCsymt.h
+index e33b8be3b..177d1b771 100644
+--- a/src/SDCCsymt.h
++++ b/src/SDCCsymt.h
+@@ -417,6 +417,8 @@ typedef struct symbol
+   struct sym_link *etype;           /* last link to declarator chain */
+   struct symbol *next;              /* crosslink to next symbol   */
+   struct symbol *localof;           /* local variable of which function */
++  struct symbol *staticdef;         /* static object of an inline function: its symbol in the
++                                       function definition, also in the copies of the symbol */
+   struct initList *ival;            /* ptr to initializer if any  */
+   struct bitVect *defs;             /* bit vector for definitions */
+   struct bitVect *uses;             /* bit vector for uses        */
+diff --git a/support/regression/tests/bug-3877.c b/support/regression/tests/bug-3877.c
+new file mode 100644
+index 000000000..775582899
+--- /dev/null
++++ b/support/regression/tests/bug-3877.c
+@@ -0,0 +1,233 @@
++/* bug-3877.c
++   A static object in an inline function was a separate object in each
++   function that the inline function was inlined into, and one more in the
++   code of the inline function itself.
++ */
++
++#include <testfwk.h>
++
++unsigned char n = 100; /* another object than n in next() */
++
++static inline unsigned char
++next (void)
++{
++  static unsigned char n = 5;
++
++  return n++;
++}
++
++static unsigned char
++next1 (void)
++{
++  return next ();
++}
++
++static unsigned char
++next2 (void)
++{
++  unsigned char n = 40; /* another object than n in next() */
++
++  return n + next ();
++}
++
++unsigned char (*volatile nextp) (void) = next;
++
++void
++testCounter (void)
++{
++  ASSERT (next1 () == 5);
++  ASSERT (next2 () == 46);
++  ASSERT (nextp () == 7);
++  ASSERT (next1 () == 8);
++  ASSERT (n == 100);
++}
++
++static inline unsigned char
++state (unsigned char set, unsigned char v)
++{
++  static unsigned char s = 1;
++
++  if (set)
++    s = v;
++  return s;
++}
++
++/* Two copies of state() in one function. The first one reads what the
++   second one wrote in the iteration before. */
++void
++testTwoCopies (void)
++{
++  unsigned char k, sum = 0;
++
++  for (k = 0; k < 3; k++)
++    {
++      sum += state (0, 0);
++      state (1, k + 5);
++    }
++  ASSERT (sum == 12);
++  ASSERT (state (0, 0) == 7);
++}
++
++static inline int *
++object (void)
++{
++  static int o;
++
++  return &o;
++}
++
++static int *
++object1 (void)
++{
++  return object ();
++}
++
++static int *
++object2 (void)
++{
++  return object ();
++}
++
++int *(*volatile objectp) (void) = object;
++
++void
++testAddress (void)
++{
++  ASSERT (object1 () == object2 ());
++  ASSERT (object1 () == objectp ());
++  *object1 () = 0x1234;
++  ASSERT (*object2 () == 0x1234);
++}
++
++static inline const unsigned char *
++table (void)
++{
++  static const unsigned char t[3] = {3, 1, 4};
++
++  return t;
++}
++
++static const unsigned char *
++table1 (void)
++{
++  return table ();
++}
++
++static const unsigned char *
++table2 (void)
++{
++  return table ();
++}
++
++void
++testConst (void)
++{
++  ASSERT (table1 () == table2 ());
++  ASSERT (table2 ()[2] == 4);
++}
++
++struct pair
++{
++  unsigned char a, b;
++};
++
++static inline unsigned char
++total (void)
++{
++  static struct pair p = {1, 2};
++
++  p.a += p.b;
++  return p.a;
++}
++
++static unsigned char
++total1 (void)
++{
++  return total ();
++}
++
++static unsigned char
++total2 (void)
++{
++  return total ();
++}
++
++void
++testAggregate (void)
++{
++  ASSERT (total1 () == 3);
++  ASSERT (total2 () == 5);
++  ASSERT (total1 () == 7);
++}
++
++static inline unsigned char
++inner (void)
++{
++  static unsigned char c;
++
++  c += 2;
++  return c;
++}
++
++static inline unsigned char
++outer (void)
++{
++  static unsigned char calls;
++
++  calls++;
++  return inner () + calls;
++}
++
++static unsigned char
++outer1 (void)
++{
++  return outer ();
++}
++
++static unsigned char
++outer2 (void)
++{
++  return outer ();
++}
++
++void
++testNested (void)
++{
++  ASSERT (outer1 () == 3);
++  ASSERT (inner () == 4);
++  ASSERT (outer2 () == 8);
++  ASSERT (outer () == 11);
++}
++
++#ifdef __SDCC
++/* An inline definition. SDCC does not emit code for it, and inlines each call. */
++inline unsigned char
++plain (void)
++{
++  static unsigned char p = 9;
++
++  return p++;
++}
++
++static unsigned char
++plain1 (void)
++{
++  return plain ();
++}
++
++static unsigned char
++plain2 (void)
++{
++  return plain ();
++}
++#endif
++
++void
++testInlineDefinition (void)
++{
++#ifdef __SDCC
++  ASSERT (plain1 () == 9);
++  ASSERT (plain2 () == 10);
++  ASSERT (plain1 () == 11);
++#endif
++}

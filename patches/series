@@ -99,3 +99,7 @@ local-0058.patch
 local-0057.patch
 local-0059.patch
 bugs-3917.patch
+local-0060.patch
+bugs-2987.patch
+bugs-3877.patch
+bugs-1900.patch

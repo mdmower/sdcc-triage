@@ -4,6 +4,7 @@ The source change is a few lines in one place, and its diff is in the entry. Whe
 
 | Ticket | Entry | Recommended action | Evidence | Patch |
 |---|---|---|---|---|
+| [bugs #2987](https://sourceforge.net/p/sdcc/bugs/2987/) | [Array minus integer gets the type of the array's element for a row, a struct member, or the target of a pointer to an array, with wrong code or an internal error](tickets/bugs/2987.md) | Apply the patch and close. | tested, r17322 | [bugs-2987.patch](patches/bugs-2987.patch) |
 | [bugs #2997](https://sourceforge.net/p/sdcc/bugs/2997/) | [The return value of an inline __critical function is lost for calls in a nested block](tickets/bugs/2997.md) | Apply the patch and close. | tested, r17322 | [bugs-2997.patch](patches/bugs-2997.patch) |
 | [bugs #3363](https://sourceforge.net/p/sdcc/bugs/3363/) | [mcs51: the test for _BitInt(33) variable arguments passes on trunk and is still disabled](tickets/bugs/3363.md) | Apply the patch, which enables the test again, and close. | tested, r17322 | [bugs-3363.patch](patches/bugs-3363.patch) |
 | [bugs #3395](https://sourceforge.net/p/sdcc/bugs/3395/) | [mcs51: gte/pr30185.c, which passes two structs by value, fails with --stack-auto](tickets/bugs/3395.md) | Apply the patch for bug #3885, then this patch, which enables the test again, and close. | tested, r17322 | [bugs-3395.patch](patches/bugs-3395.patch) |

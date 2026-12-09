@@ -1,4 +1,5 @@
 # name	commit	state	subject
+bugs-1900.patch	5ea5322881f0277f1d4d7fc59019253eda31ae25	series	[bugs #1900] Generate the external definition of an inline function at a later declaration
 bugs-2639.patch	158f295709b6e3036e0a7f250f1e8ef7b2c240b7	r17289	[bugs #2639] Do not convert an argument whose expression has an error
 bugs-2641.patch	51dbbc50ef05c2b67c3f15446ad0794e465d2410	series	[bugs #2641] Accept address constants with casts and offsets in static initializers
 bugs-2672.patch	c8ee34ab7e6f8ee5a712ce665cf276df27f1c7d6	series	[bugs #2672] mcs51 peephole: keep the last entries of a jump table
@@ -6,6 +7,7 @@ bugs-2691.patch	72018e77c6e249d0d1a29fdd12b0b3ba9d7c8510	series	[bugs #2691] The
 bugs-2893.patch	62396120cea30acedec9f6b966098a4297a4bb29	r17290	[bugs #2893] Warn about an empty translation unit only when it is empty
 bugs-2948.patch	5d4547457b645727bbee9bf35b050950b0450539	series	[bugs #2948] Initialize an anonymous struct or union through braces of its own
 bugs-2970.patch	e7bdf8554bdb16d18ba6d482acca5ce8d14faba6	r17311	[bugs #2970] sdas: open the .lst, .rel, and .sym files in binary mode again
+bugs-2987.patch	f6f86780916e5545f19886226bbda3a581eae35e	series	[bugs #2987] Keep the array type when an integer is subtracted from an array
 bugs-2997.patch	b8431e101593852a6f84e9cd719f4bdf8b326249	series	[bugs #2997] Keep the return value of an inlined __critical function
 bugs-3121.patch	93b4aa4b34f2a3b9f03edb3ef9f7d149c16ba081	series	[bugs #3121] Honor designators anywhere in the initializer list of an object initialized by code
 bugs-3153.patch	5eb72d3a9986c6c1092394a886ffd12ce493c941	series	[bugs #3153] sdld: accept the line symbols of --debug from more than one module
@@ -29,6 +31,7 @@ bugs-3843-2.patch	329ec733ff685860ee3ad8f186a062ae7f20f5ea	series	[bugs #3843] L
 bugs-3847.patch	6404af1ecefd0dc83d1d21b88110563986cc4f9b	series	[bugs #3847] Return the struct value of a call from the call's result object
 bugs-3849.patch	6b4731e3a4e26170e0bf88a24519ddf596a85620	series	[bugs #3849] Return a struct value that is not a variable through a temporary object
 bugs-3875.patch	d27cb2ab49734456a4b6efa31e6dde82d7bb2175	r17291	[bugs #3875] Re-enable the bug-3873 test for mcs51
+bugs-3877.patch	2363bd4428fb06d09fe1ad0cdb96561400e1c70b	series	[bugs #3877] Allocate a static object of an inline function once
 bugs-3885.patch	69687765555ae2c3807f732862c3128635d87a66	series	[bugs #3885] mcs51: keep the stack balanced when pushing a struct through a busy pointer register
 bugs-3903.patch	6202a7eb1857faab8fb99af36cb0dcffc4fe4938	r17292	[bugs #3903] mcs51: compare addresses of banked functions without an internal error
 bugs-3917.patch	60023b7fef927566cfcefe6ffca8a55c101586f4	series	[bugs #3917] Accept function type names such as int (int) as type names
@@ -109,3 +112,4 @@ local-0052.patch	45cbaa261f48ad047e9003a5e0f9dd5811ba9db8	series	[local #0052] u
 local-0057.patch	5b75b9d96314260294fae68f27340a5cb73e9e03	series	[local #0057] Remove unreachable iCodes from their operands' use and definition sets
 local-0058.patch	f16608e9c6a6a222345fb8f5a43c4b6870e565d8	series	[local #0058] Skip noPath blocks after an empty block in eBBSuccessors()
 local-0059.patch	b70bb44388d9adc93b5356a748ed28767fec623f	series	[local #0059] Clear the other operand's use when killiCode() keeps a volatile read
+local-0060.patch	c53313e71a835b2fae971256c04db8eb730c94ec	series	[local #0060] Do not read a pointer from the target of a pointer to an array
