@@ -1,0 +1,281 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Tue, 10 Nov 2026 08:19:27 -0800
+Subject: [PATCH] [bugs #3849] Return the struct value of a comma expression
+ from its right operand
+
+Functions did not return the struct or union value of a comma expression.
+An assignment and a call of an inline function are comma expressions too
+when iCode is generated, because rewriteStructAssignment() rewrites
+"a = b" to "memcpy (&a, &b, sizeof (a)), a" and expandInlineFuncs()
+rewrites the call to "{body}, retsym". The operand of the RETURN iCode
+was the address of the value, which the code generators cannot return
+from. For mcs51 the caller's object was not written, and for stm8 and z80
+the code generator stopped with an internal error.
+
+For such a return statement, ast2iCode() now evaluates the left operand
+and takes the right operand as the expression of the return statement.
+A variable is returned from its object. The other forms are handled by
+the code that trunk has for them. r17501 (bug #4250) copies the values of
+".", "->", "[]", and "*" to a temporary object, and r17410 (bug #3847)
+returns the result object of a call.
+
+Adds tests/bug-3849.c, which has each of these forms.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCicode.c                     |  17 +++
+ support/regression/tests/bug-3849.c | 216 ++++++++++++++++++++++++++++
+ 2 files changed, 233 insertions(+)
+ create mode 100644 support/regression/tests/bug-3849.c
+
+diff --git a/src/SDCCicode.c b/src/SDCCicode.c
+index 763751552..bd8f525c2 100644
+--- a/src/SDCCicode.c
++++ b/src/SDCCicode.c
+@@ -4749,6 +4749,23 @@ ast2iCode (ast * tree, int lvl)
+       return NULL;
+     }
+ 
++  /* The struct or union value of a comma expression is the value of its right operand.
++     Evaluate the left operand, and take the right operand as the expression of the return
++     statement, so that the checks below apply to it. expandInlineFuncs() and
++     rewriteStructAssignment() make comma expressions of calls of inline functions and of
++     struct assignments. */
++  if (tree->opval.op == RETURN && IS_AST_OP (tree->right) && tree->right->opval.op == ',' && IS_STRUCT (tree->right->ftype))
++    {
++      ast *comma = tree->right;
++
++      ast2iCode (comma->left, lvl + 1);
++      tree->right = comma->right;
++      ast2iCode (tree, lvl);
++      /* createFunction() deallocates the variables of the blocks in the left operand later */
++      tree->right = comma;
++      return NULL;
++    }
++
+   /* the struct or union value of a call is returned from the object that holds it */
+   if (tree->opval.op == RETURN && IS_AST_OP (tree->right) && tree->right->opval.op == CALL && IS_STRUCT (tree->right->ftype))
+     {
+diff --git a/support/regression/tests/bug-3849.c b/support/regression/tests/bug-3849.c
+new file mode 100644
+index 000000000..3b2fb0b52
+--- /dev/null
++++ b/support/regression/tests/bug-3849.c
+@@ -0,0 +1,216 @@
++/* bug-3849.c
++   A function could return a struct or union only from a variable. Returning
++   any other value, such as *p, a[i] or s.m, gave a segfault or an internal
++   error in the code generator (sm83, z80) or silently left the caller's
++   object unwritten (mcs51).
++ */
++
++#include <testfwk.h>
++
++#if !defined(__SDCC_hc08) && !defined(__SDCC_s08) && !defined(SDCC_MOS) // struct return not yet supported
++struct Test
++{
++  int f;
++};
++
++struct s
++{
++  unsigned char a;
++  int b;
++};
++
++struct w
++{
++  unsigned char c;
++  struct s m;
++};
++
++union u
++{
++  unsigned char a;
++  int b;
++};
++
++const struct s gs = {0x11, 0x1111};
++const struct s ga[3] = {{0x20, 0x2020}, {0x21, 0x2121}, {0x22, 0x2222}};
++const struct w gw = {0x33, {0x34, 0x3434}};
++unsigned char cnt;
++
++struct Test
++bitcast (int arg)
++{
++  return *((struct Test *)(&arg));
++}
++
++struct s
++deref (const struct s *p)
++{
++  return *p;
++}
++
++struct s
++element (unsigned char i)
++{
++  return ga[i];
++}
++
++struct s
++member (void)
++{
++  return gw.m;
++}
++
++struct s
++arrow (const struct w *p)
++{
++  return p->m;
++}
++
++struct s
++comma (void)
++{
++  return (cnt++, gs);
++}
++
++struct s
++assign (const struct s *p)
++{
++  struct s x;
++  return x = *p;
++}
++
++#if !(defined(__SDCC_mcs51) && defined(__SDCC_MODEL_SMALL) && !defined(__SDCC_STACK_AUTO)) // Lack of memory
++struct s
++commaderef (const struct s *p)
++{
++  return (cnt++, *p);
++}
++
++struct s
++commacall (const struct s *p)
++{
++  return (cnt++, deref (p));
++}
++
++struct s
++commacond (unsigned char c, const struct s *p)
++{
++  return (cnt++, c ? *p : gs);
++}
++#endif
++
++struct s
++many (unsigned char c, const struct s *p)
++{
++  if (c == 0)
++    return *p;
++  if (c == 1)
++    return ga[2];
++  if (c == 2)
++    return deref (&ga[0]);
++  return gw.m;
++}
++
++static inline struct s
++inl (unsigned char x)
++{
++  struct s r;
++  r.a = x;
++  r.b = 0x5600 + x;
++  return r;
++}
++
++struct s
++inlined (unsigned char x)
++{
++  return inl (x + 1);
++}
++
++union u
++derefu (union u *p)
++{
++  return *p;
++}
++#endif
++
++void
++testBug (void)
++{
++#if !defined(__SDCC_hc08) && !defined(__SDCC_s08) && !defined(SDCC_MOS) // struct return not yet supported
++  static const unsigned char expect[4] = {0x11, 0x22, 0x20, 0x34};
++  struct Test t;
++  struct s r;
++  union u v;
++  unsigned char c;
++
++  t.f = 0;
++  t = bitcast (0x1357);
++  ASSERT (t.f == 0x1357);
++
++  r = deref (&gs);
++  ASSERT (r.a == 0x11);
++  ASSERT (r.b == 0x1111);
++
++  r = element (1);
++  ASSERT (r.a == 0x21);
++  ASSERT (r.b == 0x2121);
++
++  r = member ();
++  ASSERT (r.a == 0x34);
++  ASSERT (r.b == 0x3434);
++
++  r = arrow (&gw);
++  ASSERT (r.a == 0x34);
++  ASSERT (r.b == 0x3434);
++
++  r = comma ();
++  ASSERT (r.a == 0x11);
++  ASSERT (r.b == 0x1111);
++  ASSERT (cnt == 1);
++
++  r = assign (&ga[1]);
++  ASSERT (r.a == 0x21);
++  ASSERT (r.b == 0x2121);
++
++#if !(defined(__SDCC_mcs51) && defined(__SDCC_MODEL_SMALL) && !defined(__SDCC_STACK_AUTO)) // Lack of memory
++  /* the right operand of the comma operator is not a variable */
++  r = commaderef (&ga[2]);
++  ASSERT (r.a == 0x22);
++  ASSERT (r.b == 0x2222);
++
++  r = commacall (&ga[0]);
++  ASSERT (r.a == 0x20);
++  ASSERT (r.b == 0x2020);
++
++  r = commacond (1, &ga[1]);
++  ASSERT (r.a == 0x21);
++  ASSERT (r.b == 0x2121);
++  r = commacond (0, &ga[1]);
++  ASSERT (r.a == 0x11);
++  ASSERT (r.b == 0x1111);
++  ASSERT (cnt == 5);
++#endif
++
++  for (c = 0; c < 4; c++)
++    {
++      r = many (c, &gs);
++      ASSERT (r.a == expect[c]);
++      ASSERT (r.b == expect[c] * 0x101);
++    }
++
++  /* the returned object is the one the argument points to */
++  r.a = 0x45;
++  r.b = 0x4545;
++  r = deref (&r);
++  ASSERT (r.a == 0x45);
++  ASSERT (r.b == 0x4545);
++
++  r = inlined (0x70);
++  ASSERT (r.a == 0x71);
++  ASSERT (r.b == 0x5671);
++
++  v.b = 0x1234;
++  v = derefu (&v);
++  ASSERT (v.b == 0x1234);
++#endif
++}

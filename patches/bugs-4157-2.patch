@@ -22,10 +22,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bug-4157.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 5fb93281f..56c358b29 100644
+index 2175e4e2c..13d8ae23f 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -6917,7 +6917,9 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -7051,7 +7051,9 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
            checkNullToNonoptional (currFunc->type->next, tree->right);
            typecompat = compareType (currFunc->type->next, RTYPE (tree), false);
  

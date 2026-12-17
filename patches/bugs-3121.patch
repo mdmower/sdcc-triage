@@ -19,17 +19,26 @@ initializer. Initializers for a part of an object that an expression
 initialized as a whole are applied afterwards as stores to that part
 only (createIvalPart).
 
+The reordered list does not have an initializer behind the last member,
+so createIvalStruct() cannot diagnose it. reorderIlistFull() gives
+warning 147 for such an initializer when the list is for
+createIvalStruct().
+
+Adds tests/bug-3121.c to the regression tests and to the valdiag tests.
+
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCast.c                       | 149 +++++++++++++++-----
- src/SDCCval.c                       |  53 ++++++-
+ src/SDCCval.c                       |  64 ++++++++-
  src/SDCCval.h                       |   1 +
  support/regression/tests/bug-3121.c | 210 ++++++++++++++++++++++++++++
- 4 files changed, 375 insertions(+), 38 deletions(-)
+ support/valdiag/tests/bug-3121.c    |  69 +++++++++
+ 5 files changed, 454 insertions(+), 39 deletions(-)
  create mode 100644 support/regression/tests/bug-3121.c
+ create mode 100644 support/valdiag/tests/bug-3121.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index e1e0acde0..3bda68dc8 100644
+index b671f2596..2175e4e2c 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
 @@ -1287,6 +1287,87 @@ findStructField (symbol *fields, symbol *target)
@@ -119,8 +128,8 @@ index e1e0acde0..3bda68dc8 100644
 +
  static int aggregateIsAutoVar = 0;
  
- /*-----------------------------------------------------------------*/
-@@ -1302,7 +1383,8 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
+ /*-------------------------------------------------------------------*/
+@@ -1332,7 +1413,8 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
    if (ilist && ilist->type != INIT_DEEP)
      return createIvalType (sym, type, ilist);
  
@@ -128,9 +137,9 @@ index e1e0acde0..3bda68dc8 100644
 +  initList *parts = NULL;
 +  initList *iloop = ilist ? designatedIlist (type, ilist, &parts) : NULL;
  
-   set *initialized_fields = newSet ();
- 
-@@ -1509,6 +1591,9 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
+   /* In struct { struct { int x; }; int y; } s = { .y = 1 }, the
+      omitted member is the anonymous struct. Recurse into it to zero x
+@@ -1589,6 +1671,9 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
      }
  
  release:
@@ -140,7 +149,7 @@ index e1e0acde0..3bda68dc8 100644
    deleteSet (&initialized_fields);
  
    return rast;
-@@ -1521,7 +1606,7 @@ static ast *
+@@ -1601,7 +1686,7 @@ static ast *
  createIvalArray (ast * sym, sym_link * type, initList * ilist, ast * rootValue)
  {
    ast *rast = NULL;
@@ -149,7 +158,7 @@ index e1e0acde0..3bda68dc8 100644
    int lcnt = 0, size = 0, idx = 0;
    literalList *literalL;
    sym_link *etype = getSpec (type);
-@@ -1582,33 +1667,23 @@ createIvalArray (ast * sym, sym_link * type, initList * ilist, ast * rootValue)
+@@ -1663,33 +1748,23 @@ createIvalArray (ast * sym, sym_link * type, initList * ilist, ast * rootValue)
      }
    else
      {
@@ -195,7 +204,7 @@ index e1e0acde0..3bda68dc8 100644
              }
  
            if (iloop && iloop->designation)
-@@ -1619,12 +1694,6 @@ createIvalArray (ast * sym, sym_link * type, initList * ilist, ast * rootValue)
+@@ -1700,12 +1775,6 @@ createIvalArray (ast * sym, sym_link * type, initList * ilist, ast * rootValue)
                  }
                else
                  {
@@ -208,7 +217,7 @@ index e1e0acde0..3bda68dc8 100644
                    idx = iloop->designation->designator.elemno;
                    if (iloop->designation->next)
                      {
-@@ -1647,17 +1716,29 @@ createIvalArray (ast * sym, sym_link * type, initList * ilist, ast * rootValue)
+@@ -1742,17 +1811,29 @@ createIvalArray (ast * sym, sym_link * type, initList * ilist, ast * rootValue)
                break;
              }
  
@@ -243,10 +252,10 @@ index e1e0acde0..3bda68dc8 100644
  
    /* if we have not been given a size  */
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index 349228922..bd5c61ae8 100644
+index 4052a59d0..97ab1ae2a 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
-@@ -587,10 +587,14 @@ nextInitSlot (sym_link * type, int slot)
+@@ -1050,12 +1050,17 @@ nextInitSlot (sym_link * type, int slot)
  /*   union through one alternative and walks past the members       */
  /*   promoted out of the others, the way printIvalStruct() does, so */
  /*   that they consume no initializer of their own.                 */
@@ -262,8 +271,11 @@ index 349228922..bd5c61ae8 100644
 +  initList *iloop, *nlist, **nlistArray, **partArray = NULL;
    symbol *sflds;
    int size=0, idx;
++  int last = 0;                 /* the slot of the initializer ahead of iloop */
  
-@@ -641,6 +645,8 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
+   if (!IS_AGGREGATE (type) || (ilist && ilist->designatorsChecked == INITIALISER_RESOLVED))
+     return ilist;
+@@ -1103,6 +1108,8 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
          }
      }
    nlistArray = Safe_calloc ( size, sizeof(initList *) );
@@ -272,10 +284,11 @@ index 349228922..bd5c61ae8 100644
  
    /* pull together all the initializers into an ordered list */
    iloop = ilist ? ilist->init.deep : NULL;
-@@ -675,6 +681,24 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
+@@ -1137,6 +1144,25 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
              {
                if (idx >= size)
                  continue;
++              last = idx;
 +              if (partArray && nlistArray[idx] && nlistArray[idx]->type == INIT_NODE)
 +                {
 +                  /* The expression stays the initializer of the object;
@@ -297,7 +310,19 @@ index 349228922..bd5c61ae8 100644
                if (nlistArray[idx] == NULL)
                  nlistArray[idx] = newiList(INIT_DEEP, NULL);
                moveNestedInit(nlistArray[idx], iloop);
-@@ -690,9 +714,19 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
+@@ -1148,13 +1174,30 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
+       if (iloop->type != INIT_HOLE)
+         {
+           if (idx >= size)
+-            continue;
++            {
++              /* createIvalStruct() does not get this one to diagnose it */
++              if (partArray && size && IS_STRUCT (type))
++                werrorfl (iloop->filename, iloop->lineno, W_EXCESS_INITIALIZERS, "struct",
++                          findStructFieldAt (type, last)->name);
++              continue;
++            }
++          last = idx;
            if (nlistArray[idx] != NULL)
              werrorfl (iloop->filename, iloop->lineno, W_DUPLICATE_INIT, idx);
            nlistArray[idx] = iloop;
@@ -317,7 +342,7 @@ index 349228922..bd5c61ae8 100644
    /* create new list from nlistArray/size */
    nlist = NULL;
    sflds = IS_STRUCT (type) ? SPEC_STRUCT (type)->fields : NULL;
-@@ -746,7 +780,7 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
+@@ -1208,7 +1251,7 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
  /*------------------------------------------------------------------*/
  initList *reorderIlist (sym_link * type, initList * ilist)
  {
@@ -326,7 +351,7 @@ index 349228922..bd5c61ae8 100644
  }
  
  /*------------------------------------------------------------------*/
-@@ -758,7 +792,18 @@ initList *reorderIlist (sym_link * type, initList * ilist)
+@@ -1220,7 +1263,18 @@ initList *reorderIlist (sym_link * type, initList * ilist)
  /*------------------------------------------------------------------*/
  initList *reorderIlistIval (sym_link * type, initList * ilist)
  {
@@ -347,10 +372,10 @@ index 349228922..bd5c61ae8 100644
  
  /*------------------------------------------------------------------*/
 diff --git a/src/SDCCval.h b/src/SDCCval.h
-index 7ca202eed..5f6c5032c 100644
+index 9cdb9b42d..cd5b2c17a 100644
 --- a/src/SDCCval.h
 +++ b/src/SDCCval.h
-@@ -168,6 +168,7 @@ designation *revDesignation (designation *);
+@@ -179,6 +179,7 @@ designation *revDesignation (designation *);
  designation *copyDesignation (designation *);
  initList *reorderIlist (sym_link *, initList *);
  initList *reorderIlistIval (sym_link *, initList *);
@@ -574,3 +599,78 @@ index 000000000..67f187255
 +	ASSERT (cb.a == 0);
 +	ASSERT (cb.c == 42);
 +}
+diff --git a/support/valdiag/tests/bug-3121.c b/support/valdiag/tests/bug-3121.c
+new file mode 100644
+index 000000000..2cd179d41
+--- /dev/null
++++ b/support/valdiag/tests/bug-3121.c
+@@ -0,0 +1,69 @@
++/* bug-3121.c
++
++   An initializer behind the last member of a struct is in excess. The
++   compiler gives a warning for it when code initializes the struct, with
++   designators anywhere in the list and without designators.
++ */
++
++struct s
++{
++  unsigned char a, b, c;
++};
++
++struct in
++{
++  unsigned char x, y;
++};
++
++struct t
++{
++  unsigned char p;
++  struct in n;
++  unsigned char q;
++};
++
++/* a designator behind an initializer without one, and more initializers
++   than members */
++#ifdef TEST1
++void f (void)
++{
++  struct s v = {1, .c = 3, 4, 5}; /* WARNING */
++  (void) v;
++}
++#endif
++
++/* the same with as many initializers as members */
++#ifdef TEST2
++void f (void)
++{
++  struct s v = {1, .c = 3, 4}; /* WARNING */
++  (void) v;
++}
++#endif
++
++/* a designator for a member of a member */
++#ifdef TEST3
++void f (void)
++{
++  struct t v = {1, .n.y = 3, 4, 5}; /* WARNING */
++  (void) v;
++}
++#endif
++
++/* designators ahead of the initializers without one */
++#ifdef TEST4
++void f (void)
++{
++  struct s v = {.b = 2, 3, 4}; /* WARNING */
++  (void) v;
++}
++#endif
++
++/* no designator */
++#ifdef TEST5
++void f (void)
++{
++  struct s v = {1, 2, 3, 4}; /* WARNING */
++  (void) v;
++}
++#endif

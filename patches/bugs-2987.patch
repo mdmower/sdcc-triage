@@ -43,10 +43,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bug-2987.c
 
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index 774adbccd..d10494f58 100644
+index 772e2fe4a..9ef3c6721 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
-@@ -2483,7 +2483,7 @@ geniCodeSubtract (operand * left, operand * right, RESULT_TYPE resultType)
+@@ -2491,7 +2491,7 @@ geniCodeSubtract (operand * left, operand * right, RESULT_TYPE resultType)
        if (IS_LITERAL (letype) && IS_LITERAL (retype) && left->isLiteral && right->isLiteral)
          return operandFromValue (valMinus (OP_VALUE (left), OP_VALUE (right), true), false);
  

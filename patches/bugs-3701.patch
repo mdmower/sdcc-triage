@@ -65,10 +65,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/bug-3701.c
 
 diff --git a/src/SDCC.y b/src/SDCC.y
-index 62c9d4e82..5ababd9de 100644
+index b5c9f17fb..ce6730ae6 100644
 --- a/src/SDCC.y
 +++ b/src/SDCC.y
-@@ -3172,6 +3172,9 @@ declaration_list
+@@ -3192,6 +3192,9 @@ declaration_list
           werror (E_VLA_OBJECT);
         else*/
           addSymChain(&$1);
@@ -78,7 +78,7 @@ index 62c9d4e82..5ababd9de 100644
       }
  
     | declaration_list declaration
-@@ -3181,9 +3184,12 @@ declaration_list
+@@ -3201,9 +3204,12 @@ declaration_list
         /* if this is a typedef */
         if ($2 && IS_TYPEDEF($2->etype)) {
           allocVariables ($2);
@@ -91,7 +91,7 @@ index 62c9d4e82..5ababd9de 100644
           /* get to the end of the previous decl */
           if ( $1 ) {
             $$ = sym = $1;
-@@ -3197,8 +3203,8 @@ declaration_list
+@@ -3217,8 +3223,8 @@ declaration_list
         ignoreTypedefType = 0;/*printf("2 %s %d %d\n", $1->name, IS_ARRAY ($1->type), DCL_ARRAY_VLA ($1->type));
         if (IS_ARRAY ($2->type) && DCL_ARRAY_VLA ($2->type))
           werror (E_VLA_OBJECT);
@@ -103,10 +103,10 @@ index 62c9d4e82..5ababd9de 100644
     ;
  
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index 34ba1a445..4b2bc9443 100644
+index 59eab16d2..07183a1f9 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -1594,7 +1594,7 @@ addSymChain (symbol **symHead)
+@@ -1635,7 +1635,7 @@ addSymChain (symbol **symHead)
          {
            symbol *csym;
            bool declaration_with_no_linkage_visible =
@@ -115,7 +115,7 @@ index 34ba1a445..4b2bc9443 100644
  
            long saveLevel = sym->level;
            sym->level = 0;
-@@ -1629,8 +1629,9 @@ addSymChain (symbol **symHead)
+@@ -1670,8 +1670,9 @@ addSymChain (symbol **symHead)
          {
            /* if not formal parameter and not in file scope
               then show symbol redefined error
@@ -127,7 +127,7 @@ index 34ba1a445..4b2bc9443 100644
              error = 1;
            else
              {
-@@ -1717,6 +1718,17 @@ addSymChain (symbol **symHead)
+@@ -1758,6 +1759,17 @@ addSymChain (symbol **symHead)
                continue;
              }
  

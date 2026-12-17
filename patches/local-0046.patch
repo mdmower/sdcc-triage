@@ -34,10 +34,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/conditional-promotion.c
 
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index 58c647e02..9829db947 100644
+index 85ab85b7d..4fc13c6d1 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -2864,7 +2864,9 @@ computeTypeOr (sym_link *etype1, sym_link *etype2, sym_link *reType)
+@@ -2890,7 +2890,9 @@ computeTypeOr (sym_link *etype1, sym_link *etype2, sym_link *reType)
      {
        if (IS_LITERAL (etype1) && floatFromVal (valFromType (etype1)) >= 0)
          {

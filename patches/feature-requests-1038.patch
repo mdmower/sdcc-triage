@@ -62,10 +62,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/feature-request-1038.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index b32e3314b..a4db4e2e6 100644
+index 6a18f057a..45233aba9 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -7550,7 +7550,9 @@ createCase (ast * swStat, ast * caseVal, ast * stmnt)
+@@ -7619,7 +7619,9 @@ createCase (ast * swStat, ast * caseVal, ast * stmnt)
          {
            pval->next = caseVal->opval.val;
          }
@@ -76,7 +76,7 @@ index b32e3314b..a4db4e2e6 100644
          {
            werrorfl (caseVal->filename, caseVal->lineno, E_DUPLICATE_LABEL, "case");
            return NULL;
-@@ -7588,8 +7590,8 @@ createCase (ast * swStat, ast * caseVal, ast * stmnt)
+@@ -7657,8 +7659,8 @@ createCase (ast * swStat, ast * caseVal, ast * stmnt)
  ast *
  createCaseRange (ast * swStat, ast * caseValLow, ast * caseValHigh, ast * stmnt)
  {
@@ -87,7 +87,7 @@ index b32e3314b..a4db4e2e6 100644
  
    caseValLow = decorateType (resolveSymbols (caseValLow), RESULT_TYPE_NONE, true);
    caseValHigh = decorateType (resolveSymbols (caseValHigh), RESULT_TYPE_NONE, true);
-@@ -7625,13 +7627,25 @@ createCaseRange (ast * swStat, ast * caseValLow, ast * caseValHigh, ast * stmnt)
+@@ -7694,13 +7696,25 @@ createCaseRange (ast * swStat, ast * caseValLow, ast * caseValHigh, ast * stmnt)
        return NULL;
      }
  
@@ -117,7 +117,7 @@ index b32e3314b..a4db4e2e6 100644
    return rexpr;
  }
  
-@@ -9598,11 +9612,18 @@ ast_print (ast * tree, FILE * outfile, int indent)
+@@ -9673,11 +9687,18 @@ ast_print (ast * tree, FILE * outfile, int indent)
          ast_print (tree->left, outfile, 0);
          for (val = tree->values.switchVals.swVals; val; val = val->next)
            {
@@ -140,7 +140,7 @@ index b32e3314b..a4db4e2e6 100644
          ast_print (tree->right, outfile, indent);
        }
 diff --git a/src/SDCCast.h b/src/SDCCast.h
-index d247c249e..b07688a7a 100644
+index a0e81f347..ffd29e12b 100644
 --- a/src/SDCCast.h
 +++ b/src/SDCCast.h
 @@ -83,7 +83,9 @@ typedef struct ast
@@ -155,11 +155,11 @@ index d247c249e..b07688a7a 100644
        int swNum;                /* switch number            */
        char *swSuffix;
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index f8fe615dc..db062ff3e 100644
+index a83780553..685b01663 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
-@@ -4285,7 +4285,7 @@ geniCodeJumpTable (operand * cond, value * caseVals, ast * tree)
-   int i, t;
+@@ -4295,7 +4295,7 @@ geniCodeJumpTable (operand * cond, value * caseVals, ast * tree)
+   long long min, max, cnt = 1;
    value *vch, *maxVal;
    iCode *ic;
 -  symbol *falseLabel;
@@ -167,16 +167,16 @@ index f8fe615dc..db062ff3e 100644
    set *labels = NULL;
    sym_link *cetype = getSpec (operandType (cond));
    int sizeofMinCost, sizeofZeroMinCost, sizeofMaxCost;
-@@ -4302,6 +4302,8 @@ geniCodeJumpTable (operand * cond, value * caseVals, ast * tree)
+@@ -4312,6 +4312,8 @@ geniCodeJumpTable (operand * cond, value * caseVals, ast * tree)
    /* If not all integer numbers are present the algorithm */
    /* inserts jumps to the default label for the missing numbers */
    /* and decides later whether it is worth it */
 +  /* A case range has two values in the list, so that it counts */
 +  /* as the two comparisons that it takes without a jump table. */
-   min = (int) ulFromVal (vch = caseVals);
+   min = (long) ullFromVal (vch = caseVals);
  
    while (vch->next)
-@@ -4372,8 +4374,17 @@ geniCodeJumpTable (operand * cond, value * caseVals, ast * tree)
+@@ -4384,8 +4386,17 @@ geniCodeJumpTable (operand * cond, value * caseVals, ast * tree)
  
    // The match & jump sequence results in the instruction sequence being executed depending far more on the condition value,
    // and thus introduces worse timing and energy side channels, and they get worse the more cases there are.
@@ -196,9 +196,9 @@ index f8fe615dc..db062ff3e 100644
  
    /* If the size cost of the jump table is uneconomical then exit */
    if (sizeofMatchJump < sizeofJumpTable)
-@@ -4407,9 +4418,17 @@ geniCodeJumpTable (operand * cond, value * caseVals, ast * tree)
+@@ -4419,9 +4430,17 @@ geniCodeJumpTable (operand * cond, value * caseVals, ast * tree)
            /* Explicit case: make a new label for it. */
-           dbuf_printf (&dbuf, "_case_%d_%d%s", tree->values.switchVals.swNum, i,
+           dbuf_printf (&dbuf, "_case_%d_%lld%s", tree->values.switchVals.swNum, i,
                         tree->values.switchVals.swSuffix ? tree->values.switchVals.swSuffix : "");
 -          addSet (&labels, newiTempLabel (dbuf_c_str (&dbuf)));
 +          caseLabel = newiTempLabel (dbuf_c_str (&dbuf));
@@ -208,14 +208,14 @@ index f8fe615dc..db062ff3e 100644
 +          /* A case range: the same label for its other values. */
 +          if (vch && vch->caseRangeEnd)
 +            {
-+              for (t = (int) ulFromVal (vch); i < t; i++)
++              for (t = (long) ullFromVal (vch); i < t; i++)
 +                addSet (&labels, caseLabel);
 +              vch = vch->next;
 +            }
            if (vch)
-             t = (int) ulFromVal (vch);
+             t = (long) ullFromVal (vch);
          }
-@@ -4463,6 +4482,40 @@ geniCodeJumpTable (operand * cond, value * caseVals, ast * tree)
+@@ -4475,6 +4494,40 @@ geniCodeJumpTable (operand * cond, value * caseVals, ast * tree)
    return 1;
  }
  
@@ -256,7 +256,7 @@ index f8fe615dc..db062ff3e 100644
  /*-----------------------------------------------------------------*/
  /* geniCodeSwitch - changes a switch to a if statement             */
  /*-----------------------------------------------------------------*/
-@@ -4474,18 +4527,25 @@ geniCodeSwitch (ast * tree, int lvl)
+@@ -4486,18 +4539,25 @@ geniCodeSwitch (ast * tree, int lvl)
    value *caseVals = tree->values.switchVals.swVals;
    symbol *trueLabel, *falseLabel;
    struct dbuf_s dbuf;
@@ -285,7 +285,7 @@ index f8fe615dc..db062ff3e 100644
              {
                struct dbuf_s dbuf;
  
-@@ -4525,16 +4585,34 @@ geniCodeSwitch (ast * tree, int lvl)
+@@ -4537,16 +4597,34 @@ geniCodeSwitch (ast * tree, int lvl)
    /* for the cases defined do */
    while (caseVals)
      {
@@ -325,10 +325,10 @@ index f8fe615dc..db062ff3e 100644
      }
  
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index 61e7d0d98..ff5d86ae4 100644
+index 17d45f4bb..943b5715d 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
-@@ -2162,6 +2162,7 @@ copyValue (value * src)
+@@ -2448,6 +2448,7 @@ copyValue (value * src)
    strncpyz (dest->name, src->name, SDCC_NAME_MAX);
    dest->type = (src->type ? copyLinkChain (src->type) : NULL);
    dest->etype = (src->type ? getSpec (dest->type) : NULL);
@@ -337,7 +337,7 @@ index 61e7d0d98..ff5d86ae4 100644
    return dest;
  }
 diff --git a/src/SDCCval.h b/src/SDCCval.h
-index c9094fda1..069238759 100644
+index cd5b2c17a..8d94dda78 100644
 --- a/src/SDCCval.h
 +++ b/src/SDCCval.h
 @@ -35,6 +35,8 @@ typedef struct value

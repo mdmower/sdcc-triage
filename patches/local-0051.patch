@@ -50,10 +50,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/interrupt-registers.c.in
 
 diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
-index 20b7ff4b0..4cfd63f70 100644
+index 4f26a8795..d5f9de71c 100644
 --- a/src/mcs51/gen.c
 +++ b/src/mcs51/gen.c
-@@ -3615,7 +3615,7 @@ static void
+@@ -3638,7 +3638,7 @@ static void
  saveRBank (int bank, bool r0free, int newBank, bool pushBits, bool pushDpl, bool pushDph, bool pushB)
  {
    int i;
@@ -62,7 +62,7 @@ index 20b7ff4b0..4cfd63f70 100644
    reg_info *r = NULL;
  
    if (count == 0)
-@@ -3661,7 +3661,7 @@ saveRBank (int bank, bool r0free, int newBank, bool pushBits, bool pushDpl, bool
+@@ -3684,7 +3684,7 @@ saveRBank (int bank, bool r0free, int newBank, bool pushBits, bool pushDpl, bool
          {
            for (i = 0; i < 8; i++)
              {
@@ -71,7 +71,7 @@ index 20b7ff4b0..4cfd63f70 100644
                  emitpop ("acc");
                else
                  emitcode ("mov", "a,(rbank%d+%d)", bank, regs8051[i].offset);
-@@ -3796,7 +3796,7 @@ unsaveRBank (int bank, bool r0free, bool popPsw, bool popBits, bool popDpl, bool
+@@ -3819,7 +3819,7 @@ unsaveRBank (int bank, bool r0free, bool popPsw, bool popBits, bool popDpl, bool
              {
                emitcode ("dec", "%s", r->name);
                emitcode ("movx", "a,@%s", r->name);
@@ -80,7 +80,7 @@ index 20b7ff4b0..4cfd63f70 100644
                  emitcode ("mov", "(rbank%d+%d),a", bank, regs8051[i].offset);
                else
                  emitpush ("acc");
-@@ -3808,11 +3808,13 @@ unsaveRBank (int bank, bool r0free, bool popPsw, bool popBits, bool popDpl, bool
+@@ -3831,11 +3831,13 @@ unsaveRBank (int bank, bool r0free, bool popPsw, bool popBits, bool popDpl, bool
          {
            emitcode ("dec", "%s", r->name);
            emitcode ("movx", "a,@%s", r->name);

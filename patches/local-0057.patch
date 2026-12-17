@@ -80,10 +80,10 @@ index 506f4c6ff..ab4eb50de 100644
              }
          }
 diff --git a/src/SDCClabel.c b/src/SDCClabel.c
-index 924f9ccda..52831f773 100644
+index aafd743dd..d3aa7f3da 100644
 --- a/src/SDCClabel.c
 +++ b/src/SDCClabel.c
-@@ -558,7 +558,7 @@ labelUnreach (iCode *ic)
+@@ -561,7 +561,7 @@ labelUnreach (iCode *ic)
                    if (POINTER_SET (tic))
                      {
                        if (IS_SYMOP (IC_RESULT (tic)) && OP_USES (IC_RESULT (tic)))

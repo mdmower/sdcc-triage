@@ -27,10 +27,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bug-3971.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 3981624d5..1c5744a71 100644
+index 0fe5b92aa..117d3a942 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -2282,7 +2282,7 @@ constExprValue (ast * cexpr, int check)
+@@ -2391,7 +2391,7 @@ constExprValue (ast * cexpr, int check)
      {
        /* then check if this is a literal array
           in code segment */
@@ -40,7 +40,7 @@ index 3981624d5..1c5744a71 100644
            value *val = valFromType (cexpr->ftype);
            SPEC_SCLS (val->etype) = S_LITERAL;
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index 1a1f8d752..15609fdce 100644
+index 4a4acb876..14ff5909e 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
 @@ -574,7 +574,11 @@ initPointer (initList *ilist, sym_link *toType, int showError)
@@ -56,7 +56,7 @@ index 1a1f8d752..15609fdce 100644
      }
  
    /* (char *)(expr1) */
-@@ -1649,10 +1653,16 @@ printIvalCharPtr (symbol *sym, sym_link *type, value *val, struct dbuf_s *oBuf)
+@@ -1657,10 +1661,16 @@ printIvalCharPtr (symbol *sym, sym_link *type, value *val, struct dbuf_s *oBuf)
    int size = 0;
    char *p;
  

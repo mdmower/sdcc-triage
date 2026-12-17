@@ -31,10 +31,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/funptr-array-address.c
 
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index 27aac00f6..d5ed91fd5 100644
+index 5ab3a57f3..4d683da4a 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
-@@ -3082,6 +3082,11 @@ geniCodeAddressOf (operand *op)
+@@ -3093,6 +3093,11 @@ geniCodeAddressOf (operand *op)
  /*  return op; */
  /*     } */
  

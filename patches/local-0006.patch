@@ -69,7 +69,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/jump-range.c
 
 diff --git a/src/mcs51/main.c b/src/mcs51/main.c
-index 6ff9cbe47..bd668edac 100644
+index b8173bccd..238d52e47 100644
 --- a/src/mcs51/main.c
 +++ b/src/mcs51/main.c
 @@ -560,7 +560,10 @@ instructionSize(char *inst, char *op1, char *op2)
@@ -85,10 +85,10 @@ index 6ff9cbe47..bd668edac 100644
    if (ISINST ("rrc")) return 1;
    if (ISINST ("rl")) return 1;
 diff --git a/src/mcs51/peeph.def b/src/mcs51/peeph.def
-index b489c7a16..ab919048e 100644
+index 0d1231f4e..d94dd9834 100644
 --- a/src/mcs51/peeph.def
 +++ b/src/mcs51/peeph.def
-@@ -4276,6 +4276,8 @@ replace restart {
+@@ -4266,6 +4266,8 @@ replace restart {
  	; peephole 257.b jumped to %6 directly instead of via %5.
  } if label5IsUncondJumpTo6(), labelInRange(%6), notSame(%5 %6), labelRefCountChange(%5 -1), labelRefCountChange(%6 +1)
  

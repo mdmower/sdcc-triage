@@ -51,10 +51,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/zero-initializer.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 60bcba80a..6f3726ea1 100644
+index b64f8677b..459e9b283 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -2117,6 +2117,34 @@ initAggregates (symbol *sym, initList *ival, ast *wid)
+@@ -2098,6 +2098,34 @@ initAggregates (symbol *sym, initList *ival, ast *wid)
    return createIval (newAst, sym->type, ival, wid, newAst, 1);
  }
  
@@ -89,7 +89,7 @@ index 60bcba80a..6f3726ea1 100644
  /*-----------------------------------------------------------------*/
  /* gatherAutoInit - creates assignment expressions for initial     */
  /*                  values. BLOCK is the block AUTOCHAIN belongs   */
-@@ -2200,6 +2228,9 @@ gatherAutoInit (symbol * autoChain, ast * block, int *stack)
+@@ -2180,6 +2208,9 @@ gatherAutoInit (symbol * autoChain, ast * block, int *stack)
            setAstFileLine (work, sym->fileDef, sym->lineDef);
  
            sym->ival = NULL;
@@ -100,7 +100,7 @@ index 60bcba80a..6f3726ea1 100644
              staticAutos = newNode (NULLOP, staticAutos, work);
            else
 diff --git a/src/SDCCast.h b/src/SDCCast.h
-index e52846f39..d5a90ece6 100644
+index 8b91d3bda..63d8c6015 100644
 --- a/src/SDCCast.h
 +++ b/src/SDCCast.h
 @@ -248,6 +248,7 @@ symbol *funcOfType (const char *name, sym_link *rtype, sym_link *argtype, int nA
@@ -112,7 +112,7 @@ index e52846f39..d5a90ece6 100644
  bool hasSEFcalls (ast *);
  void addSymToBlock (symbol *, ast *);
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index ab7842f14..072d79b42 100644
+index 315f400bb..12b42e84d 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
 @@ -175,6 +175,7 @@ emitRegularMap (memmap *map, bool addPublics, bool arFlag)
@@ -185,7 +185,7 @@ index ab7842f14..072d79b42 100644
  
        sym->ival = NULL;
 diff --git a/src/SDCCmem.c b/src/SDCCmem.c
-index a4ee24d5a..eb5a0805e 100644
+index b5d30f44f..4aea48b32 100644
 --- a/src/SDCCmem.c
 +++ b/src/SDCCmem.c
 @@ -515,6 +515,33 @@ defaultOClass (symbol *sym)

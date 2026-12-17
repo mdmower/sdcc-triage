@@ -75,7 +75,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/block-extern.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index c17efe935..511d0f691 100644
+index 6f0a046f8..331cf93e1 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
 @@ -709,7 +709,22 @@ resolveSymbols (ast *tree)
@@ -103,7 +103,7 @@ index c17efe935..511d0f691 100644
        /* if found in the symbol table & they are not the same */
        if (csym && tree->opval.val->sym != csym)
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index ac43e7331..1b5a98e13 100644
+index 8b7362d25..160a0afbe 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
 @@ -336,6 +336,33 @@ findSymWithBlock (bucket ** stab, symbol * sym, int block, long level)
@@ -140,7 +140,7 @@ index ac43e7331..1b5a98e13 100644
  /*------------------------------------------------------------------*/
  /* newSymbol () - returns a new pointer to a symbol                 */
  /*------------------------------------------------------------------*/
-@@ -1611,7 +1638,19 @@ addSymChain (symbol **symHead)
+@@ -1652,7 +1679,19 @@ addSymChain (symbol **symHead)
                werrorfl (csym->fileDef, csym->lineDef, E_PREVIOUS_DEF);
              }
            else // No previous declaration at file-scope.
@@ -162,10 +162,10 @@ index ac43e7331..1b5a98e13 100644
          }
        else if (!sym->level) // File-scope object. Check if it was declared at block scope before.
 diff --git a/src/SDCCsymt.h b/src/SDCCsymt.h
-index e3a2f6be5..36892db90 100644
+index 005f101c7..c9ae41386 100644
 --- a/src/SDCCsymt.h
 +++ b/src/SDCCsymt.h
-@@ -648,6 +648,8 @@ extern sym_link *validateLink (sym_link * l,
+@@ -643,6 +643,8 @@ extern sym_link *validateLink (sym_link * l,
  
  /* symbol check macros */
  #define IS_AUTO(x)       (x->level && !IS_STATIC(x->etype) && !IS_EXTERN(x->etype))
@@ -174,7 +174,7 @@ index e3a2f6be5..36892db90 100644
  
  /* forward declaration for the global vars */
  extern bucket *SymbolTab[];
-@@ -793,6 +795,7 @@ void deleteSym (bucket **, void *sym, const char *sname);
+@@ -789,6 +791,7 @@ void deleteSym (bucket **, void *sym, const char *sname);
  void *findSym (bucket **, void *sym, const char *sname);
  void *findSymWithLevel (bucket **, struct symbol *sym);
  void *findSymWithBlock (bucket **, struct symbol *sym, int, long);

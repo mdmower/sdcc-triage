@@ -26,7 +26,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  2 files changed, 38 insertions(+), 2 deletions(-)
 
 diff --git a/src/mcs51/ralloc.c b/src/mcs51/ralloc.c
-index 6ea622eee..0c69973b7 100644
+index 25fd3eda2..3e32503f0 100644
 --- a/src/mcs51/ralloc.c
 +++ b/src/mcs51/ralloc.c
 @@ -24,6 +24,7 @@
@@ -37,7 +37,7 @@ index 6ea622eee..0c69973b7 100644
  #include "ralloc.h"
  #include "gen.h"
  #include "dbuf_string.h"
-@@ -3359,6 +3360,42 @@ positionRegsReverse (eBBlock ** ebbs, int count)
+@@ -3361,6 +3362,42 @@ positionRegsReverse (eBBlock ** ebbs, int count)
        }
  }
  
@@ -80,7 +80,7 @@ index 6ea622eee..0c69973b7 100644
  /*-----------------------------------------------------------------*/
  /* assignRegisters - assigns registers to each live range as need  */
  /*-----------------------------------------------------------------*/
-@@ -3432,6 +3469,7 @@ mcs51_assignRegisters (ebbIndex * ebbi)
+@@ -3434,6 +3471,7 @@ mcs51_assignRegisters (ebbIndex * ebbi)
    /* redo that offsets for stacked automatic variables */
    if (currFunc)
      {

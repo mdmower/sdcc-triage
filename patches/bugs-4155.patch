@@ -22,10 +22,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/bug-4155.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index a5ea34935..13ec0a8b7 100644
+index 25c249f4e..0fe5b92aa 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -3463,10 +3463,15 @@ checkPtrCast (sym_link *newType, sym_link *orgType, bool implicit, bool orgIsNul
+@@ -3600,10 +3600,15 @@ checkPtrCast (sym_link *newType, sym_link *orgType, bool implicit, bool orgIsNul
                          {
                            errors += werror (W_LITERAL_GENERIC);
                          }

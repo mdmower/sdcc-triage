@@ -44,10 +44,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/assignment-value.c
 
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index 4c6490b2a..9262f9cac 100644
+index 81711f882..d8256ad19 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
-@@ -5009,6 +5009,40 @@ ast2iCode (ast * tree, int lvl)
+@@ -5045,6 +5045,40 @@ ast2iCode (ast * tree, int lvl)
            right = geniCodeRValue (right, true);
          else
            right = geniCodeRValue (right, false);

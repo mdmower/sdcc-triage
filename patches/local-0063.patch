@@ -1,0 +1,201 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Fri, 4 Dec 2026 14:16:56 -0800
+Subject: [PATCH] [local #0063] Take the result of a pointer set as a use when
+ killiCode() removes the iCode
+
+killiCode() handled every result as a definition and read OP_DEFS of
+the result. The result of a pointer set is a use of the pointer, and it
+can be a literal address. For a store through a literal address in an
+unreachable block, sdcc stopped in killiCode() with "validateOpType
+failed in OP_DEFS(ic->result)":
+
+    signed char f (signed char speed)
+    {
+      if (speed < 0)
+        {
+          speed += 1;
+          if (speed > 0)   /* always false */
+            *(signed char *)0x20 = speed;
+        }
+      return speed;
+    }
+
+When the pointer is a symbol and killiCode() removes the iCode,
+unsetDefsAndUses() clears the iCode's key from OP_USES of the pointer
+(bug #4273). When killiCode() keeps the iCode for a volatile operand, it
+does not call that function.
+
+For a pointer set, killiCode() now clears the key from OP_USES of the
+pointer when the pointer is a symbol, and it does not read OP_DEFS.
+
+Adds tests/unreachable-literal-store.c, which has the program of bug
+#4273 with a pointer to an object and with a pointer parameter, and the
+store through a literal address.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCopt.c                                 |   8 +-
+ .../tests/unreachable-literal-store.c         | 134 ++++++++++++++++++
+ 2 files changed, 141 insertions(+), 1 deletion(-)
+ create mode 100644 support/regression/tests/unreachable-literal-store.c
+
+diff --git a/src/SDCCopt.c b/src/SDCCopt.c
+index 230e02cee..f0660e2e7 100644
+--- a/src/SDCCopt.c
++++ b/src/SDCCopt.c
+@@ -2063,7 +2063,13 @@ killiCode (eBBlock **ebbs, int i, int count, iCode *ic)
+   /* and defset of the block */
+   bitVectUnSetBit (ebbs[i]->defSet, ic->key);
+ 
+-  if (ic->result)
++  if (POINTER_SET (ic))
++    {
++      /* the result of a pointer set is a use of the pointer */
++      if (IS_SYMOP (ic->result))
++        bitVectUnSetBit (OP_USES (ic->result), ic->key);
++    }
++  else if (ic->result)
+     bitVectUnSetBit (OP_DEFS (ic->result), ic->key);
+ 
+   /* If this is the last of a register equivalent, */
+diff --git a/support/regression/tests/unreachable-literal-store.c b/support/regression/tests/unreachable-literal-store.c
+new file mode 100644
+index 000000000..b370f4ea5
+--- /dev/null
++++ b/support/regression/tests/unreachable-literal-store.c
+@@ -0,0 +1,134 @@
++/* unreachable-literal-store.c
++   Dead code elimination removed a store through a pointer from an unreachable
++   block and kept the store in the use set of the pointer. The next pass of
++   generalized constant propagation then failed an assertion in the compiler.
++   For a store through a literal address, dead code elimination stopped with
++   an internal error.
++ */
++
++#include <testfwk.h>
++
++typedef struct Sprite
++{
++  signed char speedX;
++  signed char speedY;
++} Sprite;
++
++typedef struct Player
++{
++  Sprite sprite;
++} Player;
++
++Player player;
++
++/* In each function the second comparison of the first branch is always
++   false, and the store after it is unreachable. */
++
++void
++slowPlayer (void)
++{
++  Sprite *p_sprite = &(player.sprite);
++
++  if (p_sprite->speedY < 0)
++    {
++      p_sprite->speedY += 1;
++
++      if (p_sprite->speedY > 0)
++        p_sprite->speedY = 0;
++    }
++  else
++    {
++      p_sprite->speedY -= 1;
++
++      if (p_sprite->speedY < 0)
++        p_sprite->speedY = 0;
++    }
++}
++
++void
++slowSprite (Sprite *p_sprite)
++{
++  if (p_sprite->speedY < 0)
++    {
++      p_sprite->speedY += 1;
++
++      if (p_sprite->speedY > 0)
++        p_sprite->speedY = 0;
++    }
++  else
++    {
++      p_sprite->speedY -= 1;
++
++      if (p_sprite->speedY < 0)
++        p_sprite->speedY = 0;
++    }
++}
++
++signed char
++slowValue (signed char speed)
++{
++  if (speed < 0)
++    {
++      speed += 1;
++
++      if (speed > 0)
++        *(signed char *)0x20 = speed;
++    }
++  return speed;
++}
++
++static signed char
++viaObject (signed char speed)
++{
++  player.sprite.speedX = 77;
++  player.sprite.speedY = speed;
++  slowPlayer ();
++  ASSERT (player.sprite.speedX == 77);
++  return player.sprite.speedY;
++}
++
++static signed char
++viaParameter (signed char speed)
++{
++  Sprite sprite;
++
++  sprite.speedX = 77;
++  sprite.speedY = speed;
++  slowSprite (&sprite);
++  ASSERT (sprite.speedX == 77);
++  return sprite.speedY;
++}
++
++void
++testObject (void)
++{
++  ASSERT (viaObject (-128) == -127);
++  ASSERT (viaObject (-5) == -4);
++  ASSERT (viaObject (-1) == 0);
++  ASSERT (viaObject (0) == 0);
++  ASSERT (viaObject (1) == 0);
++  ASSERT (viaObject (5) == 4);
++  ASSERT (viaObject (127) == 126);
++}
++
++void
++testParameter (void)
++{
++  ASSERT (viaParameter (-128) == -127);
++  ASSERT (viaParameter (-5) == -4);
++  ASSERT (viaParameter (-1) == 0);
++  ASSERT (viaParameter (0) == 0);
++  ASSERT (viaParameter (1) == 0);
++  ASSERT (viaParameter (5) == 4);
++  ASSERT (viaParameter (127) == 126);
++}
++
++void
++testLiteralAddress (void)
++{
++  ASSERT (slowValue (-128) == -127);
++  ASSERT (slowValue (-5) == -4);
++  ASSERT (slowValue (-1) == 0);
++  ASSERT (slowValue (0) == 0);
++  ASSERT (slowValue (5) == 5);
++}

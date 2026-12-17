@@ -51,10 +51,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/void-size.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index a75ff0ecc..05861a058 100644
+index 45233aba9..2c482d649 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -6528,11 +6528,16 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -6541,11 +6541,16 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
          struct dbuf_s dbuf;
          int size = getSize (tree->right->ftype);
  
@@ -72,7 +72,7 @@ index a75ff0ecc..05861a058 100644
            werrorfl (tree->filename, tree->lineno, E_SIZEOF_INCOMPLETE_TYPE);
          if (IS_BITFIELD (tree->right->ftype))
            werror (E_SIZEOF_BITFLD);
-@@ -7287,11 +7292,17 @@ sizeofOp (sym_link *type)
+@@ -7310,11 +7315,17 @@ sizeofOp (sym_link *type)
    checkTypeSanity (type, "(sizeof)");
  
    /* get the size and convert it to character  */
@@ -93,10 +93,10 @@ index a75ff0ecc..05861a058 100644
    if (IS_BITFIELD (type))
      werror (E_SIZEOF_BITFLD);
 diff --git a/src/SDCCerr.c b/src/SDCCerr.c
-index 4a579da86..cc0c04750 100644
+index 9d407f734..7ca247e55 100644
 --- a/src/SDCCerr.c
 +++ b/src/SDCCerr.c
-@@ -418,7 +418,7 @@ struct
+@@ -416,7 +416,7 @@ struct
    { E_PREVIOUS_DEF, ERROR_LEVEL_ERROR,
       "previously defined here", 0 },
    { W_SIZEOF_VOID, ERROR_LEVEL_WARNING,
@@ -106,7 +106,7 @@ index 4a579da86..cc0c04750 100644
       "possible code generation error at %s line %d,\n"
       " please report problem and send source code at sdcc-user list on sourceforge.net"},
 diff --git a/src/SDCCerr.h b/src/SDCCerr.h
-index 4b318ea36..666f763b1 100644
+index 565c47e15..3aaa6758c 100644
 --- a/src/SDCCerr.h
 +++ b/src/SDCCerr.h
 @@ -205,7 +205,7 @@ enum {
@@ -119,10 +119,10 @@ index 4b318ea36..666f763b1 100644
    W_COMPLEMENT                  = 180, /* ~bit can give unexpected results */
    E_SHADOWREGS_NO_ISR           = 181, /* shadowregs keyword following non-ISR function */
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index db062ff3e..ba72208fb 100644
+index 685b01663..751eb4edb 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
-@@ -2457,18 +2457,23 @@ geniCodeSubtract (operand * left, operand * right, RESULT_TYPE resultType)
+@@ -2466,18 +2466,23 @@ geniCodeSubtract (operand * left, operand * right, RESULT_TYPE resultType)
    /* if left is an array or pointer */
    if (IS_PTR (ltype) || IS_ARRAY (ltype))
      {
@@ -149,7 +149,7 @@ index db062ff3e..ba72208fb 100644
                                  (getArraySizePtr (left) >= INTSIZE) ? RESULT_TYPE_INT : RESULT_TYPE_CHAR);
        resType = copyLinkChain (IS_ARRAY (ltype) ? ltype->next : ltype);
        if (IS_SPEC (resType->next))
-@@ -2502,7 +2507,7 @@ geniCodeAdd (operand *left, operand *right, RESULT_TYPE resultType, int lvl)
+@@ -2511,7 +2516,7 @@ geniCodeAdd (operand *left, operand *right, RESULT_TYPE resultType, int lvl)
  {
    iCode *ic;
    sym_link *resType;
@@ -158,7 +158,7 @@ index db062ff3e..ba72208fb 100644
    operand *size;
    int isarray = 0;
    bool indexUnsigned;
-@@ -2542,7 +2547,10 @@ geniCodeAdd (operand *left, operand *right, RESULT_TYPE resultType, int lvl)
+@@ -2551,7 +2556,10 @@ geniCodeAdd (operand *left, operand *right, RESULT_TYPE resultType, int lvl)
            if (!IS_VOID (ltype->next))
              werror (E_UNKNOWN_SIZE, IS_SYMOP (left) ? OP_SYMBOL (left)->name : "<no name>");
            else
@@ -170,7 +170,7 @@ index db062ff3e..ba72208fb 100644
          }
        // there is no need to multiply with 1
        if (nBytes != 1)
-@@ -2599,7 +2607,7 @@ geniCodeAdd (operand *left, operand *right, RESULT_TYPE resultType, int lvl)
+@@ -2608,7 +2616,7 @@ geniCodeAdd (operand *left, operand *right, RESULT_TYPE resultType, int lvl)
      {
        value *scaledRight = valFromType (rtype);
        if (IS_PTR (ltype))
@@ -179,7 +179,7 @@ index db062ff3e..ba72208fb 100644
        return operandFromValue (valPlus (valFromType (ltype), scaledRight, true), false);
      }
  
-@@ -2850,7 +2858,10 @@ geniCodePostInc (operand * op)
+@@ -2859,7 +2867,10 @@ geniCodePostInc (operand * op)
        if (!IS_VOID (rvtype->next))
          werror (E_UNKNOWN_SIZE, IS_SYMOP (rv) ? OP_SYMBOL (rv)->name : "<no name>");
        else
@@ -191,7 +191,7 @@ index db062ff3e..ba72208fb 100644
      }
    recordPointerCheck (srcOp, NULL, POINTER_ARITHMETIC);
  
-@@ -2898,7 +2909,10 @@ geniCodePreInc (operand * op, bool lvalue)
+@@ -2907,7 +2918,10 @@ geniCodePreInc (operand * op, bool lvalue)
        if (!IS_VOID (roptype->next))
          werror (E_UNKNOWN_SIZE, IS_SYMOP (rop) ? OP_SYMBOL (rop)->name : "<no name>");
        else
@@ -203,7 +203,7 @@ index db062ff3e..ba72208fb 100644
      }
    recordPointerCheck (rop, NULL, POINTER_ARITHMETIC);
  
-@@ -2963,7 +2977,10 @@ geniCodePostDec (operand * op)
+@@ -2972,7 +2986,10 @@ geniCodePostDec (operand * op)
        if (!IS_VOID (rvtype->next))
          werror (E_UNKNOWN_SIZE, IS_SYMOP (rv) ? OP_SYMBOL (rv)->name : "<no name>");
        else
@@ -215,7 +215,7 @@ index db062ff3e..ba72208fb 100644
      }
    recordPointerCheck (srcOp, NULL, POINTER_ARITHMETIC);
  
-@@ -3011,7 +3028,10 @@ geniCodePreDec (operand * op, bool lvalue)
+@@ -3020,7 +3037,10 @@ geniCodePreDec (operand * op, bool lvalue)
        if (!IS_VOID (roptype->next))
          werror (E_UNKNOWN_SIZE, IS_SYMOP (rop) ? OP_SYMBOL (rop)->name : "<no name>");
        else
@@ -228,10 +228,10 @@ index db062ff3e..ba72208fb 100644
    recordPointerCheck (rop, NULL, POINTER_ARITHMETIC);
  
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index ff5d86ae4..94530fd67 100644
+index 943b5715d..80ef3bf3d 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
-@@ -3838,16 +3838,24 @@ value *
+@@ -4124,16 +4124,24 @@ value *
  valForCastAggr (ast * aexpr, sym_link * type, ast * cnst, int op)
  {
    value *val;

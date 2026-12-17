@@ -39,10 +39,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bug-4254.c
 
 diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
-index bc9d769e2..f1bda163a 100644
+index 56b699a18..f0d7a3b28 100644
 --- a/src/mcs51/gen.c
 +++ b/src/mcs51/gen.c
-@@ -4095,6 +4095,8 @@ genCall (iCode * ic)
+@@ -4118,6 +4118,8 @@ genCall (iCode * ic)
    bool swapBanks = false;
    bool accuse = false;
    bool accPushed = false;
@@ -51,7 +51,7 @@ index bc9d769e2..f1bda163a 100644
    bool resultInF0 = false;
    bool assignResultGenerated = false;
  
-@@ -4225,7 +4227,8 @@ genCall (iCode * ic)
+@@ -4248,7 +4250,8 @@ genCall (iCode * ic)
        _G.accInUse--;
  
        assignResultValue (IC_RESULT (ic), IC_LEFT (ic));
@@ -61,7 +61,7 @@ index bc9d769e2..f1bda163a 100644
        assignResultGenerated = true;
  
        freeAsmop (IC_RESULT (ic), NULL, ic, true);
-@@ -4284,6 +4287,12 @@ genCall (iCode * ic)
+@@ -4307,6 +4310,12 @@ genCall (iCode * ic)
            emitpush ("acc");
            accPushed = true;
          }
@@ -74,7 +74,7 @@ index bc9d769e2..f1bda163a 100644
        unsaveRegisters (ic);
      }
  
-@@ -4297,6 +4306,8 @@ genCall (iCode * ic)
+@@ -4320,6 +4329,8 @@ genCall (iCode * ic)
        freeAsmop (IC_RESULT (ic), NULL, ic, true);
      }
  

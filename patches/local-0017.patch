@@ -60,10 +60,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/vaargs-no-named-parameter.c
 
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index 9829db947..69298b877 100644
+index 4fc13c6d1..b48ed373c 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -4557,6 +4557,12 @@ processFunc (symbol *func, sym_link *funcType)
+@@ -4583,6 +4583,12 @@ processFunc (symbol *func, sym_link *funcType)
    if (IFFUNC_HASVARARGS (funcType) || (options.stackAuto && !funcCdef))
      FUNC_ISREENT (funcType) = 1;
  

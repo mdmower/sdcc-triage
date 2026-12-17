@@ -23,10 +23,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bug-4240.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index ab46325ce..a5ea34935 100644
+index b4b3482e9..25c249f4e 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -2724,6 +2724,12 @@ isConformingBody (ast * pbody, symbol * sym, ast * body)
+@@ -2841,6 +2841,12 @@ isConformingBody (ast * pbody, symbol * sym, ast * body)
        break;
  
      default:

@@ -26,10 +26,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/utf16-surrogate.c
 
 diff --git a/src/SDCCutil.c b/src/SDCCutil.c
-index c5038cbe8..cc585c2d9 100644
+index 8854df530..ed55b0bef 100644
 --- a/src/SDCCutil.c
 +++ b/src/SDCCutil.c
-@@ -1197,8 +1197,8 @@ const uint16_t *utf_16_from_utf_32 (size_t *utf_16_len, const uint32_t *utf_32,
+@@ -1198,8 +1198,8 @@ const uint16_t *utf_16_from_utf_32 (size_t *utf_16_len, const uint32_t *utf_32,
          }
  
        // Code point in supplementary plane.

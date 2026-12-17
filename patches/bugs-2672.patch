@@ -53,7 +53,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bug-2672.c
 
 diff --git a/src/mcs51/peeph.def b/src/mcs51/peeph.def
-index a55611783..b489c7a16 100644
+index 26bb3ea5d..0d1231f4e 100644
 --- a/src/mcs51/peeph.def
 +++ b/src/mcs51/peeph.def
 @@ -404,7 +404,7 @@ replace {
@@ -65,7 +65,7 @@ index a55611783..b489c7a16 100644
  
  replace restart {
  	ljmp	%5
-@@ -2224,7 +2224,7 @@ replace {
+@@ -2214,7 +2214,7 @@ replace {
  } by {
  	;	Peephole 200.a	removed redundant sjmp
  %1:
@@ -74,7 +74,7 @@ index a55611783..b489c7a16 100644
  
  replace {
  	sjmp	%1
-@@ -2234,7 +2234,7 @@ replace {
+@@ -2224,7 +2224,7 @@ replace {
  	;	Peephole 200.b	removed redundant sjmp
  %2:
  %1:

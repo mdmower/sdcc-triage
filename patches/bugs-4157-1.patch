@@ -4,14 +4,15 @@ Date: Mon, 9 Nov 2026 23:11:50 -0800
 Subject: [PATCH] [bugs #4157] mcs51: refuse struct returns that would be
  miscompiled
 
-Functions can return a struct or union only from a plain variable. For
-any other expression of struct type (a call, *p, a[i], s.m, a compound
-literal, a conditional) the return statement receives the address of the
-object. The code generator returned that address in the registers and
-never wrote the caller's object, without any diagnostic.
+genRet() returns a struct or union from an object. For an operand that
+is the address of the value, it returned that address in the registers
+and did not write the caller's object, without a diagnostic. The value
+of a comma expression arrives as an address, and an assignment and a
+call of an inline function are comma expressions when iCode is
+generated.
 
-Until returns of such expressions are implemented, report an error that
-says how to rewrite the code. This is a temporary measure, not the fix.
+genRet() now reports an error for such an operand, and the message says
+how to rewrite the code.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
@@ -19,17 +20,17 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  1 file changed, 8 insertions(+)
 
 diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
-index 5e3c96f20..d0744a381 100644
+index 735232260..b5dd73667 100644
 --- a/src/mcs51/gen.c
 +++ b/src/mcs51/gen.c
-@@ -5487,6 +5487,14 @@ genRet (iCode *ic)
+@@ -5510,6 +5510,14 @@ genRet (iCode *ic)
    size = AOP_SIZE (IC_LEFT (ic));
    const bool bigreturn = IS_STRUCT (operandType (IC_LEFT (ic)));
  
-+  /* Only a plain variable arrives here as a struct. Any other struct-valued expression (a call,
-+     *p, a[i], s.m, a compound literal) arrives as its address, and the code below would return
-+     that address in the registers and leave the caller's object untouched (bug #4157). Until
-+     such returns are implemented, refuse them instead of generating wrong code silently. */
++  /* The operand of a struct return is an object, which is a variable or the object that the
++     front end makes for the value of another expression. For an operand that is an address,
++     the code below would return the address in the registers and would not write the
++     caller's object (bug #4157), so such a return gets an error. */
 +  if (!bigreturn && IS_STRUCT (currFunc->type->next))
 +    werrorfl (ic->filename, ic->lineno, E_NOT_ALLOWED,
 +              "returning this struct or union expression directly (assign it to a variable and return that) is");

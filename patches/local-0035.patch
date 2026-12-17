@@ -35,10 +35,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/pointer-constant-subtract.c
 
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index 16fd922ae..ac1e92c03 100644
+index 751eb4edb..773b1eacb 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
-@@ -2451,8 +2451,10 @@ geniCodeSubtract (operand * left, operand * right, RESULT_TYPE resultType)
+@@ -2459,8 +2459,10 @@ geniCodeSubtract (operand * left, operand * right, RESULT_TYPE resultType)
  
    recordPointerCheck (left, right, POINTER_ARITHMETIC);
  
@@ -51,7 +51,7 @@ index 16fd922ae..ac1e92c03 100644
      return operandFromValue (valMinus (OP_VALUE (left), OP_VALUE (right), true), false);
  
    /* if left is an array or pointer */
-@@ -2476,6 +2478,11 @@ geniCodeSubtract (operand * left, operand * right, RESULT_TYPE resultType)
+@@ -2484,6 +2486,11 @@ geniCodeSubtract (operand * left, operand * right, RESULT_TYPE resultType)
        right = geniCodeMultiply (right,
                                  operandFromLit (nBytes),
                                  (getArraySizePtr (left) >= INTSIZE) ? RESULT_TYPE_INT : RESULT_TYPE_CHAR);

@@ -69,7 +69,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/compound-literal-sizeof.c
 
 diff --git a/src/SDCC.y b/src/SDCC.y
-index a6b0f0394..9498d8b21 100644
+index 799b59d8c..db1a2db8d 100644
 --- a/src/SDCC.y
 +++ b/src/SDCC.y
 @@ -344,9 +344,9 @@ unary_expression
@@ -101,7 +101,7 @@ index a6b0f0394..9498d8b21 100644
          wassert ($$);
          removeQualifiers ($$);
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 7b1962e09..60bcba80a 100644
+index dc2a21a3e..b64f8677b 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
 @@ -3530,8 +3530,13 @@ placeCompLitInit (ast **place, long op, ast *tree, symbol *sym, ast *init)
@@ -159,7 +159,7 @@ index 7b1962e09..60bcba80a 100644
  /* gatherImplicitVariables:  adds the symbols created by            */
  /*            replaceAstWithTemporary to the declarations list of   */
 diff --git a/src/SDCCast.h b/src/SDCCast.h
-index b07688a7a..e52846f39 100644
+index ffd29e12b..8b91d3bda 100644
 --- a/src/SDCCast.h
 +++ b/src/SDCCast.h
 @@ -252,6 +252,7 @@ bool astHasVolatile (ast *tree);
@@ -171,10 +171,10 @@ index b07688a7a..e52846f39 100644
  DEFSETFUNC (resetParmKey);
  int astErrors (ast *);
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index 112f1a85e..ab7842f14 100644
+index 80e1e4469..315f400bb 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
-@@ -2559,6 +2559,78 @@ emitStaticSeg (memmap *map, struct dbuf_s *oBuf)
+@@ -2326,6 +2326,78 @@ emitStaticSeg (memmap *map, struct dbuf_s *oBuf)
      }
  }
  

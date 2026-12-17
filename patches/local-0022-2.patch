@@ -1,0 +1,284 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 16 Dec 2026 00:12:01 -0800
+Subject: [PATCH] [local #0022] Emit a union's data for a member behind an
+ unnamed bit-field and for a bool bit-field
+
+printIvalStruct() writes the initial data of objects at file scope and of const objects. In a union, it skipped unnamed bit-fields only for the lists that checkInitialiserDesignators() resolves, which are the lists for types with an anonymous struct or union. For the other lists it advanced one member for each hole. A list does not have an entry for an unnamed bit-field, so behind one the function wrote the value with the type of the member ahead of the one that the list initializes. The object
+
+    const union { unsigned char : 4; unsigned char a; unsigned int b; } c = {.b = 0x1234};
+
+got the bytes 34 00. The function now skips unnamed bit-fields for each list.
+
+A bit-field that is a union alternative by itself was written by printIval(), which does not convert the value to bool, so
+
+    const union { unsigned char raw; _Bool b : 1; } d = {.b = 2};
+
+got the byte 02. printIvalStruct() now passes such a member to printIvalBitFields().
+
+Adds tests/union-bitfield-init.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCglue.c                                |  20 +-
+ .../regression/tests/union-bitfield-init.c    | 212 ++++++++++++++++++
+ 2 files changed, 228 insertions(+), 4 deletions(-)
+ create mode 100644 support/regression/tests/union-bitfield-init.c
+
+diff --git a/src/SDCCglue.c b/src/SDCCglue.c
+index 12b42e84d..a7130f318 100644
+--- a/src/SDCCglue.c
++++ b/src/SDCCglue.c
+@@ -1355,10 +1355,11 @@ printIvalStruct (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oB
+   if (SPEC_STRUCT (type)->type == UNION)
+     {
+       int size;
+-      /* skip past holes, print value */
+-      while (sflds && (resolved && !fieldHasIval (sflds) || iloop && iloop->type == INIT_HOLE))
++      /* skip past the holes of the list and past unnamed bit-fields, which
++         do not have an entry in it, print value */
++      while (sflds && (!fieldHasIval (sflds) || iloop && iloop->type == INIT_HOLE))
+         {
+-          if (!resolved || fieldHasIval (sflds))
++          if (fieldHasIval (sflds))
+             iloop = iloop->next;
+           sflds = sflds->next;
+         }
+@@ -1370,7 +1371,18 @@ printIvalStruct (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oB
+         {
+           printIvalPad (oBuf);
+         }
+-      printIval (sym, sflds->type, iloop, oBuf, 1);
++      if (IS_BITFIELD (sflds->type))
++        {
++          /* printIvalBitFields() converts the value to the bit-field's
++             type. Each bit-field of a union starts at bit 0, so the call
++             writes this member alone. */
++          symbol *field = sflds;
++          initList *entry = iloop;
++
++          printIvalBitFields (sym, &field, &entry, oBuf);
++        }
++      else
++        printIval (sym, sflds->type, iloop, oBuf, 1);
+       /* pad out with zeros if necessary */
+       size = getSize(type) - sflds->offset - getSize(sflds->type);
+       for ( ; size > 0 ; size-- )
+diff --git a/support/regression/tests/union-bitfield-init.c b/support/regression/tests/union-bitfield-init.c
+new file mode 100644
+index 000000000..c8dd57143
+--- /dev/null
++++ b/support/regression/tests/union-bitfield-init.c
+@@ -0,0 +1,212 @@
++/* union-bitfield-init.c
++   Designated initializers for bit-fields in a union alternative other
++   than the first one, in objects that are emitted as data.
++
++   A bit-field shares its bytes with other bit-fields, so the bytes have
++   the values of all of them. An unnamed bit-field does not take an
++   initializer.
++
++   The constant objects are emitted as data, and the others by code or
++   as data, depending on the memory model.
++ */
++
++#include <testfwk.h>
++
++/* the bit-fields are in an anonymous struct, the second alternative */
++union k
++{
++  unsigned char raw;
++  struct
++  {
++    unsigned char b0 : 1;
++    unsigned char b1 : 3;
++    unsigned char b2 : 4;
++  };
++};
++
++/* the bit-fields use two bytes */
++union kc
++{
++  unsigned int raw;
++  struct
++  {
++    unsigned char f0 : 1;
++    unsigned char f1 : 1;
++    unsigned char f2 : 1;
++    unsigned char f3 : 1;
++    unsigned char f4 : 1;
++    unsigned char f5 : 1;
++    unsigned char f6 : 1;
++    unsigned char f7 : 1;
++    unsigned char f8 : 1;
++  };
++};
++
++/* a bit-field wider than a byte */
++union wd
++{
++  unsigned int raw;
++  struct
++  {
++    unsigned int lo : 12;
++    unsigned int hi : 4;
++  };
++};
++
++/* a bit-field is an alternative */
++union d
++{
++  unsigned char raw;
++  unsigned char f : 3;
++};
++
++/* a bool bit-field is an alternative */
++union db
++{
++  unsigned char raw;
++  _Bool b : 1;
++};
++
++/* an anonymous union in a struct, with a member after it */
++struct w
++{
++  unsigned char p;
++  union
++  {
++    unsigned char raw;
++    struct
++    {
++      unsigned char b0 : 1;
++      unsigned char b1 : 7;
++    };
++  };
++  unsigned char q;
++};
++
++/* the first alternative is an anonymous struct */
++union fs
++{
++  struct
++  {
++    unsigned char x, y;
++  };
++  struct
++  {
++    unsigned char b0 : 1;
++    unsigned char b1 : 7;
++    unsigned char c;
++  };
++};
++
++/* an unnamed bit-field ahead of the designated member */
++union v
++{
++  unsigned long raw;
++  struct
++  {
++    unsigned char a;
++    unsigned char : 8;
++    unsigned char b;
++    unsigned char c;
++  };
++};
++
++/* a bit-field of width 0 ahead of the designated member */
++union z
++{
++  unsigned int raw;
++  struct
++  {
++    unsigned char a : 3;
++    unsigned char : 0;
++    unsigned char b : 2;
++  };
++};
++
++/* an unnamed bit-field is the first member of the union */
++union lu
++{
++  unsigned char : 4;
++  unsigned char a;
++  unsigned int b;
++};
++
++const union k ck1 = {.b1 = 3};
++const union k ck2 = {.b0 = 1, .b2 = 5};
++const union k ck3[2] = {{.b2 = 5}, {.b1 = 3}};
++const union kc cc1 = {.f7 = 1};
++const union kc cc2 = {.f1 = 1, .f7 = 1, .f8 = 1};
++const union wd cd1 = {.hi = 5};
++const union wd cd2 = {.lo = 0xabc, .hi = 5};
++const union d ce1 = {.f = 5};
++/* a value other than 0 is 1 in a bool bit-field */
++const union db cb1 = {.b = 2};
++const struct w cw1 = {.b1 = 3};
++const struct w cw2 = {1, .b0 = 1, .b1 = 5, 9};
++const union fs cf1 = {.b1 = 3, .c = 4};
++const union v cv1 = {.b = 2};
++const union z cz1 = {.b = 3};
++const union z cz2 = {.a = 5, .b = 3};
++const union lu cl1 = {.b = 0x1234};
++const union lu cl2 = {.a = 0x12};
++const union lu cl3 = {0x56};
++
++union k gk1 = {.b1 = 3};
++union kc gc2 = {.f1 = 1, .f7 = 1, .f8 = 1};
++struct w gw2 = {1, .b0 = 1, .b1 = 5, 9};
++
++void
++testConst (void)
++{
++  ASSERT (ck1.b0 == 0 && ck1.b1 == 3 && ck1.b2 == 0);
++  ASSERT (ck2.b0 == 1 && ck2.b1 == 0 && ck2.b2 == 5);
++  ASSERT (ck3[0].b0 == 0 && ck3[0].b1 == 0 && ck3[0].b2 == 5);
++  ASSERT (ck3[1].b0 == 0 && ck3[1].b1 == 3 && ck3[1].b2 == 0);
++
++  ASSERT (cc1.f0 == 0 && cc1.f6 == 0 && cc1.f7 == 1 && cc1.f8 == 0);
++  ASSERT (cc2.f0 == 0 && cc2.f1 == 1 && cc2.f7 == 1 && cc2.f8 == 1);
++
++  ASSERT (cd1.lo == 0 && cd1.hi == 5);
++  ASSERT (cd2.lo == 0xabc && cd2.hi == 5);
++
++  ASSERT (ce1.f == 5);
++  ASSERT (cb1.b);
++}
++
++void
++testConstStruct (void)
++{
++  ASSERT (cw1.p == 0 && cw1.b0 == 0 && cw1.b1 == 3 && cw1.q == 0);
++  ASSERT (cw2.p == 1 && cw2.b0 == 1 && cw2.b1 == 5 && cw2.q == 9);
++
++  ASSERT (cf1.b0 == 0 && cf1.b1 == 3 && cf1.c == 4);
++}
++
++void
++testConstUnnamed (void)
++{
++  ASSERT (cv1.a == 0 && cv1.b == 2 && cv1.c == 0);
++
++  ASSERT (cz1.a == 0 && cz1.b == 3);
++  ASSERT (cz2.a == 5 && cz2.b == 3);
++
++  ASSERT (cl1.b == 0x1234);
++  ASSERT (cl2.a == 0x12);
++  ASSERT (cl3.a == 0x56);
++}
++
++void
++testGlobal (void)
++{
++  ASSERT (gk1.b0 == 0 && gk1.b1 == 3 && gk1.b2 == 0);
++  ASSERT (gc2.f0 == 0 && gc2.f1 == 1 && gc2.f7 == 1 && gc2.f8 == 1);
++  ASSERT (gw2.p == 1 && gw2.b0 == 1 && gw2.b1 == 5 && gw2.q == 9);
++}
++
++void
++testStatic (void)
++{
++  static const union k sk1 = {.b0 = 1, .b2 = 5};
++
++  ASSERT (sk1.b0 == 1 && sk1.b1 == 0 && sk1.b2 == 5);
++}

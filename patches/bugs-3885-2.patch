@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Mon, 9 Nov 2026 22:29:23 -0800
+Subject: [PATCH] [bugs #3885] mcs51: keep the stack and the registers intact
+ when pushing a struct through a busy pointer register
+
+genPointerPush() pushes a struct argument by value
+(IPUSH_VALUE_AT_ADDRESS) and reads it through r0 or r1. When both
+registers were in use, getFreePtr() saved the register that it chose
+with a push, so that byte was on the stack with the argument bytes.
+Either a pop before the call removed the last argument byte in its
+place, or the byte stayed below the arguments. In that case, each pop
+after the call restored a register from the byte above its own, and
+the stack pointer stayed one byte too high.
+
+For IPUSH and PCALL, getFreePtr() saves the register in B. It now does
+that for IPUSH_VALUE_AT_ADDRESS too.
+
+With the register in B, genPointerPush() could need B a second time.
+When the pointer to the struct was in a stack slot, r0 or r1 addressed
+the slot, and the code read the struct through the other register.
+With both in use, getFreePtr() saved the second register in B over the
+first, and the first register got the value of the second back. For a
+generic pointer, the pointer's type byte replaced the register in B.
+An argument of the same call that was in that register was then wrong.
+
+genPointerPush() now loads a one-byte pointer into the register that
+addresses its slot. For a generic pointer, it restores that register
+before it loads the type byte into B.
+
+The faults occur with --stack-auto, where r0 and r1 are in use more
+often. Re-enables tests/dynamiccstructret.c.in for mcs51 with
+--stack-auto, and adds tests/bug-4326.c for the two uses of B.
+Bug #4326 reports the pop before the call.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/mcs51/gen.c                               |  35 ++++--
+ support/regression/tests/bug-4326.c           | 100 ++++++++++++++++++
+ .../regression/tests/dynamiccstructret.c.in   |   2 -
+ 3 files changed, 129 insertions(+), 8 deletions(-)
+ create mode 100644 support/regression/tests/bug-4326.c
+
+diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
+index 4a7eb1a50..735232260 100644
+--- a/src/mcs51/gen.c
++++ b/src/mcs51/gen.c
+@@ -473,7 +473,7 @@ getFreePtr (iCode * ic, asmop * aop, bool result)
+   if (!r0iu)
+     {
+       /* push it if not already pushed */
+-      if ((ic->op == IPUSH) || (ic->op == PCALL))
++      if ((ic->op == IPUSH) || (ic->op == IPUSH_VALUE_AT_ADDRESS) || (ic->op == PCALL))
+         {
+           MOVB (REG_WITH_INDEX (R0_IDX)->dname);
+           R0INB++;
+@@ -495,7 +495,7 @@ getFreePtr (iCode * ic, asmop * aop, bool result)
+   if (!r1iu)
+     {
+       /* push it if not already pushed */
+-      if ((ic->op == IPUSH) || (ic->op == PCALL))
++      if ((ic->op == IPUSH) || (ic->op == IPUSH_VALUE_AT_ADDRESS) || (ic->op == PCALL))
+         {
+           MOVB (REG_WITH_INDEX (R1_IDX)->dname);
+           R1INB++;
+@@ -3480,10 +3480,33 @@ genPointerPush (iCode *ic)
+   reg_info *preg = 0;
+   if (p_type == POINTER || p_type == IPOINTER || p_type == PPOINTER)
+     {
+-      aop = newAsmop (0);
+-      wassert (preg = getFreePtr (ic, aop, false));
+-      const char * l = opGet (left, 0, false, true);
+-      emitcode ("mov", "%s,%s", *l == '@' ? preg->dname : preg->name, l);
++      if (IS_AOP_PREG (left))
++        {
++          /* r0 or r1 addresses the pointer, and getFreePtr can have saved
++             that register in B. A second call of getFreePtr could save
++             the other register in B too, so the pointer is loaded into
++             the register that addresses it. */
++          preg = AOP (left)->aopu.aop_ptr;
++          MOVA (opGet (left, 0, false, true));
++          emitcode ("mov", "%s,a", preg->name);
++        }
++      else
++        {
++          aop = newAsmop (0);
++          wassert (preg = getFreePtr (ic, aop, false));
++          const char * l = opGet (left, 0, false, true);
++          emitcode ("mov", "%s,%s", *l == '@' ? preg->dname : preg->name, l);
++        }
++    }
++  else if (p_type == GPOINTER && IS_AOP_PREG (left))
++    {
++      /* getFreePtr can have saved the register that addresses the pointer
++         in B, so that register is restored before B gets the pointer's
++         type byte. */
++      loadDptrFromOperand (left, false);
++      MOVA (opGet (left, AOP_SIZE (left) - 1, false, false));
++      freeAsmop (left, 0, ic, true);
++      emitcode ("mov", "b,a");
+     }
+   else
+     {
+diff --git a/support/regression/tests/bug-4326.c b/support/regression/tests/bug-4326.c
+new file mode 100644
+index 000000000..155bc1e8e
+--- /dev/null
++++ b/support/regression/tests/bug-4326.c
+@@ -0,0 +1,100 @@
++/* bug-4326.c
++   A struct argument that the mcs51 code generator pushes by reading it
++   through a pointer in a stack slot, with --stack-auto and with r0 and r1
++   both in use. The code generator saved one of the two registers in B and
++   then overwrote B, with the other register or with the type byte of a
++   generic pointer. The register then got a wrong value back, and the pointer
++   argument of the same call was wrong.
++ */
++
++#include <testfwk.h>
++
++/* pdk13 and pdk14 lack the memory. With --xstack, the mcs51 code generator
++   does not push a struct argument that it reads through a pointer. */
++#if !defined(__SDCC_pdk13) && !defined(__SDCC_pdk14) && !defined(__SDCC_USE_XSTACK)
++
++/* With --stack-auto, mcs51 has one-byte pointers to objects on the stack. */
++#if defined(__SDCC_mcs51) && defined(__SDCC_STACK_AUTO)
++#define STACK_PTR __data
++#else
++#define STACK_PTR
++#endif
++
++struct S
++{
++  unsigned char m[3];
++};
++
++static unsigned char
++pick (unsigned char STACK_PTR *p, struct S y)
++{
++  return *p + y.m[2];
++}
++
++static void
++genericPointer (struct S *g, struct S *h)
++{
++  struct S a;
++  struct S r;
++  int condition;
++  unsigned char i;
++
++  for (i = 0; i < sizeof a.m; ++i)
++    a.m[i] = 10 + i;
++
++  for (condition = 0; condition < 2; ++condition)
++    {
++      r = condition ? a : *g;
++      ASSERT (r.m[2] == (condition ? 12 : 32));
++      ASSERT (a.m[2] == 12);
++      ASSERT (pick (&a.m[2], *g) == 12 + 32);
++      ASSERT (pick (&a.m[2], *h) == 12 + 52);
++    }
++}
++#endif
++
++/* The address of the conditional expression's value is in a stack slot, and
++   r0 and r1 have the addresses of a.m[2] and r.m[2]. */
++void
++testNearPointer (void)
++{
++#if !defined(__SDCC_pdk13) && !defined(__SDCC_pdk14) && !defined(__SDCC_USE_XSTACK)
++  struct S a;
++  struct S b;
++  struct S r;
++  int condition;
++  unsigned char i;
++
++  for (i = 0; i < sizeof a.m; ++i)
++    {
++      a.m[i] = 10 + i;
++      b.m[i] = 30 + i;
++    }
++
++  for (condition = 0; condition < 2; ++condition)
++    {
++      r = condition ? a : b;
++      ASSERT (r.m[2] == (condition ? 12 : 32));
++      ASSERT (a.m[2] == 12);
++      ASSERT (pick (&a.m[2], condition ? a : b) == 12 + (condition ? 12 : 32));
++    }
++#endif
++}
++
++/* The generic pointers g and h of genericPointer() are in stack slots. */
++void
++testGenericPointer (void)
++{
++#if !defined(__SDCC_pdk13) && !defined(__SDCC_pdk14) && !defined(__SDCC_USE_XSTACK)
++  struct S b;
++  struct S c;
++  unsigned char i;
++
++  for (i = 0; i < sizeof b.m; ++i)
++    {
++      b.m[i] = 30 + i;
++      c.m[i] = 50 + i;
++    }
++  genericPointer (&b, &c);
++#endif
++}
+diff --git a/support/regression/tests/dynamiccstructret.c.in b/support/regression/tests/dynamiccstructret.c.in
+index d7cdbaf98..e1db17972 100644
+--- a/support/regression/tests/dynamiccstructret.c.in
++++ b/support/regression/tests/dynamiccstructret.c.in
+@@ -46,7 +46,6 @@ struct s2 fret3 (struct s1 p) __dynamicc
+ 
+ void testDynamicC(void)
+ {
+-#if !defined(__SDCC_mcs51) || !defined(__SDCC_STACK_AUTO) // Bug #3885
+   struct s1 s1;
+   struct s2 s2;
+   fret1 (VAL2);
+@@ -58,6 +57,5 @@ void testDynamicC(void)
+   s2 = fret3 (s1);
+   ASSERT (s2.i == ({rtype})VAL1);
+   ASSERT (s2.c == 'B');
+-#endif
+ }
+ 

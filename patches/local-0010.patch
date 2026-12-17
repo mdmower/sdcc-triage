@@ -34,7 +34,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/relative-branch-reloc.c
 
 diff --git a/sdas/linksrc/lkrloc3.c b/sdas/linksrc/lkrloc3.c
-index 344bc1373..80fff85d6 100644
+index 7a35cb17c..762a35de8 100644
 --- a/sdas/linksrc/lkrloc3.c
 +++ b/sdas/linksrc/lkrloc3.c
 @@ -686,6 +686,22 @@ relr3(void)

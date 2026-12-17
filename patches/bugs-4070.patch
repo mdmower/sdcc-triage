@@ -27,13 +27,15 @@ truncated, so 0x12345678 >> 16 is 0x1234 where it was 0x0034, and
 option -v made rngchk() report the values that do not fit in 24 bits.
 rngchk() does not check values when the width is 32 bits.
 
-Adds tests/bug-4070.c.
+Adds tests/bug-4070.c, and enables the assertion for this bug in
+tests/sfr16.c for mcs51.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  sdas/as8051/i51mch.c                |  7 ++-
  support/regression/tests/bug-4070.c | 79 +++++++++++++++++++++++++++++
- 2 files changed, 85 insertions(+), 1 deletion(-)
+ support/regression/tests/sfr16.c    |  2 +-
+ 3 files changed, 86 insertions(+), 2 deletions(-)
  create mode 100644 support/regression/tests/bug-4070.c
 
 diff --git a/sdas/as8051/i51mch.c b/sdas/as8051/i51mch.c
@@ -140,3 +142,16 @@ index 000000000..dc23c256c
 +  ASSERT (SFR_B3 == 0x81);
 +#endif
 +}
+diff --git a/support/regression/tests/sfr16.c b/support/regression/tests/sfr16.c
+index 0e80252df..7932ddabf 100644
+--- a/support/regression/tests/sfr16.c
++++ b/support/regression/tests/sfr16.c
+@@ -38,7 +38,7 @@ test_sfr (void)
+   SFR_32 = 0x12345678;
+   SFR_32 -= 0x02040608;
+   ASSERT (SFR_32 == 0x10305070);
+-#if 0 // bug #4070
++#if defined (__SDCC_mcs51) // bug #4070: the fix is in sdas8051
+   ASSERT (SFR_16 == 0x1030);
+ #endif
+ #endif

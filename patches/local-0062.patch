@@ -1,0 +1,323 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 16 Dec 2026 00:10:12 -0800
+Subject: [PATCH] [local #0062] Keep the return type's pointer in function type
+ names such as char *(void)
+
+For a pointer before a function declarator, abstract_declarator set the
+pointer type to a code pointer. That pointer is part of the return type,
+so the type name char *(void) was a function that returns a pointer to
+code memory. As the operand of typeof and as a parameter's type, it did
+not match the declarator char *f (void), and sdcc reported error 91 for
+the second declaration. The rule does not set the pointer type now. A
+pointer to a function, as in int (*(int))(long), becomes a code pointer
+in changePointer.
+
+For an empty parameter list after a declarator,
+function_abstract_declarator appended the function to the first part of
+the declarator and discarded the other parts. int (*(int))() became a
+function that returns a function, which is error 366, and int (*[2])()
+became an array of functions. The rule now appends the function to the
+last part, as the rule for a list with parameters does.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCC.y                                    |   7 +-
+ support/regression/tests/function-type-name.c | 161 ++++++++++++++++++
+ support/valdiag/tests/function-type-name.c    |  93 ++++++++++
+ 3 files changed, 257 insertions(+), 4 deletions(-)
+ create mode 100644 support/regression/tests/function-type-name.c
+ create mode 100644 support/valdiag/tests/function-type-name.c
+
+diff --git a/src/SDCC.y b/src/SDCC.y
+index 047453519..4e4130716 100644
+--- a/src/SDCC.y
++++ b/src/SDCC.y
+@@ -1962,8 +1962,6 @@ abstract_declarator
+             ;
+           p->next = $1;
+           $$ = $2;
+-          if (IS_PTR ($1) && IS_FUNC ($2))
+-            DCL_TYPE ($1) = CPOINTER;
+         }
+    ;
+ 
+@@ -2036,9 +2034,10 @@ function_abstract_declarator
+      }
+    | direct_abstract_declarator '(' ')' {
+      // $1 must be a pointer to a function
+-     sym_link *p=newLink(DECLARATOR);
++     sym_link *p=newLink(DECLARATOR), *q;
+      DCL_TYPE(p) = FUNCTION;
+-     $1->next=p;
++     for (q = $1; q->next; q = q->next);
++     q->next=p;
+    }
+    | '('
+         {
+diff --git a/support/regression/tests/function-type-name.c b/support/regression/tests/function-type-name.c
+new file mode 100644
+index 000000000..4dfaed98b
+--- /dev/null
++++ b/support/regression/tests/function-type-name.c
+@@ -0,0 +1,161 @@
++/* function-type-name.c
++   A function type name such as char *(char *) or int (*(int))() gives the
++   type of the function declarator that has an identifier at the same place.
++   The type names here are operands of typeof and typeof_unqual and types of
++   parameters without a name.
++ */
++
++#include <testfwk.h>
++
++#ifdef __SDCC
++#pragma std_c23
++#elif !defined (__STDC_VERSION__) || __STDC_VERSION__ < 202311L
++#define SKIP_C23
++#endif
++
++#ifndef SKIP_C23
++
++typeof_unqual (int (int)) incr;
++typeof_unqual (int (int)) *pincr = incr;
++typeof_unqual (int (*)(int)) pincr2 = incr;
++
++typeof (int (int)) decr;
++typeof (int (int)) *pdecr = decr;
++
++/* The parameters keep their order. */
++typeof (long (char, long)) diff;
++typeof_unqual (long (long, char)) rdiff;
++
++/* The pointer belongs to the return type. */
++typeof (char *(char *)) next;
++typeof_unqual (char *(char *)) *pnext = next;
++
++typeof (int (void)) seven;
++typeof_unqual (int ()) eight;
++
++int nine (...);
++typeof (int (...)) *pnine = nine;
++typeof_unqual (int (*)(...)) pnine2 = nine;
++
++/* The empty parameter list belongs to the function that the return type
++   points to. */
++typeof (int (*(int))()) pick;
++
++/* Parameters of function type do not need names. */
++int apply (int (int), int);
++char *applyNext (char *(char *), char *);
++
++static char buf[3];
++
++int
++incr (int i)
++{
++  return i + 1;
++}
++
++int
++decr (int i)
++{
++  return i - 1;
++}
++
++long
++diff (char c, long l)
++{
++  return l - c;
++}
++
++long
++rdiff (long l, char c)
++{
++  return c - l;
++}
++
++char *
++next (char *p)
++{
++  return p + 1;
++}
++
++int
++seven (void)
++{
++  return 7;
++}
++
++int
++eight (void)
++{
++  return 8;
++}
++
++int
++nine (...)
++{
++  return 9;
++}
++
++int
++(*pick (int i)) (void)
++{
++  return i ? seven : eight;
++}
++
++int
++apply (int f (int), int i)
++{
++  return f (i);
++}
++
++char *
++applyNext (char *g (char *), char *p)
++{
++  return g (p);
++}
++
++#endif
++
++void
++testTypeofUnqual (void)
++{
++#ifndef SKIP_C23
++  ASSERT (incr (10) == 11);
++  ASSERT (pincr (20) == 21);
++  ASSERT (pincr2 (30) == 31);
++  ASSERT (rdiff (100000L, 3) == -99997L);
++  buf[1] = 5;
++  ASSERT (*pnext (buf) == 5);
++  ASSERT (eight () == 8);
++  ASSERT (pnine2 (1, 2L) == 9);
++#endif
++}
++
++void
++testTypeof (void)
++{
++#ifndef SKIP_C23
++  typeof (int (int i)) *p = decr;
++
++  ASSERT (decr (10) == 9);
++  ASSERT (pdecr (20) == 19);
++  ASSERT (p (30) == 29);
++  ASSERT (diff (3, 100000L) == 99997L);
++  buf[2] = 6;
++  ASSERT (*next (buf + 1) == 6);
++  ASSERT (seven () == 7);
++  ASSERT (pnine (1, 2L) == 9);
++  ASSERT (pick (1) () == 7);
++  ASSERT (pick (0) () == 8);
++#endif
++}
++
++void
++testParameter (void)
++{
++#ifndef SKIP_C23
++  ASSERT (apply (incr, 1) == 2);
++  ASSERT (apply (decr, 1) == 0);
++  buf[1] = 4;
++  ASSERT (*applyNext (next, buf) == 4);
++#endif
++}
+diff --git a/support/valdiag/tests/function-type-name.c b/support/valdiag/tests/function-type-name.c
+new file mode 100644
+index 000000000..4c7fb63ea
+--- /dev/null
++++ b/support/valdiag/tests/function-type-name.c
+@@ -0,0 +1,93 @@
++/* function-type-name.c
++
++   A function type name gives the type of the function declarator that has an
++   identifier at the same place. A second declaration with that declarator is
++   accepted, and a declaration with another type is an error.
++ */
++
++#pragma std_c23
++
++#ifdef TEST1
++int foo (int);
++typeof_unqual (int (*)(int)) pfoo1;
++typeof_unqual (int (int)) foo;
++typeof_unqual (int (int)) *pfoo2;
++typeof (int (int)) foo;
++typeof (int (int)) *pfoo3;
++typeof (int (*)(int)) pfoo4;
++#endif
++
++#ifdef TEST2
++typeof (int (void)) f0;
++int f0 (void);
++typeof (int ()) f1;
++int f1 (void);
++typeof (char *(char *, long)) f2;
++char *f2 (char *, long);
++typeof (int (int, ...)) f3;
++int f3 (int, ...);
++typeof (int (...)) f4;
++int f4 (...);
++typeof (int (*(int))(long)) f5;
++int (*f5 (int))(long);
++typeof (void (int (int), char *(void))) f6;
++void f6 (int (*)(int), char *(*)(void));
++typeof (int (*)(...)) p7;
++int (*p7)(...);
++void f8 (int (int), char *(void));
++void f8 (int (*)(int), char *(*)(void));
++#endif
++
++#ifdef TEST3
++/* A pointer before a parameter list belongs to the return type. */
++typeof (char *(void)) f1;
++char *f1 (void);
++typeof (char **(int)) f2;
++char **f2 (int);
++void f3 (char *(void));
++void f3 (char *(*)(void));
++#endif
++
++#ifdef TEST4
++typeof (char *(void)) g; /* IGNORE */
++char g (void); /* ERROR */
++#endif
++
++#ifdef TEST5
++/* An empty parameter list applies to the whole declarator before it. */
++typeof (int (*(int))()) f;
++int (*f (int))(void);
++typedef int (*R)(void);
++R (*p)(int);
++typeof (int (*(*)(int))()) p;
++R a[2];
++typeof (int (*[2])()) a;
++static_assert (sizeof (int (*[2])()) == sizeof (int (*[2])(void)));
++#endif
++
++#ifdef TEST6
++typeof (int (int)) g; /* IGNORE */
++long g (int); /* ERROR */
++#endif
++
++#ifdef TEST7
++typeof (int (int, long)) g; /* IGNORE */
++int g (long, int); /* ERROR */
++#endif
++
++#ifdef TEST8
++int z = sizeof (int (int)); /* ERROR */
++#endif
++
++#ifdef TEST9
++/* Functions do not return arrays. */
++typeof (int (int)[3]) g; /* ERROR */
++#endif
++
++#ifdef TEST10
++/* Tags that a parameter list declares have prototype scope. */
++typeof (int (struct s { int i; } *)) g;
++struct s { char c; };
++void h (int (struct t { int i; } *));
++struct t { char c; };
++#endif

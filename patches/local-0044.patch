@@ -46,10 +46,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bitwise-bitfield.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 511d0f691..978f1fd75 100644
+index 331cf93e1..5e5f5a293 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -4440,7 +4440,7 @@ syncLitSignedness (ast *tree, RESULT_TYPE resultType)
+@@ -4445,7 +4445,7 @@ syncLitSignedness (ast *tree, RESULT_TYPE resultType)
       signedness, and computeType() gives a type that can hold the result.
       '&' with an unsigned char is the exception, because its result is from
       0 to 255 for both values of the literal. */
@@ -59,10 +59,10 @@ index 511d0f691..978f1fd75 100644
        resultType != RESULT_TYPE_CHAR && resultType != RESULT_TYPE_BOOL && resultType != RESULT_TYPE_IFX &&
        !(tree->opval.op == '&' && SPEC_USIGN (LTYPE (tree))))
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index 1b5a98e13..58c647e02 100644
+index 160a0afbe..85ab85b7d 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -2889,6 +2889,45 @@ computeTypeOr (sym_link *etype1, sym_link *etype2, sym_link *reType)
+@@ -2915,6 +2915,45 @@ computeTypeOr (sym_link *etype1, sym_link *etype2, sym_link *reType)
    return reType;
  }
  
@@ -108,7 +108,7 @@ index 1b5a98e13..58c647e02 100644
  /*------------------------------------------------------------------*/
  /* gatherPtrTypeQual - add all type qualifiers from type pointed to */
  /*                     by "from" to type pointed to by "to"         */
-@@ -3183,6 +3222,7 @@ computeType (sym_link * type1, sym_link * type2, RESULT_TYPE resultType, int op)
+@@ -3209,6 +3248,7 @@ computeType (sym_link * type1, sym_link * type2, RESULT_TYPE resultType, int op)
              case ':':
                if (!IS_BITFIELD (etype1) && !IS_BITFIELD (etype2))
                  return computeTypeOr (etype1, etype2, reType);

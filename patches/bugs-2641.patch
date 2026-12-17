@@ -42,19 +42,22 @@ operand. The three constants get their values, and the fourth
 initializer gets error 2.
 
 Adds tests/bug-2641.c to the regression tests and to the valdiag tests.
+Enables the program of tests/bug-2747.c, whose initializer is the
+address of a row of an array that is a struct member (bug #2747).
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCglue.c                      | 147 ++++++++++++++++++++++++
  src/SDCCval.c                       |   4 +
  support/regression/tests/bug-2641.c | 172 ++++++++++++++++++++++++++++
+ support/regression/tests/bug-2747.c |   4 +-
  support/valdiag/tests/bug-2641.c    |  48 ++++++++
- 4 files changed, 371 insertions(+)
+ 5 files changed, 372 insertions(+), 3 deletions(-)
  create mode 100644 support/regression/tests/bug-2641.c
  create mode 100644 support/valdiag/tests/bug-2641.c
 
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index 1f0a7f9b3..f618babf5 100644
+index ccbfcf02b..80e1e4469 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
 @@ -540,6 +540,149 @@ initValPointer (ast *expr)
@@ -219,10 +222,10 @@ index 1f0a7f9b3..f618babf5 100644
      {
        if (expr)
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index 5128668cf..aa1087511 100644
+index 7a917e928..00dbfaa48 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
-@@ -3686,6 +3686,8 @@ valForArray (ast * arrExpr)
+@@ -3972,6 +3972,8 @@ valForArray (ast * arrExpr)
          }
        else
          return NULL;
@@ -231,7 +234,7 @@ index 5128668cf..aa1087511 100644
      }
    else if (!IS_AST_SYM_VALUE (arrExpr->left))
      return NULL;
-@@ -3781,6 +3783,8 @@ valForStructElem (ast * structT, ast * elemT)
+@@ -4067,6 +4069,8 @@ valForStructElem (ast * structT, ast * elemT)
          }
        else
          return NULL;
@@ -418,6 +421,29 @@ index 000000000..9c147dce3
 +  ASSERT (absolute[1] == (unsigned int XDATA *)(0x1200 - sizeof (unsigned int)));
 +  ASSERT (absoluteMember == (unsigned char XDATA *)(0x1200 + sizeof (struct s) + 2));
 +}
+diff --git a/support/regression/tests/bug-2747.c b/support/regression/tests/bug-2747.c
+index 1295a86a8..5268012f5 100644
+--- a/support/regression/tests/bug-2747.c
++++ b/support/regression/tests/bug-2747.c
+@@ -4,7 +4,6 @@
+ 
+ #include <testfwk.h>
+ 
+-#if 0
+ struct {
+  unsigned char ep_0_out_buf[2][8];
+ } ep_buffers;
+@@ -14,9 +13,8 @@ struct ep0 {
+ };
+ 
+ struct ep0 ep0_buf = { ep_buffers.ep_0_out_buf[0] };
+-#endif
+ 
+ void testBug(void)
+ {
+-  ASSERT(1);
++  ASSERT(ep0_buf.out == &ep_buffers.ep_0_out_buf[0][0]);
+ }
 diff --git a/support/valdiag/tests/bug-2641.c b/support/valdiag/tests/bug-2641.c
 new file mode 100644
 index 000000000..cc6816878

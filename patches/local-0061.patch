@@ -1,0 +1,343 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 9 Dec 2026 13:31:53 -0800
+Subject: [PATCH] [local #0061] Report a pointer that initializes an integer
+ once, at the line of the initializer
+
+Since r17399, decorateType() inserts an implicit cast when a pointer is
+assigned to an integer, and checkPtrCast() reports warnings 155 and 322
+at the cast's location. The cast got the assignment's location. In a
+function, the assignments that createIvalType() makes for the members
+and elements of an aggregate do not have a line number when they are
+decorated, and the assignments that expandInlineFuncs() makes for an
+inline function's parameters never have one. For
+    struct s x = {.b = p};
+    unsigned a[2] = {p, 0};
+    r = sizeof ((struct s){.b = p});
+    r = f (p);
+where f is an inline function with an integer parameter, sdcc reported
+both warnings with the location "-:0".
+
+The cast now gets the right operand's location when the assignment
+does not have a line number. The same case of decorateType() uses the
+right operand's line number in that way for the diagnostics about
+pointer target types.
+
+ast2iCode() ran checkPtrCast() a second time for each cast of the tree,
+through geniCodeCast(). vwerror() prints a message once for each file
+and line, so the second run printed its diagnostics only when the
+tree's line numbers changed after decorateType() had run.
+gatherAutoInit() gives the tree of an initializer the declaration's
+line number. For
+    struct s x = {
+      .b = p
+    };
+sdcc therefore reported warning 322 at the line of the initializer and
+again at the line of the declaration. It reported the diagnostics of an
+explicit cast in such a list at both lines too. ast2iCode() now
+generates the cast without the second check.
+
+Adds the valdiag test pointer-initializes-integer.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCast.c                                 |   8 +-
+ src/SDCCicode.c                               |  24 +-
+ .../tests/pointer-initializes-integer.c       | 209 ++++++++++++++++++
+ 3 files changed, 235 insertions(+), 6 deletions(-)
+ create mode 100644 support/valdiag/tests/pointer-initializes-integer.c
+
+diff --git a/src/SDCCast.c b/src/SDCCast.c
+index fb3c77fd7..ed1d7a622 100644
+--- a/src/SDCCast.c
++++ b/src/SDCCast.c
+@@ -7209,10 +7209,14 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+       if (IS_INTEGRAL (LTYPE (tree)) && !IS_BOOLEAN (LTYPE (tree)) &&
+           IS_PTR (RTYPE (tree)))
+         {
++          /* In a function, assignments that initialize a member, an element,
++             or a parameter of an inline function do not have a line number. */
++          ast *loc = tree->lineno ? tree : tree->right;
++
+           tree->right = newNode (CAST, newAst_LINK (copyLinkChain (LTYPE (tree))), tree->right);
+           tree->right->values.cast.implicitCast = 1;
+-          tree->right->lineno = tree->right->left->lineno = tree->lineno;
+-          tree->right->filename = tree->right->left->filename = tree->filename;
++          tree->right->lineno = tree->right->left->lineno = loc->lineno;
++          tree->right->filename = tree->right->left->filename = loc->filename;
+           tree->right = decorateType (tree->right, RESULT_TYPE_NONE, reduceTypeAllowed);
+         }
+ 
+diff --git a/src/SDCCicode.c b/src/SDCCicode.c
+index 9ef3c6721..f813f3bf8 100644
+--- a/src/SDCCicode.c
++++ b/src/SDCCicode.c
+@@ -2135,10 +2135,12 @@ geniCodeRValue (operand * op, bool force)
+ }
+ 
+ /*-----------------------------------------------------------------*/
+-/* geniCodeCast - changes the value from one type to another       */
++/* geniCodeCastChecked - changes the value from one type to        */
++/*                       another. CHECKED is true when             */
++/*                       checkPtrCast() has run for this cast      */
+ /*-----------------------------------------------------------------*/
+ static operand *
+-geniCodeCast (sym_link *type, operand *op, bool implicit)
++geniCodeCastChecked (sym_link *type, operand *op, bool implicit, bool checked)
+ {
+   iCode *ic;
+   sym_link *optype;
+@@ -2185,7 +2187,8 @@ geniCodeCast (sym_link *type, operand *op, bool implicit)
+       return operandFromValue (valCastLiteral (type, operandLitValue (op), operandLitValueUll (op)), false);
+     }
+ 
+-  checkPtrCast (type, optype, implicit, IS_OP_LITERAL (op) && !operandLitValue (op));
++  if (!checked)
++    checkPtrCast (type, optype, implicit, IS_OP_LITERAL (op) && !operandLitValue (op));
+ 
+   /* A float converts to _Bool by comparison with zero. */
+   if (IS_FLOAT (optype) && (IS_BOOL (type) || (IS_SPEC (type) && SPEC_NOUN (type) == V_BBITFIELD)))
+@@ -2198,6 +2201,15 @@ geniCodeCast (sym_link *type, operand *op, bool implicit)
+   return IC_RESULT (ic);
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* geniCodeCast - changes the value from one type to another       */
++/*-----------------------------------------------------------------*/
++static operand *
++geniCodeCast (sym_link *type, operand *op, bool implicit)
++{
++  return geniCodeCastChecked (type, op, implicit, false);
++}
++
+ /*-----------------------------------------------------------------*/
+ /* geniCodeLabel - will create a Label                             */
+ /*-----------------------------------------------------------------*/
+@@ -5077,7 +5089,11 @@ ast2iCode (ast * tree, int lvl)
+         operand *source = geniCodeRValue (right, false);
+         if (tree->values.cast.semDeref)
+           recordPointerCheck (source, NULL, POINTER_DEREFERENCE);
+-        return geniCodeCast (operandType (left), source, false);
++        /* decorateType() has run checkPtrCast() for each cast of the tree.
++           A second run would repeat the diagnostics of a cast in an
++           initializer at the declaration's line, which the initializer's
++           tree gets after decorateType(). */
++        return geniCodeCastChecked (operandType (left), source, false, true);
+       }
+ #endif
+ 
+diff --git a/support/valdiag/tests/pointer-initializes-integer.c b/support/valdiag/tests/pointer-initializes-integer.c
+new file mode 100644
+index 000000000..fe1774888
+--- /dev/null
++++ b/support/valdiag/tests/pointer-initializes-integer.c
+@@ -0,0 +1,209 @@
++/* pointer-initializes-integer.c
++
++   A pointer that initializes an integer member, element, or parameter of
++   an inline function without a cast gets warning 155 at the line of the
++   initializer. It gets warning 322 at that line as well when the integer
++   type cannot represent all values of the pointer type.
++ */
++
++struct s
++{
++  unsigned char a;
++  unsigned long b;
++};
++
++struct n
++{
++  unsigned char a;
++  unsigned char b;
++};
++
++int *gp;
++char gc;
++unsigned long r;
++
++/* Members and elements of automatic objects. */
++#ifdef TEST1
++void
++a1 (void)
++{
++  struct s x = {.b = gp}; /* WARNING(SDCC) */ /* IGNORE(GCC) */
++
++  r = x.b;
++}
++
++void
++a2 (void)
++{
++  struct s x = {1, gp}; /* WARNING(SDCC) */ /* IGNORE(GCC) */
++
++  r = x.b;
++}
++
++void
++a3 (void)
++{
++  unsigned long a[2] = {gp, 0}; /* WARNING(SDCC) */ /* IGNORE(GCC) */
++
++  r = a[0];
++}
++
++void
++a4 (void)
++{
++  struct s x[2] = {
++    {1, 2},
++    {.b = gp} /* WARNING(SDCC) */ /* IGNORE(GCC) */
++  };
++
++  r = x[1].b;
++}
++#endif
++
++/* Members and elements of compound literals. */
++#ifdef TEST2
++void
++c1 (void)
++{
++  r = ((struct s){.b = gp}).b; /* WARNING(SDCC) */ /* IGNORE(GCC) */
++}
++
++void
++c2 (void)
++{
++  r = sizeof ((struct s){.b = gp}); /* WARNING(SDCC) */ /* IGNORE(GCC) */
++}
++
++void
++c3 (void)
++{
++  r = sizeof ((unsigned long[]){gp, 0}); /* WARNING(SDCC) */ /* IGNORE(GCC) */
++}
++#endif
++
++/* A member of an object with static storage duration in a function. */
++#ifdef TEST3
++struct i
++{
++  unsigned char a;
++  unsigned int b;
++};
++
++void
++s1 (void)
++{
++  static struct i x = {.b = &gc}; /* WARNING(SDCC) */ /* IGNORE(GCC) */
++
++  r = x.b;
++}
++#endif
++
++/* An integer type that cannot represent all values of the pointer type. */
++#ifdef TEST4
++void
++n1 (void)
++{
++  struct n x = {.b = gp}; /* WARNING(SDCC) */ /* DIAG(SDCC, 155) */ /* DIAG(SDCC, 322) */ /* IGNORE(GCC) */
++
++  r = x.b;
++}
++
++void
++n2 (void)
++{
++  unsigned char a[2] = {gp, 0}; /* WARNING(SDCC) */ /* DIAG(SDCC, 155) */ /* DIAG(SDCC, 322) */ /* IGNORE(GCC) */
++
++  r = a[0];
++}
++
++void
++n3 (void)
++{
++  r = sizeof ((struct n){.b = gp}); /* WARNING(SDCC) */ /* DIAG(SDCC, 155) */ /* DIAG(SDCC, 322) */ /* IGNORE(GCC) */
++}
++#endif
++
++/* A parameter of an inline function. */
++#ifdef TEST5
++static inline unsigned long
++same (unsigned long u) /* IGNORE(GCC) */
++{
++  return u;
++}
++
++void
++i1 (void)
++{
++  r = same (gp); /* WARNING(SDCC) */ /* IGNORE(GCC) */
++}
++#endif
++
++/* An assignment in a statement. */
++#ifdef TEST6
++void
++e1 (void)
++{
++  unsigned long u;
++
++  u = gp; /* WARNING(SDCC) */ /* IGNORE(GCC) */
++  r = u;
++}
++#endif
++
++/* A cast does not need a diagnostic. */
++#ifdef TEST7
++void
++k1 (void)
++{
++  struct s x = {.b = (unsigned long)gp};
++  unsigned long a[2] = {(unsigned long)gp, 0};
++
++  r = x.b + a[0] + sizeof ((struct s){.b = (unsigned long)gp});
++}
++#endif
++
++/* Initializers on a line after the line of the declaration or of the
++   compound literal. Each gets its diagnostics at its own line only. */
++#ifdef TEST8
++void
++m1 (void)
++{
++  struct n x = {
++    .a = 1,
++    .b = gp /* WARNING(SDCC) */ /* DIAG(SDCC, 155) */ /* DIAG(SDCC, 322) */ /* IGNORE(GCC) */
++  };
++
++  r = x.b;
++}
++
++void
++m2 (void)
++{
++  unsigned char a[2] = {
++    0,
++    gp /* WARNING(SDCC) */ /* DIAG(SDCC, 155) */ /* DIAG(SDCC, 322) */ /* IGNORE(GCC) */
++  };
++
++  r = a[1];
++}
++
++void
++m3 (void)
++{
++  r = ((struct n){
++    .a = 1,
++    .b = gp /* WARNING(SDCC) */ /* DIAG(SDCC, 155) */ /* DIAG(SDCC, 322) */ /* IGNORE(GCC) */
++  }).b;
++}
++
++void
++m4 (void)
++{
++  struct n x = {
++    .a = 1,
++    .b = (unsigned char)gp /* WARNING(SDCC) */ /* DIAG(SDCC, 322) */ /* IGNORE(GCC) */
++  };
++
++  r = x.b;
++}
++#endif

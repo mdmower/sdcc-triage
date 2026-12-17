@@ -41,7 +41,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/compound-literal-eval.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 0522ead73..d8b1f3462 100644
+index 13d8ae23f..637354e4e 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
 @@ -79,6 +79,7 @@ ast *optimizeGetWord (ast *, RESULT_TYPE);
@@ -52,7 +52,7 @@ index 0522ead73..d8b1f3462 100644
  void gatherImplicitVariables (ast *, ast *);
  void PA (ast * t);
  int inInitMode = 0;
-@@ -2125,6 +2126,12 @@ gatherAutoInit (symbol * autoChain, ast * block, int *stack)
+@@ -2217,6 +2218,12 @@ gatherAutoInit (symbol * autoChain, ast * block, int *stack)
            // if this is a constexpr, keep the ival for compile-time evaluation
            if (!(IS_CONSTEXPR (sym->etype)))
              sym->ival = NULL;
@@ -65,7 +65,7 @@ index 0522ead73..d8b1f3462 100644
            if (init)
              init = newNode (NULLOP, init, work);
            else
-@@ -3359,6 +3366,76 @@ getLeftResultType (ast * tree, RESULT_TYPE resultType)
+@@ -3471,6 +3478,76 @@ getLeftResultType (ast * tree, RESULT_TYPE resultType)
      }
  }
  
@@ -142,7 +142,7 @@ index 0522ead73..d8b1f3462 100644
  /*------------------------------------------------------------------*/
  /* gatherImplicitVariables:  adds the symbols created by            */
  /*            replaceAstWithTemporary to the declarations list of   */
-@@ -3418,9 +3495,18 @@ gatherImplicitVariables (ast *tree, ast *block)
+@@ -3530,9 +3607,18 @@ gatherImplicitVariables (ast *tree, ast *block)
            /* Check the supplied initialiser before lowering the compound literal. */
            checkNullInitialiser (tempsym);
            AST_SYMBOL (tree)->iscomplit = false;
@@ -162,10 +162,10 @@ index 0522ead73..d8b1f3462 100644
    /* before continuing down the tree, and mark them out-of-scope again   */
    /* on the way back up */
 diff --git a/src/SDCCsymt.h b/src/SDCCsymt.h
-index ef855e8f0..495abf623 100644
+index a1c9ec331..005f101c7 100644
 --- a/src/SDCCsymt.h
 +++ b/src/SDCCsymt.h
-@@ -326,6 +326,7 @@ typedef struct symbol
+@@ -327,6 +327,7 @@ typedef struct symbol
    unsigned undefined:1;             /* undefined variable                */
    bool implicitaddtoblock:1;        /* implicit temporary to be added to block later, once that block exists */
    unsigned iscomplit:1;             /* is a temporary symbol for a compound literal */

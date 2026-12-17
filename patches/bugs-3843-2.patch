@@ -18,7 +18,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bug-3843-2.c
 
 diff --git a/src/SDCCpeeph.c b/src/SDCCpeeph.c
-index 416fd7255..84afe7be2 100644
+index 3e27565b5..02121d992 100644
 --- a/src/SDCCpeeph.c
 +++ b/src/SDCCpeeph.c
 @@ -479,8 +479,21 @@ FBYNAME (labelJTInRange)

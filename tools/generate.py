@@ -611,7 +611,9 @@ def main():
         if cat in FIX_CATEGORIES and not e["commits"]:
             problems.append("tickets/%s.md is in a fix category and does not have a commit in "
                             "the series" % k)
-        if e["commits"] and cat not in FIX_CATEGORIES + ("resolved",):
+        # An entry that trunk made "resolved" or "fixed-upstream" can keep a commit of the
+        # series, which then has the tests that upstream did not take.
+        if e["commits"] and cat not in FIX_CATEGORIES + ("resolved", "fixed-upstream"):
             problems.append("tickets/%s.md has commits and category %s" % (k, cat))
 
     out = Output(args.check)

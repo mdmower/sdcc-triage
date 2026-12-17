@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Tue, 15 Dec 2026 23:22:48 -0800
+Subject: [PATCH] [bugs #4248] Test a compound literal whose address a
+ declaration's initializer passes to a function
+
+bug-4248.c reads the literal after the call that stores into it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ support/regression/tests/bug-4248.c | 32 +++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+ create mode 100644 support/regression/tests/bug-4248.c
+
+diff --git a/support/regression/tests/bug-4248.c b/support/regression/tests/bug-4248.c
+new file mode 100644
+index 000000000..dd6567218
+--- /dev/null
++++ b/support/regression/tests/bug-4248.c
+@@ -0,0 +1,32 @@
++/* bug-4248.c
++   A compound literal whose address is passed to a function in the
++   initializer of a declaration was initialized a second time after the call,
++   overwriting what the function had stored in it.
++ */
++
++#include <testfwk.h>
++
++#ifdef __SDCC
++#pragma std_c99
++#endif
++
++static unsigned *
++init (unsigned *p)
++{
++  *p = 42;
++  return p;
++}
++
++static unsigned
++test (void)
++{
++  unsigned *const p = init (&(unsigned){0});
++
++  return *p;
++}
++
++void
++testBug (void)
++{
++  ASSERT (test () == 42);
++}

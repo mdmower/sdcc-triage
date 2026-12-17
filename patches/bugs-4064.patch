@@ -20,7 +20,7 @@ not the argument:
       __asm__("movx @dptr, a");
     }
 
-createFunction() now gives warning 379 (W_INLINE_ASM_PARM) for each
+createFunction() now gives warning 385 (W_INLINE_ASM_PARM) for each
 parameter that the C code of such a function does not use, or uses only
 in a cast to void. The warning is for the definitions of functions that
 are inline, do not have variable arguments, and contain assembler code
@@ -40,10 +40,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/bug-4064.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 5e5913d8f..0fc21c83c 100644
+index 8f117964e..fb3c77fd7 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -8940,6 +8940,48 @@ markInlineStatics (ast * tree)
+@@ -8963,6 +8963,48 @@ markInlineStatics (ast * tree)
    markInlineStatics (tree->right);
  }
  
@@ -92,7 +92,7 @@ index 5e5913d8f..0fc21c83c 100644
  /*------------------------------------------------------------*/
  /* createFunctionDecl - Handle all of a function declaration  */
  /*                      except for the function body.         */
-@@ -9013,6 +9055,7 @@ createFunction (symbol * name, ast * body)
+@@ -9036,6 +9078,7 @@ createFunction (symbol * name, ast * body)
    int stack = 0;
    sym_link *fetype;
    iCode *piCode = NULL;
@@ -100,7 +100,7 @@ index 5e5913d8f..0fc21c83c 100644
  
    if (!name)
      return NULL;
-@@ -9062,7 +9105,11 @@ createFunction (symbol * name, ast * body)
+@@ -9085,7 +9128,11 @@ createFunction (symbol * name, ast * body)
    inlineState.count = 0;
    /* The body from createExternalDefinition() is a copy of funcTree, where the calls of inline functions are expanded already */
    if (!name->funcTree)
@@ -113,7 +113,7 @@ index 5e5913d8f..0fc21c83c 100644
  
    gatherImplicitVariables (body, NULL); /* move implicit variables into blocks */
  
-@@ -9088,6 +9135,19 @@ createFunction (symbol * name, ast * body)
+@@ -9111,6 +9158,19 @@ createFunction (symbol * name, ast * body)
    SNPRINTF (name->rname, sizeof (name->rname), "%s%s", port->fun_prefix, name->name);
  
    body = resolveSymbols (body); /* resolve the symbols */
@@ -134,30 +134,30 @@ index 5e5913d8f..0fc21c83c 100644
  
    /* save the stack information */
 diff --git a/src/SDCCerr.c b/src/SDCCerr.c
-index cc0c04750..da06393e8 100644
+index 7ca247e55..e834506aa 100644
 --- a/src/SDCCerr.c
 +++ b/src/SDCCerr.c
-@@ -821,6 +821,8 @@ struct
-      "initialiser for constexpr integer object is not an integer constant expression", 0},
-   {W_NULL_TO_NONOPTIONAL, ERROR_LEVEL_WARNING,
-      "null pointer constant converted to a pointer whose referenced type is not '_Optional'-qualified", 1},
+@@ -831,6 +831,8 @@ struct
+      "identifier with linkage cannot have variably modified type", 0},
+   {E_VMT_MEMBER, ERROR_LEVEL_ERROR,
+      "structure or union member cannot have variably modified type", 0},
 +  {W_INLINE_ASM_PARM, ERROR_LEVEL_WARNING,
 +     "inline function '%s' contains assembler code, and its C code does not read parameter '%s'; the calling convention does not apply where the function is inlined", 0},
  };
  
  /* -------------------------------------------------------------------------------
 diff --git a/src/SDCCerr.h b/src/SDCCerr.h
-index 666f763b1..a3f3e74ad 100644
+index 3aaa6758c..2c160f8e7 100644
 --- a/src/SDCCerr.h
 +++ b/src/SDCCerr.h
-@@ -407,6 +407,7 @@ enum {
-   E_SIZEOF_FUNCTION            = 376, // sizeof applied to a function type
-   E_CONSTEXPR_INTEGER          = 377, // constexpr integer requires integer constant expression
-   W_NULL_TO_NONOPTIONAL        = 378, // null pointer constant converted to a pointer whose referenced type is not '_Optional'-qualified
-+  W_INLINE_ASM_PARM            = 379, // inline function contains assembler code and has a parameter that its C code does not read
- 
+@@ -414,6 +414,7 @@ enum {
+   E_VLA_COMPOUND_LITERAL       = 382, // compound literal cannot have variable length array type
+   E_VMT_LINKAGE                 = 383, // identifier with linkage cannot have variably modified type
+   E_VMT_MEMBER                  = 384, // structure or union member cannot have variably modified type
++  W_INLINE_ASM_PARM             = 385, // inline function contains assembler code and has a parameter that its C code does not read
    // If you get a merge conflict here, some #pragma disable_warning in support/valdiag and support/regression will likely need to be adapted to the resolution. Check there!
  
+   // don't touch this!
 diff --git a/support/valdiag/tests/bug-4064.c b/support/valdiag/tests/bug-4064.c
 new file mode 100644
 index 000000000..ebdd46ef5

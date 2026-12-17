@@ -34,10 +34,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bug-2691.c
 
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index 3538286aa..27aac00f6 100644
+index bd8f525c2..5ab3a57f3 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
-@@ -3065,7 +3065,10 @@ geniCodeAddressOf (operand *op)
+@@ -3076,7 +3076,10 @@ geniCodeAddressOf (operand *op)
    sym_link *optype = operandType (op);
    sym_link *opetype = getSpec (optype);
  

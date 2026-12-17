@@ -53,10 +53,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/unreachable-volatile.c
 
 diff --git a/src/SDCCopt.c b/src/SDCCopt.c
-index 1d8f0dca3..56092fb4e 100644
+index f0660e2e7..b00eb559d 100644
 --- a/src/SDCCopt.c
 +++ b/src/SDCCopt.c
-@@ -2097,10 +2097,19 @@ killiCode (eBBlock **ebbs, int i, int count, iCode *ic)
+@@ -2096,10 +2096,19 @@ killiCode (eBBlock **ebbs, int i, int count, iCode *ic)
        /* and change the operator instead */
        ic->op = DUMMY_READ_VOLATILE;
        /* keep only the volatile operands */
@@ -75,9 +75,9 @@ index 1d8f0dca3..56092fb4e 100644
 +            bitVectUnSetBit (OP_USES (ic->right), ic->key);
 +          ic->right = NULL;
 +        }
+       ic->result = NULL;
      }
    else
-     {
 diff --git a/support/regression/tests/unreachable-volatile.c b/support/regression/tests/unreachable-volatile.c
 new file mode 100644
 index 000000000..ecaf76252

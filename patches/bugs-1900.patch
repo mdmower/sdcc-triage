@@ -53,10 +53,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bug-1900.c
 
 diff --git a/src/SDCC.y b/src/SDCC.y
-index 9fb1717af..48479f012 100644
+index 0b14e6ab5..047453519 100644
 --- a/src/SDCC.y
 +++ b/src/SDCC.y
-@@ -2671,6 +2671,11 @@ external_declaration
+@@ -2657,6 +2657,11 @@ external_declaration
          }
     | declaration
          {
@@ -68,7 +68,7 @@ index 9fb1717af..48479f012 100644
            ignoreTypedefType = 0;
            if ($1 && $1->type && IS_FUNC($1->type))
              {
-@@ -2692,6 +2697,8 @@ external_declaration
+@@ -2678,6 +2683,8 @@ external_declaration
            if (!($1 && $1->type && IFFUNC_ISBUILTIN ($1->type)))
              allocVariables ($1);
            cleanUpLevel (SymbolTab, 1);
@@ -78,10 +78,10 @@ index 9fb1717af..48479f012 100644
     | addressmod
          {
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 4325cdbf5..5e5913d8f 100644
+index 6230307e7..8f117964e 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -8555,7 +8555,9 @@ fixupInline (ast * tree, long level)
+@@ -8577,7 +8577,9 @@ fixupInline (ast * tree, long level)
  
    tree->level = level;
    tree->block = currBlockno;
@@ -92,7 +92,7 @@ index 4325cdbf5..5e5913d8f 100644
  
    /* Update symbols */
    if (IS_AST_VALUE (tree) && tree->opval.val->sym)
-@@ -8585,7 +8587,7 @@ fixupInline (ast * tree, long level)
+@@ -8607,7 +8609,7 @@ fixupInline (ast * tree, long level)
  
    /* Replace RETURN with optional assignment and a GOTO to the end */
    /* of the inlined function */
@@ -101,7 +101,7 @@ index 4325cdbf5..5e5913d8f 100644
      {
        ast *assignTree = NULL;
        ast *gotoTree;
-@@ -8803,7 +8805,8 @@ expandInlineFuncs (ast * tree, ast * block)
+@@ -8826,7 +8828,8 @@ expandInlineFuncs (ast * tree, ast * block)
            /*     retlab:                                               */
            /*   }                                                       */
            /* }                                                         */
@@ -111,7 +111,7 @@ index 4325cdbf5..5e5913d8f 100644
            argIndex = 0;
  
            for (; args; args = args->next, argIndex++)
-@@ -9027,6 +9030,7 @@ createFunction (symbol * name, ast * body)
+@@ -9050,6 +9053,7 @@ createFunction (symbol * name, ast * body)
    noLineno++;
  
    name->lastLine = lexLineno;
@@ -119,7 +119,7 @@ index 4325cdbf5..5e5913d8f 100644
    currFunc = name;
  
    /* set the stack pointer */
-@@ -9056,7 +9060,9 @@ createFunction (symbol * name, ast * body)
+@@ -9079,7 +9083,9 @@ createFunction (symbol * name, ast * body)
      werrorfl (name->fileDef, name->lineDef, W_INLINE_NAKED, name->name);
  
    inlineState.count = 0;
@@ -130,7 +130,7 @@ index 4325cdbf5..5e5913d8f 100644
  
    gatherImplicitVariables (body, NULL); /* move implicit variables into blocks */
  
-@@ -9166,6 +9172,57 @@ skipall:
+@@ -9189,6 +9195,57 @@ skipall:
    return NULL;
  }
  
@@ -189,11 +189,11 @@ index 4325cdbf5..5e5913d8f 100644
  /*-----------------------------------------------------------------*/
  /* ast_print : prints the ast (for debugging purposes)             */
 diff --git a/src/SDCCast.h b/src/SDCCast.h
-index d5a90ece6..b07ee6771 100644
+index 63d8c6015..6787e2b84 100644
 --- a/src/SDCCast.h
 +++ b/src/SDCCast.h
-@@ -222,6 +222,7 @@ ast *createRMW (ast *, unsigned, ast *);
- ast *createStructCopy (symbol *dest, ast *src);
+@@ -221,6 +221,7 @@ ast *replaceAstWithTemporary (ast ** treeptr);
+ ast *createRMW (ast *, unsigned, ast *);
  symbol * createFunctionDecl (symbol *);
  ast *createFunction (symbol *, ast *);
 +void createExternalDefinition (symbol *);
@@ -201,10 +201,10 @@ index d5a90ece6..b07ee6771 100644
  ast *createLabel (symbol *, ast *);
  ast *createCase (ast *, ast *, ast *);
 diff --git a/src/SDCCmain.c b/src/SDCCmain.c
-index 8b61ec9ab..3d4d07720 100644
+index c9795179a..5a2b43681 100644
 --- a/src/SDCCmain.c
 +++ b/src/SDCCmain.c
-@@ -2990,8 +2990,6 @@ main (int argc, char **argv, char **envp)
+@@ -2997,8 +2997,6 @@ main (int argc, char **argv, char **envp)
                  {
                    if (!sym->funcTree)
                      werrorfl (sym->fileDef, sym->lineDef, E_EXTERN_INLINE_NO_DEF, sym->name);
@@ -214,10 +214,10 @@ index 8b61ec9ab..3d4d07720 100644
              }
          }
 diff --git a/src/SDCCmem.c b/src/SDCCmem.c
-index c93580bd7..e0f3bd444 100644
+index 0c440e3f2..8217b480e 100644
 --- a/src/SDCCmem.c
 +++ b/src/SDCCmem.c
-@@ -1046,6 +1046,9 @@ deallocLocal (symbol *csym)
+@@ -1049,6 +1049,9 @@ deallocLocal (symbol *csym)
          werror (W_NO_REFERENCE,
                  currFunc ? currFunc->name : "(unknown)",
                  "local variable", sym->name);
@@ -228,10 +228,10 @@ index c93580bd7..e0f3bd444 100644
        deleteSym (SymbolTab, sym, sym->name);
      }
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index d4b4235b2..e813c24f2 100644
+index 91cbd79ca..7174464de 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -1811,6 +1811,7 @@ addSymChain (symbol **symHead)
+@@ -1852,6 +1852,7 @@ addSymChain (symbol **symHead)
              {
                FUNC_ISINLINE (sym->type) = FUNC_ISINLINE (csym->type);
                sym->funcTree = csym->funcTree;
@@ -240,10 +240,10 @@ index d4b4235b2..e813c24f2 100644
            else if (!csym->cdef && !sym->cdef && IS_EXTERN (sym->etype))
              {
 diff --git a/src/SDCCsymt.h b/src/SDCCsymt.h
-index 177d1b771..9a13870d2 100644
+index a222c90a6..1ff510e7d 100644
 --- a/src/SDCCsymt.h
 +++ b/src/SDCCsymt.h
-@@ -429,6 +429,8 @@ typedef struct symbol
+@@ -424,6 +424,8 @@ typedef struct symbol
    int recvSize;                     /* size of first argument  */
    struct bitVect *clashes;          /* overlaps with what other symbols */
    struct ast *funcTree;             /* function body ast if inlined */

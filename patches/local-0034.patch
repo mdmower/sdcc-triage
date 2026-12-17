@@ -55,10 +55,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/pointer-space-alias.c
 
 diff --git a/src/SDCCcse.c b/src/SDCCcse.c
-index 366929380..e48e63ecb 100644
+index dcee002e4..a1a464f23 100644
 --- a/src/SDCCcse.c
 +++ b/src/SDCCcse.c
-@@ -605,6 +605,10 @@ DEFSETFUNC (ifFromGlobalAliasableByPtr)
+@@ -600,6 +600,10 @@ DEFSETFUNC (ifFromGlobalAliasableByPtr)
      return 1;
    else if (cdp->fromGlobal & (1 << decl))
      return 1;
@@ -69,7 +69,7 @@ index 366929380..e48e63ecb 100644
    else
      return 0;
  }
-@@ -634,7 +638,9 @@ DEFSETFUNC (ifDefGlobalAliasableByPtr)
+@@ -629,7 +633,9 @@ DEFSETFUNC (ifDefGlobalAliasableByPtr)
    if (decl == GPOINTER)
      return 1;
    map = SPEC_OCLS (getSpec (operandType (cdp->sym)));

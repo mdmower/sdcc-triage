@@ -34,10 +34,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/funptr-struct-return-xstack.c
 
 diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
-index e80887a93..e9e9598fc 100644
+index d8e96de6d..56b699a18 100644
 --- a/src/mcs51/gen.c
 +++ b/src/mcs51/gen.c
-@@ -4504,9 +4504,19 @@ genPcall (iCode * ic)
+@@ -4527,9 +4527,19 @@ genPcall (iCode * ic)
    // Adjust stack pointer for the hidden pointer parameter.
    if (bigreturn)
      {
