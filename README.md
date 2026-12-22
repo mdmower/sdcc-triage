@@ -21,7 +21,7 @@ Its head is [`83a759a55`](https://github.com/mdmower/sdcc/commits/83a759a5599313
 | [Fixes](fix.md) | 31 |
 | [Fixes that need a decision](fix-decision.md) | 49 |
 | [Analyzed, not fixed](unresolved.md) | 7 |
-| [Problems without a ticket and without a patch](unreported.md) | 5 |
+| [Problems without a ticket and without a patch](unreported.md) | 9 |
 | [Resolved](resolved.md) | 55 |
 
 495 more open tickets are still to be investigated, and those about the mcs51 port are investigated first.
