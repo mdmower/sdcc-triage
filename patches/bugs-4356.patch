@@ -1,0 +1,447 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Mon, 21 Dec 2026 22:25:41 -0800
+Subject: [PATCH] [bugs #4356] Accept initializer lists that leave out the
+ braces of a nested struct, union, or array
+
+createIvalStruct(), createIvalArray(), printIvalStruct(), and printIvalArray() take each entry of a brace list for one member or element. C lets a list leave out the braces of a member or an element that is a struct, a union, or an array, and its entries are then for the subobjects of that member or element (C11 6.7.9p20). These functions got such a list as it was written, so
+
+    struct T { struct { int i; } h; };
+    int f (void) { return ((struct T){42}).h.i; }
+
+got errors 47 and 35, and "int m[2][2] = {1, 2, 3};" got error 69. The list {0} for a struct whose first member is a struct was rejected too. In
+
+    struct { struct { char x, y; } pair; char z; } s = {.pair.x = 4, 5};
+
+z got the 5 in place of pair.y, without a diagnostic.
+
+checkInitialiserObject() already finds the subobject for each entry. It now reports a list that leaves out braces, and checkInitialiserDesignators() then gives the emitters the resolved list, as it does for a type with an anonymous struct or union. An entry behind the last subobject gets warning 147.
+
+An array without a length takes its length from the list. addSymChain() counted the entries, so "char m[][2] = {1, 2, 3};" got three elements. It now resolves a list that leaves out braces before it counts.
+
+The check takes the types of the expressions in a list to tell an entry for a whole struct from an entry for its first member. In
+
+    struct P h (void), c[1] = {h ()}, d;
+
+beginDeclaratorScope() added c to the symbol table at the comma, and the check then ran before h was declared, which gave warning 112. A declarator with a brace list for a struct, a union, or an array now waits for the end of the declaration when an earlier declarator is a function.
+
+checkNullIval() takes the 0 of {} with list2expr(), because a resolved list has it in the braces of a subobject.
+
+Adds tests/bug-4356.c to the regression tests and to the valdiag tests.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCast.c                       |   3 +-
+ src/SDCCsymt.c                      |  28 +++++
+ src/SDCCval.c                       |  40 +++++--
+ support/regression/tests/bug-4356.c | 164 ++++++++++++++++++++++++++++
+ support/valdiag/tests/bug-4356.c    |  62 +++++++++++
+ 5 files changed, 288 insertions(+), 9 deletions(-)
+ create mode 100644 support/regression/tests/bug-4356.c
+ create mode 100644 support/valdiag/tests/bug-4356.c
+
+diff --git a/src/SDCCast.c b/src/SDCCast.c
+index 29de502bb..85b3ac025 100644
+--- a/src/SDCCast.c
++++ b/src/SDCCast.c
+@@ -4467,8 +4467,9 @@ checkNullIval (sym_link *type, initList *ilist)
+ {
+   if (!ilist || ilist->type == INIT_HOLE || ilist->isempty)
+     {
++      /* the 0 of {} is in the braces of a subobject when the list is resolved */
+       if (ilist && ilist->isempty)
+-        ilist->init.deep->init.node->nullToNonoptionalChecked = true;
++        list2expr (ilist)->nullToNonoptionalChecked = true;
+       return;
+     }
+   if (IS_PTR (type))
+diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
+index 7174464de..b2d92cb9c 100644
+--- a/src/SDCCsymt.c
++++ b/src/SDCCsymt.c
+@@ -1634,6 +1634,27 @@ addSymChain (symbol **symHead)
+             continue;
+         }
+ 
++      /* The initializer gives the length of the array. An entry that is not in
++         the braces of an element can be for a part of one, and
++         int a[][2] = { 1, 2, 3 } has three entries for two elements. Such a list
++         is resolved before its entries are counted. An entry can have the address
++         of the array, so the symbol is in the table while the list is walked. */
++      if (IS_ARRAY (sym->type) && !DCL_ELEM (sym->type) && IS_AGGREGATE (sym->type->next) &&
++          sym->ival && sym->ival->type == INIT_DEEP)
++        {
++          initList *entry;
++
++          for (entry = sym->ival->init.deep; entry; entry = entry->next)
++            if (entry->type != INIT_DEEP || (entry->designation && entry->designation->next))
++              break;
++          if (entry)
++            {
++              addSym (SymbolTab, sym, sym->name, sym->level, sym->block, false);
++              checkInitialiserDesignators (sym);
++              deleteSym (SymbolTab, sym, sym->name);
++            }
++        }
++
+       if (!sym->level && !(IS_SPEC (sym->etype) && IS_TYPEDEF (sym->etype)))
+         elemsFromIval = checkDecl (sym, 0);
+       else
+@@ -6522,6 +6543,13 @@ beginDeclaratorScope (sym_link *declSpecs, symbol *initDeclList)
+   for (earlier = next; earlier; earlier = earlier->next)
+     if (!strcmp (earlier->name, sym->name))
+       return initDeclList;
++  /* addSymChain() takes the types of the expressions in the brace list of a struct,
++     a union, or an array. An expression can call a function of this declaration,
++     which is added at the end of the declaration, so this declarator waits too. */
++  if (sym->ival && sym->ival->type == INIT_DEEP && IS_AGGREGATE (type))
++    for (earlier = next; earlier; earlier = earlier->next)
++      if (IS_FUNC (earlier->type))
++        return initDeclList;
+ 
+   sym->next = NULL;
+   prepareDeclarationSymbol (NULL, declSpecs, sym);
+diff --git a/src/SDCCval.c b/src/SDCCval.c
+index 6814a0838..5e19b1db6 100644
+--- a/src/SDCCval.c
++++ b/src/SDCCval.c
+@@ -596,10 +596,13 @@ usesDeclaredInitialiserFields (sym_link *type)
+ /* The emitters get the resolved list of sym in place of the        */
+ /* original when warnDuplicates is set, so an entry behind the last */
+ /* subobject is diagnosed here and is not in the resolved list.     */
++/* Set *elided for an entry that initializes a subobject of a       */
++/* member or an element without the braces of that member or        */
++/* element, as 1 and 2 do in { 1, 2 } and 2 in { .pair.x = 1, 2 }.  */
+ /*------------------------------------------------------------------*/
+ static void
+ checkInitialiserObject (const symbol *sym, sym_link *type, initList *ilist, initList *resolved, bool *complete,
+-                        bool warnDuplicates, bool *hasBaseInitialiser)
++                        bool warnDuplicates, bool *hasBaseInitialiser, bool *elided)
+ {
+   if (!ilist || ilist->type != INIT_DEEP)
+     return;
+@@ -610,7 +613,7 @@ checkInitialiserObject (const symbol *sym, sym_link *type, initList *ilist, init
+         {
+           if (entry->designation)
+             werrorfl (entry->filename, entry->lineno, E_SCALAR_DESIGNATOR);
+-          checkInitialiserObject (sym, type, entry, NULL, complete, warnDuplicates, hasBaseInitialiser);
++          checkInitialiserObject (sym, type, entry, NULL, complete, warnDuplicates, hasBaseInitialiser, elided);
+         }
+       return;
+     }
+@@ -635,6 +638,8 @@ checkInitialiserObject (const symbol *sym, sym_link *type, initList *ilist, init
+             *complete = false;  /* Excess entries are checked elsewhere. */
+           continue;
+         }
++      /* The 2 of { 1, 2 } and of { .pair.x = 1, 2 } continues in pair. */
++      bool inner = !entry->designation && object->parent != &root;
+       /* For a structure whose first member is pair, { 1, 2 } descends
+          into pair before storing 1. With { { 1, 2 } } or { initial },
+          the first entry already initialises all of pair. */
+@@ -644,7 +649,11 @@ checkInitialiserObject (const symbol *sym, sym_link *type, initList *ilist, init
+           if (!child)
+             break;
+           object = child;
++          inner = true;
+         }
++      /* The emitters do not read the list of {}. */
++      if (inner && !ilist->isempty)
++        *elided = true;
+       if (resolved && *complete)
+         {
+           unsigned ordinal;
+@@ -663,14 +672,14 @@ checkInitialiserObject (const symbol *sym, sym_link *type, initList *ilist, init
+                 {
+                   slot->init.deep = NULL;
+                   slot->designatorsChecked = INITIALISER_RESOLVED;
+-                  checkInitialiserObject (sym, object->type, entry, slot, complete, warnDuplicates, hasBaseInitialiser);
++                  checkInitialiserObject (sym, object->type, entry, slot, complete, warnDuplicates, hasBaseInitialiser, elided);
+                 }
+               else
+-                checkInitialiserObject (sym, object->type, entry, NULL, complete, warnDuplicates, hasBaseInitialiser);
++                checkInitialiserObject (sym, object->type, entry, NULL, complete, warnDuplicates, hasBaseInitialiser, elided);
+             }
+         }
+       else
+-        checkInitialiserObject (sym, object->type, entry, NULL, complete, warnDuplicates, hasBaseInitialiser);
++        checkInitialiserObject (sym, object->type, entry, NULL, complete, warnDuplicates, hasBaseInitialiser, elided);
+       object = nextInitialiserObject (object);
+     }
+   releaseInitialiserCursor (object);
+@@ -695,7 +704,8 @@ hasNestedInitialiserOverride (const initList *ilist)
+ /*----------------------------------------------------------------------*/
+ /* checkInitialiserDesignators                                          */
+ /* Check a declaration's designators once. Keep a resolved list when    */
+-/* the emitter needs declared members or an earlier whole-object value. */
++/* the emitter needs declared members or an earlier whole-object value, */
++/* or when the list leaves out the braces of a member or an element.    */
+ /*----------------------------------------------------------------------*/
+ void
+ checkInitialiserDesignators (symbol *sym)
+@@ -713,12 +723,26 @@ checkInitialiserDesignators (symbol *sym)
+                        .designatorsChecked = INITIALISER_RESOLVED};
+   bool complete = true;
+   bool hasBaseInitialiser = false;
++  bool elided = false;
++  int errors = fatalError;
+   checkInitialiserObject (sym, type, ilist, resolve ? &resolved : NULL, &complete,
+-                          useDeclaredFields, automatic ? &hasBaseInitialiser : NULL);
++                          useDeclaredFields, automatic ? &hasBaseInitialiser : NULL, &elided);
++  /* The emitters take each entry of a brace list for one member or
++     element. For struct { struct { int x, y; } pair; } s = { 1, 2 }
++     (C11 6.7.9p20), give them the resolved list { { 1, 2 } }. A list
++     with an error is not walked again, which would repeat the error. */
++  bool resolveElided = elided && !useDeclaredFields && !hasBaseInitialiser && errors == fatalError;
++  if (resolveElided)
++    {
++      resolved.init.deep = NULL;
++      complete = true;
++      checkInitialiserObject (sym, type, ilist, &resolved, &complete,
++                              true, automatic ? &hasBaseInitialiser : NULL, &elided);
++    }
+   /* Keep the original list after a failed lookup such as .p.missing.
+      Also keep it if resolution found nothing to preserve: for an ordinary
+      named member, { .p.x = 1, .p.y = 2 } has no earlier copy of p. */
+-  if (complete && (useDeclaredFields || hasBaseInitialiser))
++  if (complete && (useDeclaredFields || hasBaseInitialiser || resolveElided))
+     {
+       ilist->init.deep = resolved.init.deep;
+       ilist->designatorsChecked = INITIALISER_RESOLVED;
+diff --git a/support/regression/tests/bug-4356.c b/support/regression/tests/bug-4356.c
+new file mode 100644
+index 000000000..2f0a56f00
+--- /dev/null
++++ b/support/regression/tests/bug-4356.c
+@@ -0,0 +1,164 @@
++/* bug-4356.c
++   Initializer lists that leave out the braces of a nested struct, union,
++   or array. The initializers of such a list are for the members or
++   elements of the nested object in their order, and the list continues
++   with the member or element behind the nested object (C11 6.7.9p20). The
++   list {0} for a struct whose first member is a struct is one of them.
++
++   Behind a designator for a member of a nested struct, the list continues
++   with the next member of that struct. An array without a length gets as
++   many elements as the list initializes, which can be fewer than the list
++   has entries.
++ */
++
++#include <testfwk.h>
++
++struct T { struct { int i; } h; };
++struct A { char a[2]; char z; };
++struct pair { char x; char y; };
++struct record { struct pair pair; char name[3]; char tail; };
++union U { struct pair p; int i; };
++struct W { union U u; char z; };
++struct B { struct { unsigned char lo : 3; unsigned char hi : 5; } f; char c; };
++struct O { struct record r; char t; };
++struct N { struct pair p; char z; };
++struct node { const struct node *next; char v; };
++
++static char forty = 40;
++
++static struct T st = {42};
++static struct N sn = {.p.x = 4, 5};
++static const struct A sa[2] = {40, 1, 2, 3};
++static const char sm[][2] = {1, 2, 3, 4, 5};
++static const struct record sr = {.pair.x = 4, 5, {"hi"}, 6};
++static const struct W sw = {1, 2, 3};
++static const struct B sb = {5, 17, 9};
++static const struct O so = {1, 2, "ab", 3, 4};
++static const struct node sl[] = {&sl[1], 1, 0, 2};
++
++static int
++literal (int i)
++{
++  return ((struct T){i}).h.i;
++}
++
++void
++testStatic (void)
++{
++  ASSERT (st.h.i == 42);
++  ASSERT (sn.p.x == 4 && sn.p.y == 5 && sn.z == 0);
++  ASSERT (sa[0].a[0] == 40 && sa[0].a[1] == 1 && sa[0].z == 2);
++  ASSERT (sa[1].a[0] == 3 && sa[1].a[1] == 0 && sa[1].z == 0);
++  ASSERT (sizeof (sm) == 6);
++  ASSERT (sm[0][1] == 2 && sm[1][0] == 3 && sm[2][0] == 5 && sm[2][1] == 0);
++  ASSERT (sr.pair.x == 4 && sr.pair.y == 5 && sr.tail == 6);
++  ASSERT (sr.name[0] == 'h' && sr.name[1] == 'i' && sr.name[2] == 0);
++  ASSERT (sw.u.p.x == 1 && sw.u.p.y == 2 && sw.z == 3);
++  ASSERT (sb.f.lo == 5 && sb.f.hi == 17 && sb.c == 9);
++  ASSERT (so.r.pair.x == 1 && so.r.pair.y == 2 && so.r.tail == 3 && so.t == 4);
++  ASSERT (so.r.name[0] == 'a' && so.r.name[1] == 'b' && so.r.name[2] == 0);
++  ASSERT (sizeof (sl) == 2 * sizeof (struct node));
++  ASSERT (sl[0].next == &sl[1] && sl[0].v == 1 && sl[1].next == 0 && sl[1].v == 2);
++}
++
++void
++testAuto (void)
++{
++  char v = forty;
++  struct T t = {42};
++  struct A a[2] = {v, 1, 2, 3};
++  static struct A s = {40, 1, 2};
++
++  ASSERT (literal (42) == 42);
++  ASSERT (t.h.i == 42);
++  ASSERT (a[0].a[0] == 40 && a[0].a[1] == 1 && a[0].z == 2);
++  ASSERT (a[1].a[0] == 3 && a[1].a[1] == 0 && a[1].z == 0);
++  ASSERT (s.a[0] == 40 && s.a[1] == 1 && s.z == 2);
++}
++
++void
++testArray (void)
++{
++  char v = forty;
++  char m[][2] = {v, 2, 3};
++  char q[2][2][2] = {{1}, {2, 3, 4}};
++  struct { char a[2]; char b; } w[] = {{1}, 2};
++
++  ASSERT (sizeof (m) == 4);
++  ASSERT (m[0][0] == 40 && m[0][1] == 2 && m[1][0] == 3 && m[1][1] == 0);
++  ASSERT (q[0][0][0] == 1 && q[0][0][1] == 0 && q[0][1][0] == 0 && q[0][1][1] == 0);
++  ASSERT (q[1][0][0] == 2 && q[1][0][1] == 3 && q[1][1][0] == 4 && q[1][1][1] == 0);
++  ASSERT (sizeof (w) == 6);
++  ASSERT (w[0].a[0] == 1 && w[0].a[1] == 0 && w[0].b == 0);
++  ASSERT (w[1].a[0] == 2 && w[1].a[1] == 0 && w[1].b == 0);
++  ASSERT (sizeof ((char[][2]){1, 2, 3}) == 4);
++  ASSERT (((char[][2]){v, 2, 3})[1][0] == 3);
++}
++
++void
++testDesignator (void)
++{
++  char v = forty;
++  struct record r = {.pair.x = v, 5, {"hi"}, 6};
++  struct N n = {.p.x = v, 5};
++  char d[2][2] = {[1][0] = 3, 4};
++  struct W w = {.u = 1, 2, .z = 3};
++
++  ASSERT (r.pair.x == 40 && r.pair.y == 5 && r.tail == 6);
++  ASSERT (r.name[0] == 'h' && r.name[1] == 'i' && r.name[2] == 0);
++  ASSERT (n.p.x == 40 && n.p.y == 5 && n.z == 0);
++  ASSERT (d[0][0] == 0 && d[0][1] == 0 && d[1][0] == 3 && d[1][1] == 4);
++  ASSERT (w.u.p.x == 1 && w.u.p.y == 2 && w.z == 3);
++}
++
++void
++testUnion (void)
++{
++  char v = forty;
++  union U u = {1, 2};
++  struct W w = {v, 2, 3};
++  struct B b = {5, 17, 9};
++
++  ASSERT (u.p.x == 1 && u.p.y == 2);
++  ASSERT (w.u.p.x == 40 && w.u.p.y == 2 && w.z == 3);
++  ASSERT (b.f.lo == 5 && b.f.hi == 17 && b.c == 9);
++}
++
++void
++testZero (void)
++{
++  struct N n = {0};
++  char z[2][2] = {5};
++
++  ASSERT (n.p.x == 0 && n.p.y == 0 && n.z == 0);
++  ASSERT (z[0][0] == 5 && z[0][1] == 0 && z[1][0] == 0 && z[1][1] == 0);
++}
++
++/* With --xstack, mcs51 functions that return a struct store it through a
++   wrong pointer. */
++#ifndef __SDCC_USE_XSTACK
++static struct pair
++makePair (void)
++{
++  struct pair p = {7, 8};
++
++  return p;
++}
++#endif
++
++void
++testWhole (void)
++{
++  struct pair p = {1, 2};
++  struct O o = {p, "ab", 3, 4};
++#ifndef __SDCC_USE_XSTACK
++  struct pair makePair (void), c[] = {makePair ()}, d = {3, 4};
++#endif
++
++  ASSERT (o.r.pair.x == 1 && o.r.pair.y == 2 && o.r.tail == 3 && o.t == 4);
++  ASSERT (o.r.name[0] == 'a' && o.r.name[1] == 'b' && o.r.name[2] == 0);
++#ifndef __SDCC_USE_XSTACK
++  ASSERT (sizeof (c) == 2);
++  ASSERT (c[0].x == 7 && c[0].y == 8 && d.x == 3 && d.y == 4);
++#endif
++}
+diff --git a/support/valdiag/tests/bug-4356.c b/support/valdiag/tests/bug-4356.c
+new file mode 100644
+index 000000000..a44db4b7d
+--- /dev/null
++++ b/support/valdiag/tests/bug-4356.c
+@@ -0,0 +1,62 @@
++/* bug-4356.c
++
++   An initializer list that leaves out the braces of a nested struct or
++   array does not get a diagnostic. An initializer behind the last member
++   or element is in excess, and the compiler gives a warning for it. A
++   designator for a member that has an initializer replaces that
++   initializer, and the compiler gives a warning for it too.
++ */
++
++struct in
++{
++  unsigned char x, y;
++};
++
++struct t
++{
++  struct in n;
++  unsigned char q;
++};
++
++/* objects with static storage */
++#ifdef TEST1
++struct t a = {1, 2, 3}; /* IGNORE(GCC) */
++const struct t b[] = {1, 2, 3, 4}; /* IGNORE(GCC) */
++unsigned char c[2][2] = {1, 2, 3}; /* IGNORE(GCC) */
++struct t d = {.n.x = 1, 2, 3};
++#endif
++
++/* automatic objects */
++#ifdef TEST2
++void f (void)
++{
++  struct t a = {1, 2, 3}; /* IGNORE(GCC) */
++  unsigned char c[2][2] = {1, 2, 3}; /* IGNORE(GCC) */
++  struct t d = {.n.x = 1, 2, 3};
++  (void) a;
++  (void) c;
++  (void) d;
++}
++#endif
++
++/* an initializer in excess */
++#ifdef TEST3
++struct t a = {1, 2, 3, 4}; /* WARNING */
++#endif
++
++#ifdef TEST4
++unsigned char c[2][2] = {1, 2, 3, 4, 5}; /* WARNING */
++#endif
++
++#ifdef TEST5
++void f (void)
++{
++  struct t a = {.n.x = 1, 2, 3, 4}; /* WARNING */
++  (void) a;
++}
++#endif
++
++/* a designator for a member that has an initializer */
++#ifdef TEST6
++struct t a = {1, 2, .n.x = 3}; /* WARNING(SDCC) */ /* IGNORE(GCC) */
++#endif

@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Mon, 21 Dec 2026 19:38:35 -0800
+Subject: [PATCH] [bugs #4301] Keep stores through pointers when a wide loop
+ counter is narrowed
+
+optimizeOpWidth() gives an unsigned loop counter that is wider than 16
+bits a 16-bit type when the loop uses the counter as an array index.
+Two places in that block handled a store through a pointer as an
+assignment to a variable, because both iCodes have the operator '='.
+
+To find an index, the block follows the first use of each result that
+is computed from the counter. At a store it continued with the store's
+result, which is the pointer. The store is itself a use of the pointer,
+so the test for an index compared the pointer with itself and
+succeeded. The block therefore also narrowed counters that their loops
+only store, as in *p = i.
+
+After it changes the counter's type, the block changes each assignment
+that reads the counter into a cast. A store became a cast whose result
+is the pointer's temporary, and killDeadCode() removed it. The loop in
+the ticket's function then counted and did not store, and neither did
+this loop:
+
+    for (uint32_t i = 0; i < 4; i++)
+      buf[i] = i;
+
+The block now stops following uses at a store through a pointer. A
+store that reads the counter keeps its operator, and prependCast()
+inserts a cast of the counter to its old type for the value.
+
+Enables the assertion in tests/bug-4301.c and adds three loops to that
+file.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCopt.c                       |  6 ++-
+ support/regression/tests/bug-4301.c | 74 ++++++++++++++++++++++++++++-
+ 2 files changed, 76 insertions(+), 4 deletions(-)
+
+diff --git a/src/SDCCopt.c b/src/SDCCopt.c
+index 7844007a4..c97376bbd 100644
+--- a/src/SDCCopt.c
++++ b/src/SDCCopt.c
+@@ -2631,10 +2631,12 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
+                     }
+                 }
+ 
++              /* Do not follow the result of a store through a pointer. That result is the pointer,
++                 and the store can use the previous result as its value instead. */
+               for (int i = 0;
+                    i < 8 && uic &&
+                    (uic->op == CAST && bitsForType (operandType (IC_RESULT (uic))) >= 16 ||
+-                    uic->op == '=' || uic->op == '+' || uic->op == LEFT_OP ||
++                    uic->op == '=' && !POINTER_SET (uic) || uic->op == '+' || uic->op == LEFT_OP ||
+                     uic->op == '*' && IS_OP_LITERAL (IC_RIGHT (uic)) && operandLitValue (IC_RIGHT (uic)) >= 1);
+                    i++)
+                 {
+@@ -2679,7 +2681,7 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
+                 continue;
+               if (uic->key == ic->key)
+                 continue;
+-              if (uic->op == '=')
++              if (uic->op == '=' && !POINTER_SET (uic))
+                 {
+                   uic->op = CAST;
+                   continue;
+diff --git a/support/regression/tests/bug-4301.c b/support/regression/tests/bug-4301.c
+index 2e9ec1d77..496489248 100644
+--- a/support/regression/tests/bug-4301.c
++++ b/support/regression/tests/bug-4301.c
+@@ -17,7 +17,77 @@ static uint32_t f(uint32_t a, uint32_t b)
+ void
+ testBug (void)
+ {
+-#if 0 // Bug not yet fixed
+     ASSERT(f(2, 0) == 0);
+-#endif
++}
++
++static uint32_t buf[4];
++
++/* The counter is the index and the value of the store. */
++static void
++indexAndValue (void)
++{
++    for (uint32_t i = 0; i < 4; i++)
++        buf[i] = i;
++}
++
++/* The counter is the value of a store through a pointer that the loop
++   does not change. */
++static void
++valueOnly (uint32_t *p)
++{
++    for (uint32_t i = 0; i < 4; i++)
++        *p = i;
++}
++
++/* One store has the counter as its index, and the other store has the
++   counter as its value. */
++static void
++twoStores (uint32_t *p)
++{
++    for (uint32_t i = 0; i < 3; i++)
++    {
++        buf[i] = 5;
++        *p = i;
++    }
++}
++
++static void
++fill (void)
++{
++    uint8_t j;
++
++    for (j = 0; j < 4; j++)
++        buf[j] = 0xa5a5a5a5;
++}
++
++void
++testIndexAndValue (void)
++{
++    uint8_t j;
++
++    fill ();
++    indexAndValue ();
++    for (j = 0; j < 4; j++)
++        ASSERT (buf[j] == j);
++}
++
++void
++testValueOnly (void)
++{
++    fill ();
++    valueOnly (&buf[2]);
++    ASSERT (buf[2] == 3);
++    ASSERT (buf[1] == 0xa5a5a5a5);
++    ASSERT (buf[3] == 0xa5a5a5a5);
++}
++
++void
++testTwoStores (void)
++{
++    fill ();
++    twoStores (&buf[3]);
++    ASSERT (buf[0] == 5);
++    ASSERT (buf[1] == 5);
++    ASSERT (buf[2] == 5);
++    ASSERT (buf[3] == 2);
+ }

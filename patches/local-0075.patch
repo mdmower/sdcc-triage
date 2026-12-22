@@ -1,0 +1,305 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Mon, 21 Dec 2026 22:16:56 -0800
+Subject: [PATCH] [local #0075] mcs51: pop r0 and r1 in the reverse order of
+ the pushes when &, |, or ^ exchanges its operands
+
+genAnd(), genOr(), and genXor() call aopOp() for the left operand and
+then for the right operand. When both operands are read through a
+pointer register, and r0 and r1 both have values that later code
+needs, the code pushes r0 for the left operand and r1 for the right
+operand. The three functions exchange their variables left and right
+when the left operand needs the accumulator, which operands in __pdata
+and on the external stack do. After an exchange they freed the
+operands in the order of the pushes, and r0 and r1 then had each
+other's values:
+
+    unsigned char __pdata a, b;
+
+    void f (unsigned char __idata *p, unsigned char __idata *q)
+    {
+      unsigned char t;
+
+      *p = 1;
+      *q = 2;
+      t = a & b;
+      p[1] = t;         /* stored in q[1] */
+      q[1] = t + 1;     /* stored in p[1] */
+    }
+
+    push ar0
+    mov  r0,#_a
+    push ar1
+    mov  r1,#_b
+    ...
+    pop  ar0
+    pop  ar1
+
+With --xstack, the parameters and local variables of a function are
+operands on the external stack, and the pointers to them are in r0
+and r1.
+
+The three functions now free IC_RIGHT (ic) and then IC_LEFT (ic),
+which have the order of the aopOp() calls. genPlus() and genCmpEq()
+exchange their operands back before they call freeAsmop(), for the
+same purpose.
+
+Adds tests/bitwise-pointer-registers.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/mcs51/gen.c                               |  18 +-
+ .../tests/bitwise-pointer-registers.c         | 198 ++++++++++++++++++
+ 2 files changed, 210 insertions(+), 6 deletions(-)
+ create mode 100644 support/regression/tests/bitwise-pointer-registers.c
+
+diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
+index d5f9de71c..cd2fb44ac 100644
+--- a/src/mcs51/gen.c
++++ b/src/mcs51/gen.c
+@@ -8563,9 +8563,11 @@ genAnd (iCode * ic, iCode * ifx)
+     }
+ 
+ release:
++  /* left and right can be exchanged. Free the operands in the reverse order of
++     aopOp (), so that r1 is popped before r0 when both are pushed. */
+   freeAsmop (result, NULL, ic, true);
+-  freeAsmop (right, NULL, ic, (RESULTONSTACK (ic) ? false : true));
+-  freeAsmop (left, NULL, ic, (RESULTONSTACK (ic) ? false : true));
++  freeAsmop (IC_RIGHT (ic), NULL, ic, (RESULTONSTACK (ic) ? false : true));
++  freeAsmop (IC_LEFT (ic), NULL, ic, (RESULTONSTACK (ic) ? false : true));
+ }
+ 
+ /*-----------------------------------------------------------------*/
+@@ -8962,9 +8964,11 @@ genOr (iCode * ic, iCode * ifx)
+     }
+ 
+ release:
++  /* left and right can be exchanged. Free the operands in the reverse order of
++     aopOp (), so that r1 is popped before r0 when both are pushed. */
+   freeAsmop (result, NULL, ic, true);
+-  freeAsmop (right, NULL, ic, (RESULTONSTACK (ic) ? false : true));
+-  freeAsmop (left, NULL, ic, (RESULTONSTACK (ic) ? false : true));
++  freeAsmop (IC_RIGHT (ic), NULL, ic, (RESULTONSTACK (ic) ? false : true));
++  freeAsmop (IC_LEFT (ic), NULL, ic, (RESULTONSTACK (ic) ? false : true));
+ }
+ 
+ /*-----------------------------------------------------------------*/
+@@ -9329,9 +9333,11 @@ genXor (iCode * ic, iCode * ifx)
+     }
+ 
+ release:
++  /* left and right can be exchanged. Free the operands in the reverse order of
++     aopOp (), so that r1 is popped before r0 when both are pushed. */
+   freeAsmop (result, NULL, ic, true);
+-  freeAsmop (right, NULL, ic, (RESULTONSTACK (ic) ? false : true));
+-  freeAsmop (left, NULL, ic, (RESULTONSTACK (ic) ? false : true));
++  freeAsmop (IC_RIGHT (ic), NULL, ic, (RESULTONSTACK (ic) ? false : true));
++  freeAsmop (IC_LEFT (ic), NULL, ic, (RESULTONSTACK (ic) ? false : true));
+ }
+ 
+ /*-----------------------------------------------------------------*/
+diff --git a/support/regression/tests/bitwise-pointer-registers.c b/support/regression/tests/bitwise-pointer-registers.c
+new file mode 100644
+index 000000000..f91ceff7f
+--- /dev/null
++++ b/support/regression/tests/bitwise-pointer-registers.c
+@@ -0,0 +1,198 @@
++/** bitwise-pointer-registers.c
++    The operators &, |, and ^ with both operands in memory, while two
++    pointers are in use for the stores around the operation. For mcs51,
++    operands in __pdata, in __idata, and on the stack are read through r0
++    and r1, and pointers to __idata and to the stack are in r0 and r1.
++ */
++
++#include <testfwk.h>
++
++static unsigned char __pdata pa, pb;
++static unsigned int __pdata wa, wb;
++static unsigned char __idata ia;
++static unsigned int __idata wi;
++static unsigned char __idata t1[2], t2[2];
++
++/* The value of the operation is stored through p and q. */
++static void
++andStore (unsigned char __idata *p, unsigned char __idata *q)
++{
++  unsigned char t;
++
++  *p = 1;
++  *q = 2;
++  t = pa & pb;
++  p[1] = t;
++  q[1] = t + 1;
++}
++
++static void
++orStore (unsigned char __idata *p, unsigned char __idata *q)
++{
++  unsigned char t;
++
++  *p = 1;
++  *q = 2;
++  t = pa | pb;
++  p[1] = t;
++  q[1] = t + 1;
++}
++
++static void
++xorStore (unsigned char __idata *p, unsigned char __idata *q)
++{
++  unsigned char t;
++
++  *p = 1;
++  *q = 2;
++  t = pa ^ ia;
++  p[1] = t;
++  q[1] = t + 1;
++}
++
++/* The operation is the condition of a branch. */
++static void
++andBranch (unsigned char __idata *p, unsigned char __idata *q)
++{
++  *p = 1;
++  *q = 2;
++  if (wa & wb)
++    {
++      p[1] = 3;
++      q[1] = 4;
++    }
++  else
++    {
++      p[1] = 5;
++      q[1] = 6;
++    }
++}
++
++static void
++orBranch (unsigned char __idata *p, unsigned char __idata *q)
++{
++  *p = 1;
++  *q = 2;
++  if (wa | wb)
++    {
++      p[1] = 3;
++      q[1] = 4;
++    }
++  else
++    {
++      p[1] = 5;
++      q[1] = 6;
++    }
++}
++
++static void
++xorBranch (unsigned char __idata *p, unsigned char __idata *q)
++{
++  *p = 1;
++  *q = 2;
++  if (wa ^ wi)
++    {
++      p[1] = 3;
++      q[1] = 4;
++    }
++  else
++    {
++      p[1] = 5;
++      q[1] = 6;
++    }
++}
++
++/* The operands are parameters, and the value is an element of a local
++   array. With stack-auto they are on the stack. */
++static unsigned long
++andElement (unsigned long a, unsigned long b, unsigned char k)
++{
++  unsigned long p[4] = { a, b, a & b, a + b };
++  return p[k];
++}
++
++static unsigned long
++orElement (unsigned long a, unsigned long b, unsigned char k)
++{
++  unsigned long p[4] = { a, b, a | b, a + b };
++  return p[k];
++}
++
++static unsigned long
++xorElement (unsigned long a, unsigned long b, unsigned char k)
++{
++  unsigned long p[4] = { a, b, a ^ b, a + b };
++  return p[k];
++}
++
++static void
++testStore (void)
++{
++  pa = 0x3c;
++  pb = 0x5a;
++  ia = 0x0f;
++
++  andStore (t1, t2);
++  ASSERT (t1[0] == 1 && t1[1] == 0x18);
++  ASSERT (t2[0] == 2 && t2[1] == 0x19);
++
++  orStore (t1, t2);
++  ASSERT (t1[0] == 1 && t1[1] == 0x7e);
++  ASSERT (t2[0] == 2 && t2[1] == 0x7f);
++
++  xorStore (t1, t2);
++  ASSERT (t1[0] == 1 && t1[1] == 0x33);
++  ASSERT (t2[0] == 2 && t2[1] == 0x34);
++}
++
++static void
++testBranch (void)
++{
++  wa = 0x0300;
++  wb = 0x0100;
++  wi = 0x0100;
++
++  andBranch (t1, t2);
++  ASSERT (t1[0] == 1 && t1[1] == 3);
++  ASSERT (t2[0] == 2 && t2[1] == 4);
++
++  orBranch (t1, t2);
++  ASSERT (t1[0] == 1 && t1[1] == 3);
++  ASSERT (t2[0] == 2 && t2[1] == 4);
++
++  xorBranch (t1, t2);
++  ASSERT (t1[0] == 1 && t1[1] == 3);
++  ASSERT (t2[0] == 2 && t2[1] == 4);
++
++  wa = 0x0200;
++  andBranch (t1, t2);
++  ASSERT (t1[0] == 1 && t1[1] == 5);
++  ASSERT (t2[0] == 2 && t2[1] == 6);
++
++  wa = 0x0100;
++  xorBranch (t1, t2);
++  ASSERT (t1[0] == 1 && t1[1] == 5);
++  ASSERT (t2[0] == 2 && t2[1] == 6);
++
++  wa = 0;
++  wb = 0;
++  orBranch (t1, t2);
++  ASSERT (t1[0] == 1 && t1[1] == 5);
++  ASSERT (t2[0] == 2 && t2[1] == 6);
++}
++
++static void
++testElement (void)
++{
++  ASSERT (andElement (0x11223344ul, 0x0a0b0c0dul, 2) == 0x00020004ul);
++  ASSERT (andElement (0x11223344ul, 0x0a0b0c0dul, 3) == 0x1b2d3f51ul);
++  ASSERT (andElement (0x11223344ul, 0x0a0b0c0dul, 0) == 0x11223344ul);
++
++  ASSERT (orElement (0x11223344ul, 0x0a0b0c0dul, 2) == 0x1b2b3f4dul);
++  ASSERT (orElement (0x11223344ul, 0x0a0b0c0dul, 3) == 0x1b2d3f51ul);
++  ASSERT (orElement (0x11223344ul, 0x0a0b0c0dul, 1) == 0x0a0b0c0dul);
++
++  ASSERT (xorElement (0x11223344ul, 0x0a0b0c0dul, 2) == 0x1b293f49ul);
++  ASSERT (xorElement (0x11223344ul, 0x0a0b0c0dul, 3) == 0x1b2d3f51ul);
++  ASSERT (xorElement (0x11223344ul, 0x0a0b0c0dul, 1) == 0x0a0b0c0dul);
++}

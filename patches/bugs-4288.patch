@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Mon, 21 Dec 2026 20:18:57 -0800
+Subject: [PATCH] [bugs #4288] Set the type operand of a cast that
+ optimizeOpWidth() narrows
+
+For a cast whose only use is a cast to a narrower integer type,
+optimizeOpWidth() gives the first cast's result the narrower type and
+changes the second cast into an assignment. The left operand of a cast
+is the type that it converts to, and the function left the wide type
+there. cseBBlock() converts a literal operand of a cast to the type in
+the left operand, and genCast() of mcs51 masks a _BitInt result by it.
+
+In
+
+    uint32_t r (uint16_t a) { int32_t y = 7; return (uint32_t)((int64_t)a * y); }
+
+optimizeOpWidth() narrows the multiplication to 32 bits and then the
+cast of y. The literal 7 kept the type long long and replaced the
+multiplication's right operand, and convilong() stopped with an
+internal error because the operand types differ. Other operators
+computed with the wide value. For an int16_t x that is known to be -1,
+(uint16_t)(int32_t)x / 2 gave 0xffff, and the correct result is 0x7fff.
+The remainder and the right shift of that operand were wrong too. For
+mcs51, (unsigned _BitInt(7))(unsigned int)x kept bit 7 of an unsigned
+char x.
+
+optimizeOpWidth() now sets the left operand to the narrower type. It
+does not narrow a cast from a floating or fixed-point type, because the
+type of that cast selects the support function. For a float outside the
+narrower type's range, the function for the narrower type gives another
+result. __fs2uint() returns 65535 for 70000, and the low 16 bits of the
+__fs2slong() result are 4464. Before this change the wide type in the
+left operand selected the function for the wide type, and cseBBlock()
+converted a literal operand to the wide type. For a float x that is
+known to be 70000, (uint16_t)(int32_t)x / 2 gave 35000, and the correct
+result is 2232.
+
+Enables the ticket's program in tests/bug-4288.c with assertions, and
+adds functions for these expressions to the file.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCopt.c                       | 10 ++++
+ support/regression/tests/bug-4288.c | 82 +++++++++++++++++++++++++++--
+ 2 files changed, 88 insertions(+), 4 deletions(-)
+
+diff --git a/src/SDCCopt.c b/src/SDCCopt.c
+index c97376bbd..48b9603c7 100644
+--- a/src/SDCCopt.c
++++ b/src/SDCCopt.c
+@@ -2725,6 +2725,12 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
+                   continue;
+                 }
+ 
++              /* A cast from a floating or fixed-point type keeps its type. A value in the */
++              /* wide type's range can be outside the narrower type's range, where the */
++              /* conversion to the narrower type is undefined. */
++              if (ic->op == CAST && (IS_FLOAT (operandType (IC_RIGHT (ic))) || IS_FIXED (operandType (IC_RIGHT (ic)))))
++                continue;
++
+               resultsize = bitsForType (resulttype);
+ 
+               /* There must be only one use of this first result */
+@@ -2843,6 +2849,10 @@ optimize:
+               sym = OP_SYMBOL (IC_RESULT (ic));
+               sym->type = nextresulttype;
+ 
++              /* The left operand of a cast is the type of its result */
++              if (ic->op == CAST)
++                IC_LEFT (ic) = operandFromLink (copyLinkChain (nextresulttype));
++
+               /* Insert casts on operands */
+               if (ic->op != CAST)
+                 {
+diff --git a/support/regression/tests/bug-4288.c b/support/regression/tests/bug-4288.c
+index 04f5d22ac..09bda218e 100644
+--- a/support/regression/tests/bug-4288.c
++++ b/support/regression/tests/bug-4288.c
+@@ -1,23 +1,97 @@
+ /* bug-4288.c
+-   Compilation regression reproducer for bug 4288.
++   optimizeOpWidth() gave the result of a cast a narrower type and left the
++   wide type in the cast's left operand, so a literal operand of the cast got
++   the wide type. A multiplication with that literal stopped the compiler with
++   an internal error, and a division, a remainder, and a right shift computed
++   with the wide value. For mcs51, a cast to a _BitInt type kept the bits
++   above the type's width.
+  */
+ 
+ #include <testfwk.h>
+ 
+ #include <stdint.h>
+ 
+-#if 0 // Bug not yet fixed
+ typedef int32_t V;
+ typedef uint32_t U;typedef uint32_t C;
+ typedef int64_t W;
+ static V frombits(U x){return x<=2147483647L?(V)x:(V)(-1-(V)(U)~x);}
+ int32_t f(int32_t a,int32_t b){V y=((V)(7L));return frombits((U)((W)(frombits((U)((uint16_t)(a))))*(W)(y)));}
++
++static uint32_t
++narrowMul (uint16_t a)
++{
++  int32_t y = 7;
++
++  return (uint32_t)((int64_t)a * y);
++}
++
++static uint16_t
++narrowDiv (void)
++{
++  int16_t x = -1;
++
++  return (uint16_t)(int32_t)x / 2;
++}
++
++static uint16_t
++narrowMod (void)
++{
++  int16_t x = -2;
++
++  return (uint16_t)(int32_t)x % 7;
++}
++
++static uint16_t
++narrowShift (void)
++{
++  int16_t x = -1;
++
++  return (uint16_t)(int32_t)x >> 1;
++}
++
++/* The cast from float stays a conversion to 32 bits. The library's conversion
++   from float to a 16-bit type does not give 70000 modulo 65536. */
++static uint16_t
++fromFloat (void)
++{
++  float x = 70000.0f;
++
++  return (uint16_t)(int32_t)x / 2;
++}
++
++static uint16_t
++fromFloatArg (float x)
++{
++  return (uint16_t)(int32_t)x;
++}
++
++#ifdef __SDCC
++static unsigned _BitInt(7)
++toBitInt (unsigned char x)
++{
++  return (unsigned _BitInt(7))(unsigned int)x;
++}
+ #endif
+ 
+ void
+ testBug (void)
+ {
+-#if 0 // Bug not yet fixed
+-    (void)f(0, 0);
++  ASSERT (f (0, 0) == 0);
++  ASSERT (f (0x00011234L, 5) == 0x7f6cL);
++  ASSERT (f (-1, 0) == 458745L);
++
++  ASSERT (narrowMul (0x1234) == 0x7f6cUL);
++  ASSERT (narrowMul (0xffff) == 458745UL);
++
++  ASSERT (narrowDiv () == 0x7fff);
++  ASSERT (narrowMod () == 0);
++  ASSERT (narrowShift () == 0x7fff);
++
++  ASSERT (fromFloat () == 2232);
++  ASSERT (fromFloatArg (70000.0f) == 4464);
++  ASSERT (fromFloatArg (-2.0f) == 0xfffe);
++
++#ifdef __SDCC
++  ASSERT (toBitInt (0xff) == 0x7f);
+ #endif
+ }

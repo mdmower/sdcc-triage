@@ -69,6 +69,13 @@ bugs-4249.patch	caed04fd75f2ed4e22a94412bbb36a7c8c2a5acc	r17331	[bugs #4249] The
 bugs-4253.patch	beda0172b8d6152a86f519026279e166c0360581	series	[bugs #4253] mcs51: keep the result of a call in A and B while registers are restored from the external stack
 bugs-4261.patch	a68ad82ad4113c406d8e58e180ac459dcccaa996	series	[bugs #4261] mcs51: do not give a bool cast result the registers of its operand
 bugs-4273.patch	0e83cf54cb95b7dd5e80e4262edcd1f65aa13681	r17449	[bugs #4273] Clear the pointer's use when killiCode() removes a pointer set
+bugs-4282.patch	465f19c4bdc8adc260c8041a03e9700e26dd181e	series	[bugs #4282] Use the type's range for a left shift that moves bits out of its result type
+bugs-4288.patch	9948b56009f215c3d4ae8c45157ece29df3e741c	series	[bugs #4288] Set the type operand of a cast that optimizeOpWidth() narrows
+bugs-4291.patch	27caa4ec45c8e548951ea0dd3616cede18f7acff	series	[bugs #4291] Compute the logical negation of float and _BitInt literals from their values
+bugs-4301.patch	9998155f386b0a1880469ffde7b76a1f674a766d	series	[bugs #4301] Keep stores through pointers when a wide loop counter is narrowed
+bugs-4332.patch	b09ac597ab998fa3989e121d185d11b29d1e4028	series	[bugs #4332] Compute the quotient and remainder of two literal operands with valDiv() and valMod()
+bugs-4352.patch	cd39b23c4ca69358152d72f970b44ec06653ffcb	series	[bugs #4352] Accept &* on an array that is reached through a pointer to an _Optional type
+bugs-4356.patch	701e7107140bca74a3fe8f480bebfea5b627ec96	series	[bugs #4356] Accept initializer lists that leave out the braces of a nested struct, union, or array
 feature-requests-342.patch	140783356e9a422bdabb183e626aaa24f23a4c89	series	[feature-requests #342] mcs51: do not emit initial data or code for all-zero initializers
 feature-requests-1038.patch	fc72789c854d47b2ecdb7afa60243e5f3cabfb6c	series	[feature-requests #1038] Compile a case range as one case with two bounds
 local-0001.patch	f27a751557d4d53861c3bb5ff50cc49dfa7e6b65	series	[local #0001] Initialize a pointer of any type with the label of a string literal
@@ -128,3 +135,5 @@ local-0060.patch	b41305fdd9e1a49759ecd1ad63315fdb478a50b5	series	[local #0060] D
 local-0061.patch	1f3dd86f9c48d4435c94736e26d95c3ea4686e71	series	[local #0061] Report a pointer that initializes an integer once, at the line of the initializer
 local-0062.patch	1a59427b168a4ae048d7ff1d27d057dbd4b263d2	series	[local #0062] Keep the return type's pointer in function type names such as char *(void)
 local-0063.patch	dd6a5ad9963cedc75e4c0fbf36756f0d62bb6d27	series	[local #0063] Take the result of a pointer set as a use when killiCode() removes the iCode
+local-0067.patch	2bf76d14ccfa2076870e79c690d834aeddeebcb2	series	[local #0067] Read identifiers after a typeof specifier as declarator names
+local-0075.patch	b90d7948e34e5f1360394821200697664dcd05fc	series	[local #0075] mcs51: pop r0 and r1 in the reverse order of the pushes when &, |, or ^ exchanges its operands
