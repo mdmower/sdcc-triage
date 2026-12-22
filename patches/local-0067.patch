@@ -56,7 +56,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/typeof-typedef-name.c
 
 diff --git a/src/SDCC.y b/src/SDCC.y
-index b8577df15..804bdd9d9 100644
+index d465219c8..888b6b076 100644
 --- a/src/SDCC.y
 +++ b/src/SDCC.y
 @@ -807,6 +807,7 @@ type_specifier_without_struct_or_union
@@ -67,7 +67,7 @@ index b8577df15..804bdd9d9 100644
       }          
     | FIXED16X16 {
                    $$=newLink(SPECIFIER);
-@@ -3283,6 +3284,7 @@ kr_declaration
+@@ -3291,6 +3292,7 @@ kr_declaration
           /* add the specifier list to the id */
           symbol *sym1 = prepareDeclarationSymbol (NULL, $1, $2);
           uselessDecl = true;

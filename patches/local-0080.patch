@@ -1,0 +1,315 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Tue, 22 Dec 2026 03:41:11 -0800
+Subject: [PATCH] [local #0080] Initialize the compound literals in
+ initializers of an inline function that another function inlines
+
+Since r17567 the code that stores the values of a compound literal is at
+the place of the literal. A function that inlined an inline function did
+not get this code for a literal in a declaration's initializer, or in
+another compound literal's initializer list, as in
+
+    static inline int sumPair (int a)
+    {
+      struct pt *p = &(struct pt) {a, a + 1};
+      return p->x + p->y;
+    }
+
+The function read the literal's object and did not store a and a + 1 in
+it. The external definition that a later declaration requires had the
+same fault.
+
+lowerCompoundLiteral() makes the code from the initializer of the symbol
+that it finds in the symbol table. The parser adds each literal's symbol
+there. For a copy of a function body, fixupInline() added the
+declarations of each block. A literal in an initializer is not among
+them, because gatherImplicitVariables() adds it to its block when the
+code for the initializer is made, which is after createFunction() saves
+the body. lowerCompoundLiteral() therefore found nothing for the copy.
+
+fixupInline() now adds the symbol of such a literal to the symbol table
+and processes the expressions in the literal's initializer.
+
+Adds tests/compound-literal-inline.c with literals for a struct, a
+scalar, and arrays in declarations, with a declaration in an inner block
+and in a for statement, with a literal in the initializer list of a
+struct and of another literal, with two copies of a function, with an
+inline function in an inline function, with a literal in a loop, and
+with the external definition.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCast.c                                 |  11 +
+ .../tests/compound-literal-inline.c           | 241 ++++++++++++++++++
+ 2 files changed, 252 insertions(+)
+ create mode 100644 support/regression/tests/compound-literal-inline.c
+
+diff --git a/src/SDCCast.c b/src/SDCCast.c
+index 02f16a2eb..ee6bf986f 100644
+--- a/src/SDCCast.c
++++ b/src/SDCCast.c
+@@ -8652,6 +8652,17 @@ fixupInline (ast *tree, long level, const set *actualArgs)
+       /* If the symbol is a label, we need to renumber it */
+       if (sym->islbl)
+         fixupInlineLabel (sym);
++
++      /* A compound literal in an initializer is not among a block's declarations until
++         gatherImplicitVariables() adds it there, and the loop over the declarations above
++         does not process it. lowerCompoundLiteral() searches the symbol table for its symbol,
++         where the parser added the original. */
++      if (sym->iscomplit)
++        {
++          addSym (SymbolTab, sym, sym->name, sym->level, sym->block, false);
++          if (sym->ival)
++            fixupInlineInDeclarators (sym->ival, level, actualArgs);
++        }
+     }
+ 
+   /* Update IFX target labels */
+diff --git a/support/regression/tests/compound-literal-inline.c b/support/regression/tests/compound-literal-inline.c
+new file mode 100644
+index 000000000..ff46225db
+--- /dev/null
++++ b/support/regression/tests/compound-literal-inline.c
+@@ -0,0 +1,241 @@
++/* compound-literal-inline.c
++   Compound literals in inline functions, in the initializer of a declaration
++   and in the initializer list of another literal. Each function that inlines
++   such a function stores the values of the literal, and so does the external
++   definition that a later declaration requires.
++ */
++
++#include <testfwk.h>
++
++struct pt
++{
++  int x;
++  int y;
++};
++
++struct outer
++{
++  struct pt *p;
++  int z;
++};
++
++static inline int
++sumPair (int a)
++{
++  struct pt *p = &(struct pt) {a, a + 1};
++
++  return p->x + p->y;
++}
++
++static int
++sumPair1 (int a)
++{
++  return sumPair (a);
++}
++
++static inline int
++scalar (int a)
++{
++  int *p = &(int) {a + 1};
++
++  return *p;
++}
++
++static int
++scalar1 (int a)
++{
++  return scalar (a);
++}
++
++static inline int
++array (int a)
++{
++  int *p = (int []) {a, a + 1, a + 2};
++
++  return p[0] + p[2];
++}
++
++static int
++array1 (int a)
++{
++  return array (a);
++}
++
++/* A literal with constant values */
++static inline unsigned char
++constants (unsigned char i)
++{
++  const unsigned char *t = (const unsigned char []) {3, 1, 4};
++
++  return t[i];
++}
++
++static unsigned char
++constants1 (unsigned char i)
++{
++  return constants (i);
++}
++
++/* A declaration in an inner block */
++static inline int
++innerBlock (int a)
++{
++  int r = 0;
++
++  if (a)
++    {
++      int *p = &(int) {a + 2};
++
++      r = *p;
++    }
++  return r;
++}
++
++static int
++innerBlock1 (int a)
++{
++  return innerBlock (a);
++}
++
++/* A declaration in a for statement */
++static inline int
++forDeclaration (int a)
++{
++  int sum = 0;
++
++  for (int *p = &(int) {a}; *p < a + 3; ++*p)
++    sum += *p;
++  return sum;
++}
++
++static int
++forDeclaration1 (int a)
++{
++  return forDeclaration (a);
++}
++
++void
++testDeclaration (void)
++{
++  ASSERT (sumPair1 (3) == 7);
++  ASSERT (sumPair1 (10) == 21);
++  ASSERT (scalar1 (4) == 5);
++  ASSERT (array1 (5) == 12);
++  ASSERT (constants1 (2) == 4);
++  ASSERT (innerBlock1 (4) == 6);
++  ASSERT (innerBlock1 (0) == 0);
++  ASSERT (forDeclaration1 (5) == 18);
++}
++
++static inline int
++nested (int a)
++{
++  struct outer o = {&(struct pt) {a, a * 2}, a + 5};
++
++  return o.p->x + o.p->y + o.z;
++}
++
++static int
++nested1 (int a)
++{
++  return nested (a);
++}
++
++static inline int
++nestedStatement (int a)
++{
++  struct outer *o;
++
++  o = &(struct outer) {&(struct pt) {a, a * 2}, a + 5};
++  return o->p->x + o->p->y + o->z;
++}
++
++static int
++nestedStatement1 (int a)
++{
++  return nestedStatement (a);
++}
++
++void
++testNested (void)
++{
++  ASSERT (nested1 (2) == 13);
++  ASSERT (nestedStatement1 (2) == 13);
++}
++
++/* Two copies of one inline function in a function */
++static int
++twoCopies (int a, int b)
++{
++  return sumPair (a) - sumPair (b);
++}
++
++/* An inline function that another inline function inlines */
++static inline int
++wrapper (int a)
++{
++  return sumPair (a + 1) + scalar (a);
++}
++
++static int
++wrapper1 (int a)
++{
++  return wrapper (a);
++}
++
++/* The literal gets its values in each iteration */
++static inline int
++loop (int a)
++{
++  int sum = 0;
++  unsigned char i;
++
++  for (i = 0; i < 3; i++)
++    {
++      int *p = &(int) {a + i};
++
++      sum += *p;
++    }
++  return sum;
++}
++
++static int
++loop1 (int a)
++{
++  return loop (a);
++}
++
++/* A literal in the argument of a call that is inlined */
++static int
++argument (int a)
++{
++  return sumPair ((int) {a + 2});
++}
++
++void
++testCopies (void)
++{
++  ASSERT (twoCopies (20, 4) == 32);
++  ASSERT (wrapper1 (6) == 22);
++  ASSERT (loop1 (10) == 33);
++  ASSERT (argument (1) == 7);
++}
++
++/* The external definition that a later declaration requires */
++inline int
++late (int a)
++{
++  struct pt *p = &(struct pt) {a, a + 1};
++
++  return p->x + p->y;
++}
++
++extern int late (int a);
++int (*volatile pLate) (int) = late;
++
++void
++testExternalDefinition (void)
++{
++  ASSERT (pLate (3) == 7);
++  ASSERT (late (4) == 9);
++}

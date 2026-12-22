@@ -50,7 +50,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/bug-3357.c
 
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index 07183a1f9..74e26e57e 100644
+index b2219fd10..c7c108df5 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
 @@ -1798,6 +1798,13 @@ addSymChain (symbol **symHead)

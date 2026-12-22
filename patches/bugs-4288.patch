@@ -46,10 +46,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  2 files changed, 88 insertions(+), 4 deletions(-)
 
 diff --git a/src/SDCCopt.c b/src/SDCCopt.c
-index c97376bbd..48b9603c7 100644
+index f7babccbb..3e5c7e9d7 100644
 --- a/src/SDCCopt.c
 +++ b/src/SDCCopt.c
-@@ -2725,6 +2725,12 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
+@@ -2728,6 +2728,12 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
                    continue;
                  }
  
@@ -62,7 +62,7 @@ index c97376bbd..48b9603c7 100644
                resultsize = bitsForType (resulttype);
  
                /* There must be only one use of this first result */
-@@ -2843,6 +2849,10 @@ optimize:
+@@ -2846,6 +2852,10 @@ optimize:
                sym = OP_SYMBOL (IC_RESULT (ic));
                sym->type = nextresulttype;
  

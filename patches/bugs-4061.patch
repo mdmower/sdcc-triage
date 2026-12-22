@@ -199,7 +199,7 @@ index 54530c5f4..7131b8cf0 100644
                    ebbs[blocknum]->defSet = bitVectSetBit (ebbs[blocknum]->defSet, newic->key);
                    freeBitVect (used);
 diff --git a/src/SDCCopt.c b/src/SDCCopt.c
-index b00eb559d..7844007a4 100644
+index 7f7dde32e..f7babccbb 100644
 --- a/src/SDCCopt.c
 +++ b/src/SDCCopt.c
 @@ -162,6 +162,7 @@ cnvToFcall (iCode * ic, eBBlock * ebp)
@@ -410,7 +410,7 @@ index b00eb559d..7844007a4 100644
  
    newic->next = ic;
    newic->prev = ic->prev;
-@@ -2835,6 +2861,7 @@ optimize:
+@@ -2840,6 +2866,7 @@ optimize:
                        OP_USES (IC_LEFT (ic)) = bitVectSetBit (OP_USES (IC_LEFT (ic)), ic->key);
                        newic->filename = ic->filename;
                        newic->lineno = ic->lineno;
@@ -418,7 +418,7 @@ index b00eb559d..7844007a4 100644
                        addiCodeToeBBlock (ebbs[i], newic, ic);
                      }
                    else
-@@ -2854,6 +2881,7 @@ optimize:
+@@ -2859,6 +2886,7 @@ optimize:
                        OP_USES (IC_RIGHT (ic)) = bitVectSetBit (OP_USES (IC_RIGHT (ic)), ic->key);
                        newic->filename = ic->filename;
                        newic->lineno = ic->lineno;

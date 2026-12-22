@@ -36,10 +36,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bitwise-unsigned-const.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 5e5f5a293..dc2a21a3e 100644
+index 43e9622de..9d8778e65 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -4456,6 +4456,12 @@ syncLitSignedness (ast *tree, RESULT_TYPE resultType)
+@@ -4490,6 +4490,12 @@ syncLitSignedness (ast *tree, RESULT_TYPE resultType)
          return;
      }
  

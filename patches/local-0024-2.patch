@@ -29,10 +29,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/designated-alternative-order.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index ed1d7a622..29de502bb 100644
+index 7c3ad9d88..0e98105a5 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -1369,6 +1369,15 @@ designatedIlist (sym_link *type, initList *ilist, initList **parts)
+@@ -1402,6 +1402,15 @@ designatedIlist (sym_link *type, initList *ilist, initList **parts)
    for (; iloop && SPEC_STRUCT (type)->type != UNION; iloop = iloop->next)
      if (iloop->designation)
        asis = false;
@@ -49,7 +49,7 @@ index ed1d7a622..29de502bb 100644
      return ilist->init.deep;
  
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index 00dbfaa48..7fca345b4 100644
+index b0992f0a8..3e8037472 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
 @@ -593,9 +593,12 @@ usesDeclaredInitialiserFields (sym_link *type)

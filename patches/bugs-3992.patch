@@ -36,7 +36,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bug-3992.c
 
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index 77757d2c3..59eab16d2 100644
+index dcf619693..0d9d18213 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
 @@ -2760,7 +2760,12 @@ leaveBlockScope (int block)

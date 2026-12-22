@@ -9,14 +9,14 @@ which the fix for bugs #3885 repaired.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- support/regression/MakeList | 6 ------
- 1 file changed, 6 deletions(-)
+ support/regression/MakeList | 5 -----
+ 1 file changed, 5 deletions(-)
 
 diff --git a/support/regression/MakeList b/support/regression/MakeList
-index 19311382d..f416401f0 100644
+index 74b102c24..2911fec4e 100644
 --- a/support/regression/MakeList
 +++ b/support/regression/MakeList
-@@ -442,12 +442,6 @@ EXCLUDE_pdk15-stack-auto += \
+@@ -462,11 +462,6 @@ EXCLUDE_pdk15-stack-auto += \
  	gte_20000910-1 \
  	gte_pr100453
  
@@ -25,7 +25,6 @@ index 19311382d..f416401f0 100644
 -	gte_pr30185
 -EXCLUDE_mcs51-large-stack-auto += \
 -	gte_pr30185
--
- # SDCC bug 3599
- EXCLUDE_s08-stack-auto += \
- 	tst_gcc-torture-execute-930628-1
+ 
+ # bug ?
+ EXCLUDE_pdk15 += \

@@ -1,127 +1,120 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
-Date: Fri, 4 Dec 2026 10:12:25 -0800
+Date: Tue, 22 Dec 2026 01:14:38 -0800
 Subject: [PATCH] [local #0003] Report the diagnostics for a compound literal
  in the operand of sizeof
 
-In a function, placeCompLitInit() discards the initialization of a
-compound literal in the operand of sizeof or _Countof, because the
-operand is not evaluated. sdcc reports part of the diagnostics for an
-initialization when it decorates the assignment to a scalar, and part
-when it generates the iCode of an assignment, in checkTypes() and
-geniCodeCast(). The initialization of such a literal was not decorated
-and did not become iCode, so sdcc accepted
+Since r17567, the initialization of a compound literal in a function
+is a part of the literal's expression. For a literal in the operand of
+sizeof or _Countof, decorateType() decorates the initialization and
+then replaces the operand with a constant, so sdcc does not generate
+iCode for it. sdcc reports part of the diagnostics for an
+initialization when it generates the iCode of an assignment, in
+checkTypes() and geniCodeCast(). For
 
-    char c;
+    return sizeof ((unsigned char){300});
+    return sizeof ((int *){5});
 
-    return sizeof ((int *){&c});
+sdcc did not report warning 158 for the first line, and it did not
+report warning 88 (154 for stm8 and z80) for the second line. Before
+r17567, sdcc reported both.
 
-without warning 244. It did not report warnings 158, 88, 154, 155,
-and 322 for such a literal either, and it accepted a literal of type
-void without error 124.
+The new function checkCompLitInit() runs when decorateType() replaces
+sizeof or _Countof with a constant. For each assignment in the
+initializers of the literals in the operand, it runs the checks of
+checkTypes() and geniCodeCast(): the range of a constant for an
+integer object, and checkPtrCast() for an implicit conversion.
 
-The new function checkCompLitInit() takes the initialization before
-placeCompLitInit() discards it. It decorates the assignment to a
-scalar, and for each assignment it runs the checks of checkTypes() and
-geniCodeCast(): the range of a constant for an integer object, and
-checkPtrCast() for an implicit conversion.
+In a function, the assignment that initializes a scalar literal does
+not have a line number when createIval() decorates it. For
 
-For a literal in an operand of ?:, &&, or ||, placeCompLitInit() makes
-the initialization the left operand of a comma operator in that
-operand. decorateType() returned a comma node whose right operand had
-an error without a type and without the error flag. For
+    return sizeof ((void){});
+    return sizeof ((char *){"ab"});
 
-    return c ? g ((int){1}) : 0;    /* g has two parameters */
+sdcc reported error 124 and warning 360 with the location "-:0".
+When the assignment does not have a line number, decorateType() now
+reports error 124 with the left operand's line number and warning 360
+with the right operand's line number.
 
-sdcc reported error 102, then read the type of the comma node in the
+decorateType() returned a comma node whose right operand had an error
+without a type and without the error flag. For
+
+    return c ? (0, p * 2) : 0;    /* p is a pointer */
+
+sdcc reported error 106, then read the type of the comma node in the
 code for the conditional operator, and ended with "Internal error:
 validateLink failed". decorateType() now marks a comma node as an
-error when its right operand has one. The change also applies to a
-comma operator in the source, as in c ? (0, p * 2) : 0 with a
-pointer p.
+error when its right operand has one.
 
-Adds the valdiag test compound-literal-unevaluated.c.
+Adds the regression test compound-literal-eval.c, which checks that
+the object of a literal gets its value each time the literal is
+evaluated, and the valdiag test compound-literal-unevaluated.c.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCast.c                                 |  60 +++++-
- .../tests/compound-literal-unevaluated.c      | 181 ++++++++++++++++++
- 2 files changed, 239 insertions(+), 2 deletions(-)
+ src/SDCCast.c                                 |  60 ++++-
+ .../regression/tests/compound-literal-eval.c  | 220 ++++++++++++++++++
+ .../tests/compound-literal-unevaluated.c      | 198 ++++++++++++++++
+ 3 files changed, 475 insertions(+), 3 deletions(-)
+ create mode 100644 support/regression/tests/compound-literal-eval.c
  create mode 100644 support/valdiag/tests/compound-literal-unevaluated.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 459e9b283..2d76a6e81 100644
+index 443ed4467..5ba7876f5 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -3524,6 +3524,54 @@ getLeftResultType (ast * tree, RESULT_TYPE resultType)
-     }
+@@ -4540,6 +4540,50 @@ syncLitSignedness (ast *tree, RESULT_TYPE resultType)
+   SPEC_USIGN (RTYPE (tree)) = SPEC_USIGN (LTYPE (tree));
  }
  
-+/*-----------------------------------------------------------------*/
-+/* checkCompLitInit - reports the diagnostics for TREE, which      */
-+/*                    initializes the object of a compound literal */
-+/*                    in an operand that is not evaluated. The     */
-+/*                    initializer of a literal that is evaluated   */
-+/*                    gets them from decorateType() and, when its  */
-+/*                    iCode is generated, from checkTypes() and    */
-+/*                    geniCodeCast()                               */
-+/*-----------------------------------------------------------------*/
++/*--------------------------------------------------------------------*/
++/* checkCompLitInit - reports the diagnostics of iCode generation for */
++/* the initializers of the compound literals in TREE, an operand of   */
++/* sizeof or _Countof. Such an operand does not become iCode. For a   */
++/* literal that is evaluated, checkTypes() and geniCodeCast() report  */
++/* them. INIT is true for a tree in such an initializer.              */
++/*--------------------------------------------------------------------*/
 +static void
-+checkCompLitInit (ast *tree)
++checkCompLitInit (ast *tree, bool init)
 +{
-+  sym_link *ltype, *rtype;
-+  bool lit;
-+
 +  if (!tree || !IS_AST_OP (tree))
 +    return;
 +
-+  if (tree->opval.op == NULLOP)
++  if (tree->opval.op == COMPLIT_EVAL)
 +    {
-+      checkCompLitInit (tree->left);
-+      checkCompLitInit (tree->right);
++      checkCompLitInit (tree->left, true);
 +      return;
 +    }
 +
-+  if (tree->opval.op != '=')
-+    return;
++  if (init && tree->opval.op == '=' && !tree->isError && tree->left && tree->right && LTYPE (tree) && RTYPE (tree))
++    {
++      sym_link *ltype = LTYPE (tree);
++      sym_link *rtype = RTYPE (tree);
++      bool lit = IS_AST_LIT_VALUE (tree->right);
++      const char *oldFilename = filename;
++      int oldLineno = lineno;
 +
-+  /* initAggregates() has decorated the assignments to elements and members,
-+     and resolveIvalSym() has decorated the value for a scalar. */
-+  tree = decorateType (tree, RESULT_TYPE_NONE, true);
-+  if (!IS_AST_OP (tree) || tree->opval.op != '=' || tree->isError || !tree->left || !tree->right ||
-+      tree->right->isError || !LTYPE (tree) || !RTYPE (tree))
-+    return;
++      filename = tree->filename;
++      lineno = tree->lineno;
 +
-+  ltype = LTYPE (tree);
-+  rtype = RTYPE (tree);
-+  lit = IS_AST_LIT_VALUE (tree->right);
-+  filename = tree->filename;
-+  lineno = tree->lineno;
++      if (IS_INTEGRAL (ltype) && lit && IS_LITERAL (rtype) && checkConstantRange (ltype, rtype, '=', false) == CCR_OVL)
++        werror (W_LIT_OVERFLOW);
 +
-+  if (IS_INTEGRAL (ltype) && lit && IS_LITERAL (rtype) && checkConstantRange (ltype, rtype, '=', false) == CCR_OVL)
-+    werror (W_LIT_OVERFLOW);
++      if (compareType (ltype, rtype, false) == -1 && !IS_VOID (rtype) && !(lit && !IS_PTR (ltype) && !IS_PTR (rtype)))
++        checkPtrCast (ltype, rtype, true, lit && !AST_FLOAT_VALUE (tree->right));
 +
-+  if (compareType (ltype, rtype, false) == -1 && !IS_VOID (rtype) && !(lit && !IS_PTR (ltype) && !IS_PTR (rtype)))
-+    checkPtrCast (ltype, rtype, true, lit && !AST_FLOAT_VALUE (tree->right));
++      filename = oldFilename;
++      lineno = oldLineno;
++    }
++
++  checkCompLitInit (tree->left, init);
++  checkCompLitInit (tree->right, init);
 +}
 +
- /*-----------------------------------------------------------------*/
- /* placeCompLitInit - puts INIT, which initializes the object SYM  */
- /*                    of a compound literal, in front of the       */
-@@ -3562,9 +3610,11 @@ placeCompLitInit (ast **place, long op, ast *tree, symbol *sym, ast *init)
-       case SIZEOF:
-       case COUNTOF:
-         /* The operand is not evaluated, so a literal in it needs neither its value
--           nor its object. The stack frame keeps the space of an object on the stack. */
-+           nor its object. Its initializer gets the diagnostics only. The stack frame
-+           keeps the space of an object on the stack. */
-         if (!astHasSymbol (tree->right, sym))
-           return false;
-+        checkCompLitInit (init);
-         if (!sym->onStack)
-           deleteFromSeg (sym);
-         return true;
-@@ -4746,7 +4796,13 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+ /*--------------------------------------------------------------------*/
+ /* decorateType - compute type for this tree, also does type checking.*/
+ /* This is done bottom up, since type has to flow upwards.            */
+@@ -4754,7 +4798,13 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
      if (dtr != tree->right)
        tree->right = dtr;
      if ((dtl && dtl->isError) || (dtr && dtr->isError))
@@ -136,12 +129,274 @@ index 459e9b283..2d76a6e81 100644
    }
  
    /* depending on type of operator do */
+@@ -6672,6 +6722,7 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+         struct dbuf_s dbuf;
+         int size = getSize (tree->right->ftype);
+ 
++        checkCompLitInit (tree->right, false);
+         if (IS_VOID (tree->right->ftype))
+           {
+             werrorfl (tree->filename, tree->lineno, W_SIZEOF_VOID);
+@@ -6703,6 +6754,7 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+         struct dbuf_s dbuf;
+         int length = getElemCount (tree->right->ftype);
+ 
++        checkCompLitInit (tree->right, false);
+         dbuf_init (&dbuf, 128);
+         dbuf_printf (&dbuf, "%d", length);
+         if (!length)
+@@ -7138,7 +7190,9 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+          then report error */
+       if (IS_VOID (LTYPE (tree)))
+         {
+-          werrorfl (tree->filename, tree->lineno, E_CAST_ZERO);
++          /* In a function, the assignment that initializes the object of a
++             compound literal does not have a line number. */
++          werrorfl (tree->filename, tree->lineno ? tree->lineno : tree->left->lineno, E_CAST_ZERO);
+           printFromToType (RTYPE (tree), LTYPE (tree));
+         }
+ 
+@@ -7185,7 +7239,7 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+       if (tree->initMode && SPEC_STAT (getSpec (LTYPE (tree))) && !constExprTree (tree->right))
+         werrorfl (tree->filename, tree->lineno, E_CONST_EXPECTED, "=");
+       if (IS_PTR (LTYPE (tree)) && !isConst (LTYPE (tree)->next) && IS_AST_SYM_VALUE (tree->right) && AST_SYMBOL (tree->right)->isstrlit)
+-        werrorfl (tree->filename, tree->lineno, W_NONCONST_STRINGLIT);
++        werrorfl (tree->filename, tree->lineno ? tree->lineno : tree->right->lineno, W_NONCONST_STRINGLIT);
+ 
+       return tree;
+ 
+diff --git a/support/regression/tests/compound-literal-eval.c b/support/regression/tests/compound-literal-eval.c
+new file mode 100644
+index 000000000..b8706c843
+--- /dev/null
++++ b/support/regression/tests/compound-literal-eval.c
+@@ -0,0 +1,220 @@
++/* compound-literal-eval.c
++   The object of a compound literal in a function body gets its value each
++   time the literal is evaluated, and only then.
++ */
++
++#include <testfwk.h>
++
++#ifdef __SDCC
++#pragma std_c99
++#endif
++
++struct s
++{
++  char a;
++  char b;
++};
++
++static unsigned char calls;
++
++static int
++count (int v)
++{
++  calls++;
++  return v;
++}
++
++static int
++deref (const int *p)
++{
++  return *p;
++}
++
++static char
++sum (const struct s *p)
++{
++  return p->a + p->b;
++}
++
++/* Under a case label, where the start of the block is never executed. */
++static int
++underCase (unsigned char op, int x)
++{
++  int y = 0;
++
++  switch (op)
++    {
++    case 0:
++      y = x ? 4 : (int){3};
++      break;
++    case 1:
++      y = (int){x};
++      break;
++    }
++  return y;
++}
++
++/* The initializer names a variable that changes after the start of the block. */
++static int
++afterChange (int x)
++{
++  x = x + 1;
++  return (int){x};
++}
++
++/* The literal is evaluated several times, in a loop body that is not a block. */
++static int
++inLoop (void)
++{
++  int s = 0;
++  unsigned char i;
++
++  for (i = 0; i < 3; i++)
++    s += (int){i + 1};
++  return s;
++}
++
++/* The object gets its value again each time. */
++static int
++eachTime (void)
++{
++  int s = 0;
++  unsigned char i;
++
++  for (i = 0; i < 3; i++)
++    s += ++(int){10};
++  return s;
++}
++
++/* Reached by a goto past the start of the block. */
++static int
++afterGoto (int x)
++{
++  int y;
++
++  goto skip;
++  y = 9;
++skip:
++  y = x ? 4 : (int){3};
++  return y;
++}
++
++/* The address, a member, and an element of the literal. */
++static int
++asLvalue (char x)
++{
++  int r;
++
++  x++;
++  r = deref (&(int){x});
++  r += (struct s){x, 2}.a;
++  r += (char[]){1, x, 3}[1];
++  r += sum (&(struct s){x, x});
++  return r;
++}
++
++/* The initializer is evaluated only when the literal is. */
++static int
++conditional (unsigned char c)
++{
++  int r;
++
++  calls = 0;
++  r = c ? (int){count (5)} : 7;
++  if (c && (int){count (1)})
++    r++;
++  r += c || (int){count (1)};
++  return r;
++}
++
++/* In the controlling expressions of loops. */
++static unsigned char
++inControl (unsigned char n)
++{
++  unsigned char i = 0;
++  unsigned char r = 0;
++
++  while ((unsigned char){i} < n)
++    i++;
++  r += i;
++  for (i = 0; i < (unsigned char){n}; i += (unsigned char){r})
++    r++;
++  do
++    r++;
++  while ((unsigned char){r} < 12);
++  return r;
++}
++
++/* After the left operand of a comma operator. */
++static int
++afterComma (int x)
++{
++  int y;
++
++  y = (x = x + 5, (int){x});
++  return y;
++}
++
++static struct s
++retStruct (char x)
++{
++  x++;
++  return (struct s){x, x + 1};
++}
++
++/* A literal in the initializer of another one. */
++static int
++nested (int x)
++{
++  x++;
++  return (int){(int){x} + 1};
++}
++
++static inline int
++inl (int x)
++{
++  x++;
++  return (int){x};
++}
++
++void
++testCase (void)
++{
++  ASSERT (underCase (0, 0) == 3);
++  ASSERT (underCase (0, 1) == 4);
++  ASSERT (underCase (1, 7) == 7);
++  ASSERT (afterGoto (0) == 3);
++}
++
++void
++testPoint (void)
++{
++  ASSERT (afterChange (1) == 2);
++  ASSERT (inLoop () == 6);
++  ASSERT (eachTime () == 33);
++  ASSERT (afterComma (1) == 6);
++  ASSERT (nested (1) == 3);
++  ASSERT (inl (1) == 2);
++  ASSERT (inl (5) + inl (7) == 14);
++}
++
++void
++testLvalue (void)
++{
++  struct s v;
++
++  ASSERT (asLvalue (4) == 25);
++  v = retStruct (2);
++  ASSERT (v.a == 3);
++  ASSERT (v.b == 4);
++}
++
++void
++testEvaluated (void)
++{
++  ASSERT (conditional (0) == 8);
++  ASSERT (calls == 1);
++  ASSERT (conditional (1) == 7);
++  ASSERT (calls == 2);
++  ASSERT (inControl (3) == 12);
++}
 diff --git a/support/valdiag/tests/compound-literal-unevaluated.c b/support/valdiag/tests/compound-literal-unevaluated.c
 new file mode 100644
-index 000000000..1777e287b
+index 000000000..5f91008df
 --- /dev/null
 +++ b/support/valdiag/tests/compound-literal-unevaluated.c
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,198 @@
 +/* compound-literal-unevaluated.c
 +
 +   In a function, the initializer of a compound literal in the operand of
@@ -307,7 +562,8 @@ index 000000000..1777e287b
 +#endif
 +
 +/* After an error in an operand of the conditional operator that has a
-+   compound literal, the compiler goes on to the next function. */
++   compound literal or a comma operator, the compiler goes on to the next
++   function. */
 +#ifdef TEST6
 +int two (int a, int b); /* IGNORE(GCC) */
 +
@@ -320,6 +576,22 @@ index 000000000..1777e287b
 +void
 +e2 (int x)
 +{
++  r = x ? (0, gp * 2) : 0; /* ERROR */
++}
++
++void
++e3 (int x)
++{
 +  r = x + nosuch; /* ERROR */
++}
++#endif
++
++/* The diagnostics for the initializer of a scalar literal have the line of
++   the literal. */
++#ifdef TEST7
++unsigned char
++s1 (void)
++{
++  return sizeof ((char *){"ab"}); /* WARNING(SDCC) */ /* IGNORE(GCC) */
 +}
 +#endif

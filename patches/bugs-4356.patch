@@ -19,12 +19,6 @@ checkInitialiserObject() already finds the subobject for each entry. It now repo
 
 An array without a length takes its length from the list. addSymChain() counted the entries, so "char m[][2] = {1, 2, 3};" got three elements. It now resolves a list that leaves out braces before it counts.
 
-The check takes the types of the expressions in a list to tell an entry for a whole struct from an entry for its first member. In
-
-    struct P h (void), c[1] = {h ()}, d;
-
-beginDeclaratorScope() added c to the symbol table at the comma, and the check then ran before h was declared, which gave warning 112. A declarator with a brace list for a struct, a union, or an array now waits for the end of the declaration when an earlier declarator is a function.
-
 checkNullIval() takes the 0 of {} with list2expr(), because a resolved list has it in the braces of a subobject.
 
 Adds tests/bug-4356.c to the regression tests and to the valdiag tests.
@@ -32,19 +26,19 @@ Adds tests/bug-4356.c to the regression tests and to the valdiag tests.
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCast.c                       |   3 +-
- src/SDCCsymt.c                      |  28 +++++
+ src/SDCCsymt.c                      |  21 ++++
  src/SDCCval.c                       |  40 +++++--
  support/regression/tests/bug-4356.c | 164 ++++++++++++++++++++++++++++
  support/valdiag/tests/bug-4356.c    |  62 +++++++++++
- 5 files changed, 288 insertions(+), 9 deletions(-)
+ 5 files changed, 281 insertions(+), 9 deletions(-)
  create mode 100644 support/regression/tests/bug-4356.c
  create mode 100644 support/valdiag/tests/bug-4356.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 29de502bb..85b3ac025 100644
+index 0e98105a5..443ed4467 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -4467,8 +4467,9 @@ checkNullIval (sym_link *type, initList *ilist)
+@@ -4409,8 +4409,9 @@ checkNullIval (sym_link *type, initList *ilist)
  {
    if (!ilist || ilist->type == INIT_HOLE || ilist->isempty)
      {
@@ -56,7 +50,7 @@ index 29de502bb..85b3ac025 100644
      }
    if (IS_PTR (type))
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index 7174464de..b2d92cb9c 100644
+index e6a0ae73f..b8a63d9e4 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
 @@ -1634,6 +1634,27 @@ addSymChain (symbol **symHead)
@@ -87,22 +81,8 @@ index 7174464de..b2d92cb9c 100644
        if (!sym->level && !(IS_SPEC (sym->etype) && IS_TYPEDEF (sym->etype)))
          elemsFromIval = checkDecl (sym, 0);
        else
-@@ -6522,6 +6543,13 @@ beginDeclaratorScope (sym_link *declSpecs, symbol *initDeclList)
-   for (earlier = next; earlier; earlier = earlier->next)
-     if (!strcmp (earlier->name, sym->name))
-       return initDeclList;
-+  /* addSymChain() takes the types of the expressions in the brace list of a struct,
-+     a union, or an array. An expression can call a function of this declaration,
-+     which is added at the end of the declaration, so this declarator waits too. */
-+  if (sym->ival && sym->ival->type == INIT_DEEP && IS_AGGREGATE (type))
-+    for (earlier = next; earlier; earlier = earlier->next)
-+      if (IS_FUNC (earlier->type))
-+        return initDeclList;
- 
-   sym->next = NULL;
-   prepareDeclarationSymbol (NULL, declSpecs, sym);
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index 6814a0838..5e19b1db6 100644
+index 3e8037472..c488ea25f 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
 @@ -596,10 +596,13 @@ usesDeclaredInitialiserFields (sym_link *type)

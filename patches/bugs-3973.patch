@@ -34,7 +34,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/bug-3973.c
 
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index 7c6b1823e..ccbfcf02b 100644
+index f21785ea8..f813f69d9 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
 @@ -855,6 +855,7 @@ printIvalType (symbol * sym, sym_link * type, initList * ilist, struct dbuf_s *o
@@ -45,7 +45,7 @@ index 7c6b1823e..ccbfcf02b 100644
  
    if (IS_CONSTEXPR (sym->etype) && !SPEC_IMPLICIT_CONSTEXPR (sym->etype))
      {
-@@ -866,9 +867,22 @@ printIvalType (symbol * sym, sym_link * type, initList * ilist, struct dbuf_s *o
+@@ -867,9 +868,22 @@ printIvalType (symbol * sym, sym_link * type, initList * ilist, struct dbuf_s *o
    if (ilist && (ilist->type == INIT_DEEP))
      ilist = ilist->init.deep;
  
@@ -70,7 +70,7 @@ index 7c6b1823e..ccbfcf02b 100644
          {
            int i, size = getSize (type), le = port->little_endian, top = (options.model == MODEL_FLAT24) ? 3 : 2;;
            dbuf_tprintf (oBuf, "\t!db ");
-@@ -884,6 +898,9 @@ printIvalType (symbol * sym, sym_link * type, initList * ilist, struct dbuf_s *o
+@@ -885,6 +899,9 @@ printIvalType (symbol * sym, sym_link * type, initList * ilist, struct dbuf_s *o
                    dbuf_printf (oBuf, "(%s >> %d)", val->name, i * 8);
                  else
                    dbuf_printf (oBuf, "#0x00");
@@ -80,7 +80,7 @@ index 7c6b1823e..ccbfcf02b 100644
                else
                  dbuf_printf (oBuf, "#0x00");
                if (i == (le ? (size - 1) : 0))
-@@ -891,6 +908,19 @@ printIvalType (symbol * sym, sym_link * type, initList * ilist, struct dbuf_s *o
+@@ -892,6 +909,19 @@ printIvalType (symbol * sym, sym_link * type, initList * ilist, struct dbuf_s *o
                else
                  dbuf_printf (oBuf, ", ");
              }
@@ -100,7 +100,7 @@ index 7c6b1823e..ccbfcf02b 100644
            return;
          }
        else
-@@ -1017,7 +1047,8 @@ printIvalBitFields (symbol *root, symbol **sym, initList **ilist, struct dbuf_s
+@@ -1018,7 +1048,8 @@ printIvalBitFields (symbol *root, symbol **sym, initList **ilist, struct dbuf_s
              }
            value *val = list2val (lilist, true);
  

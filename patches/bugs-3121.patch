@@ -38,10 +38,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/bug-3121.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index b671f2596..2175e4e2c 100644
+index 4fc19e9ca..893786b3e 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -1287,6 +1287,87 @@ findStructField (symbol *fields, symbol *target)
+@@ -1323,6 +1323,87 @@ findStructField (symbol *fields, symbol *target)
    return NULL; /* not found */
  }
  
@@ -129,7 +129,7 @@ index b671f2596..2175e4e2c 100644
  static int aggregateIsAutoVar = 0;
  
  /*-------------------------------------------------------------------*/
-@@ -1332,7 +1413,8 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
+@@ -1368,7 +1449,8 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
    if (ilist && ilist->type != INIT_DEEP)
      return createIvalType (sym, type, ilist);
  
@@ -139,7 +139,7 @@ index b671f2596..2175e4e2c 100644
  
    /* In struct { struct { int x; }; int y; } s = { .y = 1 }, the
       omitted member is the anonymous struct. Recurse into it to zero x
-@@ -1589,6 +1671,9 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
+@@ -1625,6 +1707,9 @@ createIvalStruct (ast *sym, sym_link *type, initList *ilist, ast *rootValue)
      }
  
  release:
@@ -149,7 +149,7 @@ index b671f2596..2175e4e2c 100644
    deleteSet (&initialized_fields);
  
    return rast;
-@@ -1601,7 +1686,7 @@ static ast *
+@@ -1637,7 +1722,7 @@ static ast *
  createIvalArray (ast * sym, sym_link * type, initList * ilist, ast * rootValue)
  {
    ast *rast = NULL;
@@ -158,7 +158,7 @@ index b671f2596..2175e4e2c 100644
    int lcnt = 0, size = 0, idx = 0;
    literalList *literalL;
    sym_link *etype = getSpec (type);
-@@ -1663,33 +1748,23 @@ createIvalArray (ast * sym, sym_link * type, initList * ilist, ast * rootValue)
+@@ -1699,33 +1784,23 @@ createIvalArray (ast * sym, sym_link * type, initList * ilist, ast * rootValue)
      }
    else
      {
@@ -204,7 +204,7 @@ index b671f2596..2175e4e2c 100644
              }
  
            if (iloop && iloop->designation)
-@@ -1700,12 +1775,6 @@ createIvalArray (ast * sym, sym_link * type, initList * ilist, ast * rootValue)
+@@ -1736,12 +1811,6 @@ createIvalArray (ast * sym, sym_link * type, initList * ilist, ast * rootValue)
                  }
                else
                  {
@@ -217,7 +217,7 @@ index b671f2596..2175e4e2c 100644
                    idx = iloop->designation->designator.elemno;
                    if (iloop->designation->next)
                      {
-@@ -1742,17 +1811,29 @@ createIvalArray (ast * sym, sym_link * type, initList * ilist, ast * rootValue)
+@@ -1778,17 +1847,29 @@ createIvalArray (ast * sym, sym_link * type, initList * ilist, ast * rootValue)
                break;
              }
  
@@ -252,7 +252,7 @@ index b671f2596..2175e4e2c 100644
  
    /* if we have not been given a size  */
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index 4052a59d0..97ab1ae2a 100644
+index 90a2d4cb7..ac14466f5 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
 @@ -1050,12 +1050,17 @@ nextInitSlot (sym_link * type, int slot)
@@ -372,7 +372,7 @@ index 4052a59d0..97ab1ae2a 100644
  
  /*------------------------------------------------------------------*/
 diff --git a/src/SDCCval.h b/src/SDCCval.h
-index 9cdb9b42d..cd5b2c17a 100644
+index 995fb0568..796a6b35b 100644
 --- a/src/SDCCval.h
 +++ b/src/SDCCval.h
 @@ -179,6 +179,7 @@ designation *revDesignation (designation *);

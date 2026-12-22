@@ -51,10 +51,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/void-size.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 45233aba9..2c482d649 100644
+index bbd23835d..d20811ab7 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -6541,11 +6541,16 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -6577,11 +6577,16 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
          struct dbuf_s dbuf;
          int size = getSize (tree->right->ftype);
  
@@ -72,7 +72,7 @@ index 45233aba9..2c482d649 100644
            werrorfl (tree->filename, tree->lineno, E_SIZEOF_INCOMPLETE_TYPE);
          if (IS_BITFIELD (tree->right->ftype))
            werror (E_SIZEOF_BITFLD);
-@@ -7310,11 +7315,17 @@ sizeofOp (sym_link *type)
+@@ -7349,11 +7354,17 @@ sizeofOp (sym_link *type)
    checkTypeSanity (type, "(sizeof)");
  
    /* get the size and convert it to character  */
@@ -119,10 +119,10 @@ index 565c47e15..3aaa6758c 100644
    W_COMPLEMENT                  = 180, /* ~bit can give unexpected results */
    E_SHADOWREGS_NO_ISR           = 181, /* shadowregs keyword following non-ISR function */
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index 685b01663..751eb4edb 100644
+index acdafd092..0ec3b9c34 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
-@@ -2466,18 +2466,23 @@ geniCodeSubtract (operand * left, operand * right, RESULT_TYPE resultType)
+@@ -2431,18 +2431,23 @@ geniCodeSubtract (operand * left, operand * right, RESULT_TYPE resultType)
    /* if left is an array or pointer */
    if (IS_PTR (ltype) || IS_ARRAY (ltype))
      {
@@ -149,7 +149,7 @@ index 685b01663..751eb4edb 100644
                                  (getArraySizePtr (left) >= INTSIZE) ? RESULT_TYPE_INT : RESULT_TYPE_CHAR);
        resType = copyLinkChain (IS_ARRAY (ltype) ? ltype->next : ltype);
        if (IS_SPEC (resType->next))
-@@ -2511,7 +2516,7 @@ geniCodeAdd (operand *left, operand *right, RESULT_TYPE resultType, int lvl)
+@@ -2476,7 +2481,7 @@ geniCodeAdd (operand *left, operand *right, RESULT_TYPE resultType, int lvl)
  {
    iCode *ic;
    sym_link *resType;
@@ -158,7 +158,7 @@ index 685b01663..751eb4edb 100644
    operand *size;
    int isarray = 0;
    bool indexUnsigned;
-@@ -2551,7 +2556,10 @@ geniCodeAdd (operand *left, operand *right, RESULT_TYPE resultType, int lvl)
+@@ -2516,7 +2521,10 @@ geniCodeAdd (operand *left, operand *right, RESULT_TYPE resultType, int lvl)
            if (!IS_VOID (ltype->next))
              werror (E_UNKNOWN_SIZE, IS_SYMOP (left) ? OP_SYMBOL (left)->name : "<no name>");
            else
@@ -170,7 +170,7 @@ index 685b01663..751eb4edb 100644
          }
        // there is no need to multiply with 1
        if (nBytes != 1)
-@@ -2608,7 +2616,7 @@ geniCodeAdd (operand *left, operand *right, RESULT_TYPE resultType, int lvl)
+@@ -2573,7 +2581,7 @@ geniCodeAdd (operand *left, operand *right, RESULT_TYPE resultType, int lvl)
      {
        value *scaledRight = valFromType (rtype);
        if (IS_PTR (ltype))
@@ -179,7 +179,7 @@ index 685b01663..751eb4edb 100644
        return operandFromValue (valPlus (valFromType (ltype), scaledRight, true), false);
      }
  
-@@ -2859,7 +2867,10 @@ geniCodePostInc (operand * op)
+@@ -2824,7 +2832,10 @@ geniCodePostInc (operand * op)
        if (!IS_VOID (rvtype->next))
          werror (E_UNKNOWN_SIZE, IS_SYMOP (rv) ? OP_SYMBOL (rv)->name : "<no name>");
        else
@@ -191,7 +191,7 @@ index 685b01663..751eb4edb 100644
      }
    recordPointerCheck (srcOp, NULL, POINTER_ARITHMETIC);
  
-@@ -2907,7 +2918,10 @@ geniCodePreInc (operand * op, bool lvalue)
+@@ -2872,7 +2883,10 @@ geniCodePreInc (operand * op, bool lvalue)
        if (!IS_VOID (roptype->next))
          werror (E_UNKNOWN_SIZE, IS_SYMOP (rop) ? OP_SYMBOL (rop)->name : "<no name>");
        else
@@ -203,7 +203,7 @@ index 685b01663..751eb4edb 100644
      }
    recordPointerCheck (rop, NULL, POINTER_ARITHMETIC);
  
-@@ -2972,7 +2986,10 @@ geniCodePostDec (operand * op)
+@@ -2937,7 +2951,10 @@ geniCodePostDec (operand * op)
        if (!IS_VOID (rvtype->next))
          werror (E_UNKNOWN_SIZE, IS_SYMOP (rv) ? OP_SYMBOL (rv)->name : "<no name>");
        else
@@ -215,7 +215,7 @@ index 685b01663..751eb4edb 100644
      }
    recordPointerCheck (srcOp, NULL, POINTER_ARITHMETIC);
  
-@@ -3020,7 +3037,10 @@ geniCodePreDec (operand * op, bool lvalue)
+@@ -2985,7 +3002,10 @@ geniCodePreDec (operand * op, bool lvalue)
        if (!IS_VOID (roptype->next))
          werror (E_UNKNOWN_SIZE, IS_SYMOP (rop) ? OP_SYMBOL (rop)->name : "<no name>");
        else
@@ -228,10 +228,10 @@ index 685b01663..751eb4edb 100644
    recordPointerCheck (rop, NULL, POINTER_ARITHMETIC);
  
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index 943b5715d..80ef3bf3d 100644
+index 49111c9de..8bd86b565 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
-@@ -4124,16 +4124,24 @@ value *
+@@ -4126,16 +4126,24 @@ value *
  valForCastAggr (ast * aexpr, sym_link * type, ast * cnst, int op)
  {
    value *val;

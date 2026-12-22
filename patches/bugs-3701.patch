@@ -103,7 +103,7 @@ index b5c9f17fb..ce6730ae6 100644
     ;
  
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index 59eab16d2..07183a1f9 100644
+index 0d9d18213..b2219fd10 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
 @@ -1635,7 +1635,7 @@ addSymChain (symbol **symHead)

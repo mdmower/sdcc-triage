@@ -60,7 +60,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/vaargs-no-named-parameter.c
 
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index 4fc13c6d1..b48ed373c 100644
+index 863fd1627..e7112073f 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
 @@ -4583,6 +4583,12 @@ processFunc (symbol *func, sym_link *funcType)

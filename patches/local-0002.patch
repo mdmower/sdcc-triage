@@ -55,10 +55,10 @@ index 956867f1b..54530c5f4 100644
                addSet (visited, ic);
                return;
 diff --git a/src/SDCCopt.c b/src/SDCCopt.c
-index dac2ca779..230e02cee 100644
+index 121e5313c..420680739 100644
 --- a/src/SDCCopt.c
 +++ b/src/SDCCopt.c
-@@ -4076,7 +4076,8 @@ eBBlockFromiCode (iCode *ic)
+@@ -4081,7 +4081,8 @@ eBBlockFromiCode (iCode *ic)
    if (!options.lessPedantic)
      {
        // this is a good place to check missing return values

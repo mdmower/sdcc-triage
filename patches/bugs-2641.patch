@@ -57,7 +57,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/bug-2641.c
 
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index ccbfcf02b..80e1e4469 100644
+index f813f69d9..e726fa589 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
 @@ -540,6 +540,149 @@ initValPointer (ast *expr)
@@ -222,10 +222,10 @@ index ccbfcf02b..80e1e4469 100644
      {
        if (expr)
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index 7a917e928..00dbfaa48 100644
+index d80a451d6..b0992f0a8 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
-@@ -3972,6 +3972,8 @@ valForArray (ast * arrExpr)
+@@ -3974,6 +3974,8 @@ valForArray (ast * arrExpr)
          }
        else
          return NULL;
@@ -234,7 +234,7 @@ index 7a917e928..00dbfaa48 100644
      }
    else if (!IS_AST_SYM_VALUE (arrExpr->left))
      return NULL;
-@@ -4067,6 +4069,8 @@ valForStructElem (ast * structT, ast * elemT)
+@@ -4069,6 +4071,8 @@ valForStructElem (ast * structT, ast * elemT)
          }
        else
          return NULL;

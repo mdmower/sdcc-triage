@@ -53,7 +53,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/unreachable-volatile.c
 
 diff --git a/src/SDCCopt.c b/src/SDCCopt.c
-index f0660e2e7..b00eb559d 100644
+index e60f7f5ab..7f7dde32e 100644
 --- a/src/SDCCopt.c
 +++ b/src/SDCCopt.c
 @@ -2096,10 +2096,19 @@ killiCode (eBBlock **ebbs, int i, int count, iCode *ic)

@@ -38,7 +38,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/assignment-volatile.c
 
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index d8256ad19..a83780553 100644
+index 9485fdb84..3c7fd55f8 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
 @@ -47,6 +47,7 @@ int inlinedActive = 0;
@@ -49,7 +49,7 @@ index d8256ad19..a83780553 100644
  
  /*-----------------------------------------------------------------*/
  /* forward definition of some functions */
-@@ -4756,10 +4757,12 @@ ast2iCode (ast * tree, int lvl)
+@@ -4724,10 +4725,12 @@ ast2iCode (ast * tree, int lvl)
        int oldInlinedActive = inlinedActive;
        if (tree->inlined)
          inlinedActive = 1;
@@ -62,7 +62,7 @@ index d8256ad19..a83780553 100644
        if (tree->right && tree->right->type == EX_VALUE)
          geniCodeDummyRead (ast2iCode (tree->right, lvl + 1));
        else
-@@ -5079,6 +5082,34 @@ ast2iCode (ast * tree, int lvl)
+@@ -5047,6 +5050,34 @@ ast2iCode (ast * tree, int lvl)
                  return geniCodeCast (type, right, true);
                }
            }
@@ -97,7 +97,7 @@ index d8256ad19..a83780553 100644
          return geniCodeAssign (left, right, 0, 1);
        }
      case MUL_ASSIGN:
-@@ -5170,7 +5201,10 @@ ast2iCode (ast * tree, int lvl)
+@@ -5138,7 +5169,10 @@ ast2iCode (ast * tree, int lvl)
            return NULL;
          }
        else

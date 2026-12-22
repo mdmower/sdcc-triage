@@ -41,7 +41,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/unreachable-literal-store.c
 
 diff --git a/src/SDCCopt.c b/src/SDCCopt.c
-index 230e02cee..f0660e2e7 100644
+index 420680739..e60f7f5ab 100644
 --- a/src/SDCCopt.c
 +++ b/src/SDCCopt.c
 @@ -2063,7 +2063,13 @@ killiCode (eBBlock **ebbs, int i, int count, iCode *ic)

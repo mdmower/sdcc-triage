@@ -30,10 +30,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/function-type-name.c
 
 diff --git a/src/SDCC.y b/src/SDCC.y
-index 047453519..4e4130716 100644
+index bc14181f6..dd3805c19 100644
 --- a/src/SDCC.y
 +++ b/src/SDCC.y
-@@ -1962,8 +1962,6 @@ abstract_declarator
+@@ -1960,8 +1960,6 @@ abstract_declarator
              ;
            p->next = $1;
            $$ = $2;
@@ -42,7 +42,7 @@ index 047453519..4e4130716 100644
          }
     ;
  
-@@ -2036,9 +2034,10 @@ function_abstract_declarator
+@@ -2034,9 +2032,10 @@ function_abstract_declarator
       }
     | direct_abstract_declarator '(' ')' {
       // $1 must be a pointer to a function

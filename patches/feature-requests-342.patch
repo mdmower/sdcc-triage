@@ -51,11 +51,11 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/zero-initializer.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index b64f8677b..459e9b283 100644
+index 9d8778e65..7711d5c5f 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -2098,6 +2098,34 @@ initAggregates (symbol *sym, initList *ival, ast *wid)
-   return createIval (newAst, sym->type, ival, wid, newAst, 1);
+@@ -2168,6 +2168,34 @@ prepareInitTemporaries (ast *init, ast *block, int *stack)
+   return init;
  }
  
 +/*-----------------------------------------------------------------*/
@@ -89,7 +89,7 @@ index b64f8677b..459e9b283 100644
  /*-----------------------------------------------------------------*/
  /* gatherAutoInit - creates assignment expressions for initial     */
  /*                  values. BLOCK is the block AUTOCHAIN belongs   */
-@@ -2180,6 +2208,9 @@ gatherAutoInit (symbol * autoChain, ast * block, int *stack)
+@@ -2254,6 +2282,9 @@ gatherAutoInit (symbol * autoChain, ast * block, int *stack)
            setAstFileLine (work, sym->fileDef, sym->lineDef);
  
            sym->ival = NULL;
@@ -100,10 +100,10 @@ index b64f8677b..459e9b283 100644
              staticAutos = newNode (NULLOP, staticAutos, work);
            else
 diff --git a/src/SDCCast.h b/src/SDCCast.h
-index 8b91d3bda..63d8c6015 100644
+index 0b35f09df..f69b03ad9 100644
 --- a/src/SDCCast.h
 +++ b/src/SDCCast.h
-@@ -248,6 +248,7 @@ symbol *funcOfType (const char *name, sym_link *rtype, sym_link *argtype, int nA
+@@ -251,6 +251,7 @@ symbol *funcOfType (const char *name, sym_link *rtype, sym_link *argtype, int nA
  symbol *funcOfType2 (const char *name, sym_link *rtype, sym_link *largtype, sym_link *rargtype, int rent);
  symbol *funcOfTypeVarg (const char *name, const char *, int, const char **);
  ast *initAggregates (symbol *, initList *, ast *);
@@ -112,7 +112,7 @@ index 8b91d3bda..63d8c6015 100644
  bool hasSEFcalls (ast *);
  void addSymToBlock (symbol *, ast *);
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index 315f400bb..12b42e84d 100644
+index e726fa589..0f2ff49ad 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
 @@ -175,6 +175,7 @@ emitRegularMap (memmap *map, bool addPublics, bool arFlag)
@@ -185,7 +185,7 @@ index 315f400bb..12b42e84d 100644
  
        sym->ival = NULL;
 diff --git a/src/SDCCmem.c b/src/SDCCmem.c
-index b5d30f44f..4aea48b32 100644
+index 5aebe6dfa..18fa01c41 100644
 --- a/src/SDCCmem.c
 +++ b/src/SDCCmem.c
 @@ -515,6 +515,33 @@ defaultOClass (symbol *sym)

@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
-Date: Thu, 3 Dec 2026 09:57:26 -0800
+Date: Tue, 22 Dec 2026 01:23:22 -0800
 Subject: [PATCH] [local #0050] Do not emit an object for a compound literal in
  the operand of sizeof
 
@@ -22,22 +22,29 @@ uses its argument in two operands, so sdcc emitted two objects for
 each use with a literal. The operands of _Countof had the fault, and
 so did the operands of typeof at file scope.
 
-At file scope, the parser allocates the object when it reduces the
-literal. The parser's actions for sizeof, _Countof, and typeof with an
-expression now call the new function freeCompLitObjects(), which
-removes the objects of the literals in the operand from their
-segments. In a function body, placeCompLitInit() discards the
-initialization of a literal in the operand of sizeof or _Countof, and
-it now removes the object from its segment as well. An object on the
-stack keeps its space in the stack frame. The symbols keep their
-storage class, so the type of an expression with the address of such
-a literal does not change.
+The new function freeCompLitObjects() removes the objects of the
+literals in a tree from their segments. At file scope, the parser
+allocates the object when it reduces the literal, so the parser's
+actions for sizeof, _Countof, and typeof with an expression call the
+function. In a function body, processBlockVars() allocates the object
+with the variables of its block, and it calls the function for the
+operand of each sizeof or _Countof node in the tree. decorateType()
+cannot make this call, because it makes sizeof nodes of its own for
+the assignment of a struct, and the operand of such a node is the
+destination of the assignment. An object on the stack keeps its space
+in the stack frame. The symbols keep their storage class, so the type
+of an expression with the address of such a literal does not change.
+
+In a function, a literal with the storage class static or constexpr,
+and a literal in code memory, get their values as variables do, and
+not where the literal is in the expression. Such a literal in the
+operand of sizeof keeps its object.
 
 sdcc reports the diagnostics for the initializer of an object at file
 scope when it emits the object, in emitRegularMap() and
 emitStaticSeg(). One of them is the error for an initializer that is
 not a constant expression (C11 6.5.2.5p3). Before freeCompLitObjects()
-removes an object, it therefore calls the new function
+removes an object at file scope, it therefore calls the new function
 checkGlobalIval() in SDCCglue.c, which runs the checks that these two
 functions run and does not emit anything. For an object in data
 memory, it builds the tree that assigns the initial value, and it
@@ -50,7 +57,8 @@ static segment.
 Where code that runs before main() assigns the initial value, as for
 mcs51 with --model-small, sdcc reports some warnings when it
 generates that code, such as warning 158 for a constant that is out
-of range. A literal in such an operand does not get these warnings.
+of range. A literal at file scope in such an operand does not get
+these warnings.
 
 Adds the regression test and the valdiag test
 compound-literal-sizeof.c.
@@ -58,21 +66,21 @@ compound-literal-sizeof.c.
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCC.y                                    |   6 +-
- src/SDCCast.c                                 |  40 +++++-
+ src/SDCCast.c                                 |  39 +++++
  src/SDCCast.h                                 |   1 +
- src/SDCCglue.c                                |  72 ++++++++++
+ src/SDCCglue.c                                |  72 ++++++++
  src/SDCCglue.h                                |   1 +
- .../tests/compound-literal-sizeof.c           | 136 ++++++++++++++++++
- .../valdiag/tests/compound-literal-sizeof.c   |  84 +++++++++++
- 7 files changed, 336 insertions(+), 4 deletions(-)
+ .../tests/compound-literal-sizeof.c           | 155 ++++++++++++++++++
+ .../valdiag/tests/compound-literal-sizeof.c   |  84 ++++++++++
+ 7 files changed, 356 insertions(+), 2 deletions(-)
  create mode 100644 support/regression/tests/compound-literal-sizeof.c
  create mode 100644 support/valdiag/tests/compound-literal-sizeof.c
 
 diff --git a/src/SDCC.y b/src/SDCC.y
-index 799b59d8c..db1a2db8d 100644
+index 888b6b076..25e4c02ac 100644
 --- a/src/SDCC.y
 +++ b/src/SDCC.y
-@@ -344,9 +344,9 @@ unary_expression
+@@ -345,9 +345,9 @@ unary_expression
                 $$->addressOrigin = ADDRESS_EXPLICIT;
             }
         }
@@ -84,7 +92,7 @@ index 799b59d8c..db1a2db8d 100644
     | COUNTOF '(' type_name ')'      { $$ = newAst_VALUE (countofOp ($3)); }
     | ALIGNOF '(' type_name ')'      { $$ = newAst_VALUE (alignofOp ($3)); }
     | OFFSETOF '(' type_name ',' offsetof_member_designator ')' { $$ = offsetofOp($3, $5); }
-@@ -833,6 +833,7 @@ type_specifier_without_struct_or_union
+@@ -843,6 +843,7 @@ type_specifier_without_struct_or_union
  typeof_specifier
     : TYPEOF '(' expression ')'
       {
@@ -92,7 +100,7 @@ index 799b59d8c..db1a2db8d 100644
         $$ = typeofOp ($3);
         wassert ($$);
       }
-@@ -843,6 +844,7 @@ typeof_specifier
+@@ -853,6 +854,7 @@ typeof_specifier
       }
     | TYPEOF_UNQUAL '(' expression ')'
        {
@@ -101,37 +109,35 @@ index 799b59d8c..db1a2db8d 100644
          wassert ($$);
          removeQualifiers ($$);
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index dc2a21a3e..b64f8677b 100644
+index 5ba7876f5..b0595867e 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -3530,8 +3530,13 @@ placeCompLitInit (ast **place, long op, ast *tree, symbol *sym, ast *init)
-       {
-       case SIZEOF:
-       case COUNTOF:
--        /* The operand is not evaluated, so a literal in it does not need its value. */
--        return astHasSymbol (tree->right, sym);
-+        /* The operand is not evaluated, so a literal in it needs neither its value
-+           nor its object. The stack frame keeps the space of an object on the stack. */
-+        if (!astHasSymbol (tree->right, sym))
-+          return false;
-+        if (!sym->onStack)
-+          deleteFromSeg (sym);
-+        return true;
-       case FOR:
-         if (placeCompLitInit (&AST_FOR (tree, initExpr), ',', AST_FOR (tree, initExpr), sym, init) ||
-             placeCompLitInit (&AST_FOR (tree, condExpr), ',', AST_FOR (tree, condExpr), sym, init) ||
-@@ -3563,6 +3568,37 @@ placeCompLitInit (ast **place, long op, ast *tree, symbol *sym, ast *init)
-   return placeCompLitInit (place, op, tree->left, sym, init) || placeCompLitInit (rplace, rop, tree->right, sym, init);
+@@ -2510,6 +2510,13 @@ processBlockVars (ast * tree, ast *block, int *stack, int action)
+   processBlockVars (tree->left, block, stack, action);
+   processBlockVars (tree->right, block, stack, action);
+ 
++  /* The operand of sizeof or _Countof is not evaluated, so the literals in it
++     do not need their objects. Each sizeof node in the tree is from the source
++     here. decorateType() makes sizeof nodes for the assignment of a struct,
++     and the operand of such a node is the destination, which is evaluated. */
++  if (action == ALLOCATE && IS_AST_OP (tree) && (tree->opval.op == SIZEOF || tree->opval.op == COUNTOF))
++    freeCompLitObjects (tree->right);
++
+   /* if this is a block */
+   if (tree->type == EX_OP && tree->opval.op == BLOCK)
+     {
+@@ -3627,6 +3634,38 @@ getLeftResultType (ast * tree, RESULT_TYPE resultType)
+     }
  }
  
 +/*-----------------------------------------------------------------*/
 +/* freeCompLitObjects - removes the objects of the compound        */
 +/*                      literals in TREE, an operand that is not   */
-+/*                      evaluated, from their segments, and        */
-+/*                      reports the diagnostics for their          */
-+/*                      initializers first. When the parser calls  */
-+/*                      this, only the literals at file scope have */
-+/*                      objects                                    */
++/*                      evaluated, from their segments. For a      */
++/*                      literal at file scope, it reports the      */
++/*                      diagnostics for the initializer first. An  */
++/*                      object on the stack keeps its space in the */
++/*                      stack frame                                */
 +/*-----------------------------------------------------------------*/
 +void
 +freeCompLitObjects (ast *tree)
@@ -139,14 +145,15 @@ index dc2a21a3e..b64f8677b 100644
 +  if (!tree)
 +    return;
 +
-+  if (IS_AST_SYM_VALUE (tree) && AST_SYMBOL (tree)->iscomplit)
++  if (IS_AST_SYM_VALUE (tree) && (AST_SYMBOL (tree)->iscomplit || AST_SYMBOL (tree)->complitAtUse))
 +    {
 +      symbol *sym = AST_SYMBOL (tree);
 +      memmap *map = SPEC_OCLS (sym->etype);
 +
-+      if (map && isinSet (map->syms, sym))
++      if (map && !sym->onStack && isinSet (map->syms, sym))
 +        {
-+          checkGlobalIval (sym);
++          if (!sym->level)
++            checkGlobalIval (sym);
 +          deleteFromSeg (sym);
 +        }
 +    }
@@ -159,10 +166,10 @@ index dc2a21a3e..b64f8677b 100644
  /* gatherImplicitVariables:  adds the symbols created by            */
  /*            replaceAstWithTemporary to the declarations list of   */
 diff --git a/src/SDCCast.h b/src/SDCCast.h
-index ffd29e12b..8b91d3bda 100644
+index 38abaa596..8a55dc56b 100644
 --- a/src/SDCCast.h
 +++ b/src/SDCCast.h
-@@ -252,6 +252,7 @@ bool astHasVolatile (ast *tree);
+@@ -257,6 +257,7 @@ bool astHasVolatile (ast *tree);
  bool hasSEFcalls (ast *);
  void addSymToBlock (symbol *, ast *);
  void freeStringSymbol (symbol *);
@@ -171,10 +178,10 @@ index ffd29e12b..8b91d3bda 100644
  DEFSETFUNC (resetParmKey);
  int astErrors (ast *);
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index 80e1e4469..315f400bb 100644
+index 31c112ff6..8725a50ca 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
-@@ -2326,6 +2326,78 @@ emitStaticSeg (memmap *map, struct dbuf_s *oBuf)
+@@ -2348,6 +2348,78 @@ emitStaticSeg (memmap *map, struct dbuf_s *oBuf)
      }
  }
  
@@ -267,10 +274,10 @@ index f7755fc91..f81e9fc58 100644
  extern symbol *interrupts[];
 diff --git a/support/regression/tests/compound-literal-sizeof.c b/support/regression/tests/compound-literal-sizeof.c
 new file mode 100644
-index 000000000..11c7aa342
+index 000000000..0241f02a2
 --- /dev/null
 +++ b/support/regression/tests/compound-literal-sizeof.c
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,155 @@
 +/* compound-literal-sizeof.c
 +   A compound literal in an operand that is not evaluated does not get an
 +   object. A compound literal that is evaluated gets its object and its
@@ -361,6 +368,24 @@ index 000000000..11c7aa342
 +  return p[0] + p[1] + p[2];
 +}
 +
++struct o
++{
++  struct s in;
++  unsigned char *p;
++};
++
++/* The first initializer assigns a struct to the member in. For such an
++   assignment sdcc makes a sizeof node of its own, and its operand is the
++   destination, which is a part of the literal's object here. */
++static unsigned char
++structMember (unsigned char x)
++{
++  struct o *q;
++
++  q = &(struct o){(struct s){x, 32}, &(unsigned char){x + 33}};
++  return q->in.a + q->in.b + *q->p;
++}
++
 +void
 +testFileScope (void)
 +{
@@ -406,6 +431,7 @@ index 000000000..11c7aa342
 +  ASSERT (mixedInFunction (2) == 2 + 24);
 +  ASSERT (pointerInFunction (1) == 25 + 30 + 27);
 +  ASSERT (pointerInFunction (2) == 25 + 26 + 31);
++  ASSERT (structMember (1) == 1 + 32 + 34);
 +}
 diff --git a/support/valdiag/tests/compound-literal-sizeof.c b/support/valdiag/tests/compound-literal-sizeof.c
 new file mode 100644

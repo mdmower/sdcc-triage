@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Tue, 22 Dec 2026 02:13:36 -0800
+Subject: [PATCH] [local #0082] Compute the logical negation of _BitInt
+ literals from their values
+
+valNot() computes the logical negation of a literal. A _BitInt literal
+has its value in v_longlong or v_ulonglong. valNot() read those
+members for SPEC_LONGLONG alone, and for a _BitInt literal it read
+v_int or v_uint. On a little-endian host, that member is the low 32
+bits of the value. Those bits are zero for a _BitInt such as
+0x100000000, so the negation of that nonzero literal was 1.
+
+In a condition, decorateType() rewrites op == 0 and 0 == op as !op, so
+(unsigned _BitInt(40))0x100000000 == 0 was true there.
+
+r17547 corrected valNot() for the float and fixed16x16 literals of bug
+#4291 and did not change it for _BitInt literals.
+
+The long long case of valNot() now also applies to _BitInt literals,
+as in valUnaryPM().
+
+Adds four assertions for _BitInt literals and six for float and
+double literals to tests/bug-4291.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCval.c                       |  2 +-
+ support/regression/tests/bug-4291.c | 69 +++++++++++++++++++++++++++++
+ 2 files changed, 70 insertions(+), 1 deletion(-)
+
+diff --git a/src/SDCCval.c b/src/SDCCval.c
+index c488ea25f..96ff348f0 100644
+--- a/src/SDCCval.c
++++ b/src/SDCCval.c
+@@ -3034,7 +3034,7 @@ valNot (value * val, bool reduceType)
+   /* Test for zero using the constant's type and representation. */
+   if (IS_FLOAT (val->etype) || IS_FIXED16X16 (val->etype))
+     SPEC_CVAL (val->etype).v_int = isEqualVal (val, 0);
+-  else if (SPEC_LONGLONG (val->etype))
++  else if (SPEC_LONGLONG (val->etype) || IS_BITINT (val->etype))
+     {
+       if (SPEC_USIGN (val->etype))
+         SPEC_CVAL (val->etype).v_int = !SPEC_CVAL (val->etype).v_ulonglong;
+diff --git a/support/regression/tests/bug-4291.c b/support/regression/tests/bug-4291.c
+index 69dbea554..3e9759001 100644
+--- a/support/regression/tests/bug-4291.c
++++ b/support/regression/tests/bug-4291.c
+@@ -1,14 +1,71 @@
+ /* bug-4291.c
+    A constant floating-point comparison selected the true branch incorrectly.
++   In a condition, a comparison of a literal with 0 becomes the logical
++   negation of the literal, and that negation read a floating-point or
++   _BitInt literal as an int.
+  */
+ 
+ #include <testfwk.h>
+ 
++#define SCALE 2.0f
++
+ static float f(void)
+ {
+     return 0.25f == 0.0f ? 8.0f : 0.0f;
+ }
+ 
++static unsigned char macroIsZero(void)
++{
++    return SCALE == 0 ? 1 : 0;
++}
++
++static unsigned char zeroOnLeft(void)
++{
++    return 0.0f == 4.0f ? 1 : 0;
++}
++
++static unsigned char zeroIsZero(void)
++{
++    return 0.0f == 0 ? 1 : 0;
++}
++
++static unsigned char notFloat(void)
++{
++    return !2.0f;
++}
++
++static unsigned char notDouble(void)
++{
++    return !0.5;
++}
++
++static unsigned char notFloatZero(void)
++{
++    return !0.0f;
++}
++
++#if defined(__SDCC) && __SDCC_BITINT_MAXWIDTH >= 40
++static unsigned char bitIntIsZero(void)
++{
++    return (unsigned _BitInt(40))0x100000000ULL == 0 ? 1 : 0;
++}
++
++static unsigned char notUnsignedBitInt(void)
++{
++    return !(unsigned _BitInt(40))0x100000000ULL;
++}
++
++static unsigned char notSignedBitInt(void)
++{
++    return !(_BitInt(40))0x100000000LL;
++}
++
++static unsigned char notBitIntZero(void)
++{
++    return !(_BitInt(40))0;
++}
++#endif
++
+ void
+ testBug (void)
+ {
+@@ -18,4 +75,16 @@ testBug (void)
+     ASSERT(!(-0.0f));
+     ASSERT(!(!0.25f));
+     ASSERT(!(!(-0.25f)));
++    ASSERT(macroIsZero() == 0);
++    ASSERT(zeroOnLeft() == 0);
++    ASSERT(zeroIsZero() == 1);
++    ASSERT(notFloat() == 0);
++    ASSERT(notDouble() == 0);
++    ASSERT(notFloatZero() == 1);
++#if defined(__SDCC) && __SDCC_BITINT_MAXWIDTH >= 40
++    ASSERT(bitIntIsZero() == 0);
++    ASSERT(notUnsignedBitInt() == 0);
++    ASSERT(notSignedBitInt() == 0);
++    ASSERT(notBitIntZero() == 1);
++#endif
+ }

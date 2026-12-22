@@ -36,10 +36,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bug-4054-2.c
 
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index 4d683da4a..81711f882 100644
+index 042a28fd3..d0db7e6ba 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
-@@ -3196,13 +3196,18 @@ geniCodeDerefPtr (operand *op, int lvl)
+@@ -3161,13 +3161,18 @@ geniCodeDerefPtr (operand *op, int lvl)
        return op;
      }
  
@@ -59,7 +59,7 @@ index 4d683da4a..81711f882 100644
        iCode *ic;
        operand *iop = newiTempOperand (optype, 0);
        SPEC_SCLS (OP_SYM_ETYPE (iop)) = S_AUTO;   /* remove S_LITERAL */
-@@ -3236,7 +3241,7 @@ geniCodeDerefPtr (operand *op, int lvl)
+@@ -3201,7 +3206,7 @@ geniCodeDerefPtr (operand *op, int lvl)
    op->isaddr = (IS_PTR (rtype) ||
                  IS_STRUCT (rtype) || IS_INT (rtype) || IS_BITINT (rtype) || IS_BOOL (rtype) || IS_CHAR (rtype) || IS_FLOAT (rtype) || IS_FIXED (rtype));
  
@@ -68,7 +68,7 @@ index 4d683da4a..81711f882 100644
      op = geniCodeRValue (op, true);
  
    if (IS_DECL (rtype))
-@@ -3251,6 +3256,13 @@ geniCodeDerefPtr (operand *op, int lvl)
+@@ -3216,6 +3221,13 @@ geniCodeDerefPtr (operand *op, int lvl)
      }
    setOperandType (op, rtype);
  
@@ -82,7 +82,7 @@ index 4d683da4a..81711f882 100644
    return op;
  }
  
-@@ -3734,9 +3746,6 @@ geniCodeSEParms (ast *parms, int lvl, sym_link *ftype)
+@@ -3699,9 +3711,6 @@ geniCodeSEParms (ast *parms, int lvl, sym_link *ftype)
    if (IS_CAST_OP (parms) && IS_PTR (parms->ftype) && IS_ADDRESS_OF_OP (parms->right))
      parms->right->left->lvalue = 1;
  
@@ -92,7 +92,7 @@ index 4d683da4a..81711f882 100644
    parms->opval.oprnd = geniCodeRValue (operandFromAst (parms, lvl, true), false);
    if (IFFUNC_ISDYNAMICC (ftype)) // Dynamic C passes first param both in register and on stack. Need an iTemp to avoid duplication (and double read of volatile, etc).
      {
-@@ -3820,6 +3829,8 @@ send:
+@@ -3785,6 +3794,8 @@ send:
   
                // Keep this one in mind in so we can move it later.
                operand *dstop = geniCodeCast (FUNC_ARGS(builtin_memcpy->type)->type, operandFromValue (argVals, true), false);

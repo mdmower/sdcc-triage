@@ -26,10 +26,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/union-bitfield-init.c
 
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index 12b42e84d..a7130f318 100644
+index 0f2ff49ad..31c112ff6 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
-@@ -1355,10 +1355,11 @@ printIvalStruct (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oB
+@@ -1356,10 +1356,11 @@ printIvalStruct (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oB
    if (SPEC_STRUCT (type)->type == UNION)
      {
        int size;
@@ -44,7 +44,7 @@ index 12b42e84d..a7130f318 100644
              iloop = iloop->next;
            sflds = sflds->next;
          }
-@@ -1370,7 +1371,18 @@ printIvalStruct (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oB
+@@ -1371,7 +1372,18 @@ printIvalStruct (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oB
          {
            printIvalPad (oBuf);
          }

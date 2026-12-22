@@ -39,7 +39,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/struct-return-funcattr.c
 
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index ec2c44ee8..77757d2c3 100644
+index c147ebaaa..dcf619693 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
 @@ -4537,9 +4537,25 @@ processFunc (symbol *func, sym_link *funcType)

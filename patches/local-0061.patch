@@ -48,10 +48,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/pointer-initializes-integer.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index fb3c77fd7..ed1d7a622 100644
+index ca5353d7c..7c3ad9d88 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -7209,10 +7209,14 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -7148,10 +7148,14 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
        if (IS_INTEGRAL (LTYPE (tree)) && !IS_BOOLEAN (LTYPE (tree)) &&
            IS_PTR (RTYPE (tree)))
          {
@@ -69,10 +69,10 @@ index fb3c77fd7..ed1d7a622 100644
          }
  
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index 9ef3c6721..f813f3bf8 100644
+index 3edf420f4..e9c403aa2 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
-@@ -2135,10 +2135,12 @@ geniCodeRValue (operand * op, bool force)
+@@ -2099,10 +2099,12 @@ geniCodeRValue (operand * op, bool force)
  }
  
  /*-----------------------------------------------------------------*/
@@ -87,7 +87,7 @@ index 9ef3c6721..f813f3bf8 100644
  {
    iCode *ic;
    sym_link *optype;
-@@ -2185,7 +2187,8 @@ geniCodeCast (sym_link *type, operand *op, bool implicit)
+@@ -2149,7 +2151,8 @@ geniCodeCast (sym_link *type, operand *op, bool implicit)
        return operandFromValue (valCastLiteral (type, operandLitValue (op), operandLitValueUll (op)), false);
      }
  
@@ -97,7 +97,7 @@ index 9ef3c6721..f813f3bf8 100644
  
    /* A float converts to _Bool by comparison with zero. */
    if (IS_FLOAT (optype) && (IS_BOOL (type) || (IS_SPEC (type) && SPEC_NOUN (type) == V_BBITFIELD)))
-@@ -2198,6 +2201,15 @@ geniCodeCast (sym_link *type, operand *op, bool implicit)
+@@ -2162,6 +2165,15 @@ geniCodeCast (sym_link *type, operand *op, bool implicit)
    return IC_RESULT (ic);
  }
  
@@ -113,7 +113,7 @@ index 9ef3c6721..f813f3bf8 100644
  /*-----------------------------------------------------------------*/
  /* geniCodeLabel - will create a Label                             */
  /*-----------------------------------------------------------------*/
-@@ -5077,7 +5089,11 @@ ast2iCode (ast * tree, int lvl)
+@@ -5045,7 +5057,11 @@ ast2iCode (ast * tree, int lvl)
          operand *source = geniCodeRValue (right, false);
          if (tree->values.cast.semDeref)
            recordPointerCheck (source, NULL, POINTER_DEREFERENCE);
