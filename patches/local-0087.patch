@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Tue, 22 Dec 2026 23:53:50 -0800
+Subject: [PATCH] [local #0087] Give a wide loop counter a 16-bit type only
+ when its first value is known to fit
+
+optimizeOpWidth() gives a loop counter that is wider than 16 bits an
+unsigned 16-bit type when an array access in the loop has the counter as
+its index. The array access limits the counter only in iterations of the
+loop. The first value of the counter did not have a check, and the
+conversion kept only its low 16 bits. A loop that must not execute
+because the first value is 65536 or more executed when the low 16 bits
+were below the bound. For example,
+
+    for (i = start; i < 4; i++)
+      buf[i] = 0;
+
+with start = 65537 cleared buf[1] to buf[3], and i was 4 after the loop.
+A constant of 65536 or more as the first value lost its upper bits in
+the same way.
+
+The counter gets the 16-bit type only if its definition before the loop
+assigns a constant below 65536 or a value that is converted from an
+unsigned type of at most 16 bits. Where the block chooses an 8-bit
+counter, the limits are 256 and 8 bits. A loop whose first value is a
+variable or an expression of a wider type keeps its wide counter.
+
+The test loop-counter-first-value.c has a parameter, a variable, and a
+constant above 65535 as the first value, and two loops whose first
+values are converted from unsigned 8-bit and 16-bit types.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCopt.c                                 |  56 +++++++++
+ .../tests/loop-counter-first-value.c          | 112 ++++++++++++++++++
+ 2 files changed, 168 insertions(+)
+ create mode 100644 support/regression/tests/loop-counter-first-value.c
+
+diff --git a/src/SDCCopt.c b/src/SDCCopt.c
+index 400d49aac..cd2eecfa6 100644
+--- a/src/SDCCopt.c
++++ b/src/SDCCopt.c
+@@ -2534,6 +2534,41 @@ isInLoopBody (const iCode *ic, const eBBlock *body, const symbol *label)
+   return false;
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* defFitsUnsigned - check if ic assigns a value that is known to  */
++/* be below 2^bits                                                 */
++/*-----------------------------------------------------------------*/
++static bool
++defFitsUnsigned (const iCode *ic, unsigned int bits)
++{
++  /* The loop follows copies through temporaries with one definition. */
++  for (int i = 0; i < 4 && ic; i++)
++    {
++      operand *right = IC_RIGHT (ic);
++
++      if (ic->op != CAST && (ic->op != '=' || POINTER_SET (ic)))
++        return false;
++
++      if (IS_OP_LITERAL (right))
++        return operandLitValueUll (right) < (1ull << bits);
++
++      /* Each value of an unsigned type of at most bits bits is below 2^bits. */
++      if (ic->op == CAST)
++        {
++          sym_link *type = operandType (right);
++
++          return IS_INTEGRAL (type) && SPEC_USIGN (type) && bitsForType (type) <= bits;
++        }
++
++      if (!IS_ITEMP (right) || bitVectnBitsOn (OP_DEFS (right)) != 1)
++        return false;
++
++      ic = hTabItemWithKey (iCodehTab, bitVectFirstBit (OP_DEFS (right)));
++    }
++
++  return false;
++}
++
+ /*-----------------------------------------------------------------*/
+ /* optimizeOpWidth - reduce operation width.                       */
+ /* Wide arithmetic operations where the result is cast to narrow   */
+@@ -2697,6 +2732,27 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
+           if (bitsForType (oldcountertype) <= 16 && !mul)
+             continue;
+ 
++          /* The array access limits the counter only in iterations of the loop. When the first value of the counter
++             is not below the bound, the loop does not execute, and the first value can be any value of the wide type.
++             The counter gets the new type only if each definition other than the increment assigns a value that is
++             known to fit the new type. */
++          const bitVect *defs;
++          bool fits = true;
++
++          defs = bitVectCopy (OP_DEFS (IC_LEFT (ic)));
++          for (bit = bitVectFirstBit (defs); fits && bitVectnBitsOn (defs); bitVectUnSetBit (defs, bit), bit = bitVectFirstBit (defs))
++            {
++              const iCode *dic = hTabItemWithKey (iCodehTab, bit);
++
++              if (dic && (dic == inc || dic->op == '=' && !POINTER_SET (dic) && isOperandEqual (IC_RIGHT (dic), IC_RESULT (inc))))
++                continue;
++
++              fits = dic && defFitsUnsigned (dic, mul ? 8 : 16);
++            }
++
++          if (!fits)
++            continue;
++
+           newcountertype = mul ? newCharLink () : newIntLink ();
+           SPEC_USIGN (newcountertype) = 1;
+           OP_SYMBOL (IC_LEFT (ic))->type = newcountertype;
+diff --git a/support/regression/tests/loop-counter-first-value.c b/support/regression/tests/loop-counter-first-value.c
+new file mode 100644
+index 000000000..411216b5d
+--- /dev/null
++++ b/support/regression/tests/loop-counter-first-value.c
+@@ -0,0 +1,112 @@
++/* loop-counter-first-value.c
++   A loop counter that is wider than 16 bits gets a 16-bit type only when
++   its first value is known to be below 65536. With a first value of 65536
++   or more, the comparison of the wide values decides whether the loop
++   executes.
++ */
++
++#include <testfwk.h>
++
++#include <stdint.h>
++
++#define UNCHANGED 0xa5a5a5a5UL
++
++static uint32_t buf[4];
++static uint32_t first;
++static uint32_t last;
++
++static void
++fill (void)
++{
++    for (uint8_t k = 0; k < 4; k++)
++        buf[k] = UNCHANGED;
++}
++
++/* A parameter is the first value of the counter. */
++static void
++fromParameter (uint32_t i)
++{
++    for (; i < 4; i++)
++        buf[i] = 0;
++}
++
++/* A variable is the first value, and an assignment after the loop reads
++   the counter. */
++static void
++fromVariable (void)
++{
++    uint32_t i;
++
++    for (i = first; i < 4; i++)
++        buf[i] = 0;
++    last = i;
++}
++
++/* A constant above 65535 is the first value, and the index of the store
++   is the counter converted to 16 bits. */
++static void
++fromConstant (void)
++{
++    for (uint32_t i = 65536UL; i < 65540UL; i++)
++        buf[(uint16_t) i] = i;
++}
++
++/* The first values are converted from an unsigned 8-bit type and from an
++   unsigned 16-bit type. Each value of these types is below 65536. */
++static void
++fromNarrowType (uint8_t a, uint16_t b)
++{
++    for (uint32_t i = a; i < 4; i++)
++        buf[i] = 1;
++    for (uint32_t i = b; i < 4; i++)
++        buf[i] = 2;
++}
++
++void
++testFromParameter (void)
++{
++    fill ();
++    fromParameter (65537UL);
++    ASSERT (buf[1] == UNCHANGED);
++    ASSERT (buf[3] == UNCHANGED);
++
++    fromParameter (2);
++    ASSERT (buf[1] == UNCHANGED);
++    ASSERT (buf[2] == 0);
++    ASSERT (buf[3] == 0);
++}
++
++void
++testFromVariable (void)
++{
++    fill ();
++    first = 65537UL;
++    fromVariable ();
++    ASSERT (buf[1] == UNCHANGED);
++    ASSERT (last == 65537UL);
++
++    first = 3;
++    fromVariable ();
++    ASSERT (buf[2] == UNCHANGED);
++    ASSERT (buf[3] == 0);
++    ASSERT (last == 4);
++}
++
++void
++testFromConstant (void)
++{
++    fill ();
++    fromConstant ();
++    ASSERT (buf[0] == 65536UL);
++    ASSERT (buf[3] == 65539UL);
++}
++
++void
++testFromNarrowType (void)
++{
++    fill ();
++    fromNarrowType (2, 3);
++    ASSERT (buf[1] == UNCHANGED);
++    ASSERT (buf[2] == 1);
++    ASSERT (buf[3] == 2);
++}

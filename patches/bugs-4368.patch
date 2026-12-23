@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Tue, 22 Dec 2026 23:55:45 -0800
+Subject: [PATCH] [bugs #4368] Evaluate the first operand of a conditional
+ expression with equal second and third operands
+
+decorateType() replaced a conditional expression by its second operand
+when the second and the third operand were equal. In a condition it did
+the same when they were two constants of the same truth value. The
+program then did not evaluate the first operand:
+
+    g () ? 42 : 42          did not call g ()
+    k++ ? 7 : 7             did not increment k
+    if (g () ? 1 : 2)       did not call g ()
+
+and it did not read a volatile first operand. The expression also had
+the type of the second operand, so _Generic selected _Bool for
+c ? b : b with a _Bool b.
+
+decorateType() now replaces the expression only when the first operand
+does not have a side effect and the program evaluates the expression.
+With a side effect in the first operand, and for the operand of sizeof,
+_Generic, and typeof, it keeps the conditional expression, which has the
+type that computeType() gives the two operands.
+
+The two old blocks are removed as in the patch
+sdcc-4368-after-4337-v12.patch that Christopher Bazley attached to the
+ticket. That patch keeps the conditional expression in every case. Then
+return c ? (void *)0 : (void *)0; gets warning 110, and c ? x : x gets
+the code of both branches. The new block prevents both.
+
+The test of the patch expects the type int for c ? b : b, which needs
+the patch for bug #4337, and that patch is not in this tree.
+tests/bug-4368-2.c tests the evaluation and the types that do not
+depend on it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCast.c                         |  49 +++++++-----
+ support/regression/tests/bug-4368-2.c | 111 ++++++++++++++++++++++++++
+ 2 files changed, 142 insertions(+), 18 deletions(-)
+ create mode 100644 support/regression/tests/bug-4368-2.c
+
+diff --git a/src/SDCCast.c b/src/SDCCast.c
+index c5d38c189..3f962a99c 100644
+--- a/src/SDCCast.c
++++ b/src/SDCCast.c
+@@ -6876,6 +6876,35 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+ 
+       tree->right = decorateType (tree->right, resultTypeProp, reduceTypeAllowed);
+ 
++      /* The value does not depend on a first operand without a side effect
++         when the second and the third operand are equal, or when they are
++         two constants of the same truth value in a condition. Then the
++         operand replaces the tree. The operand's type can differ from the
++         type of the conditional expression, so the tree stays for the
++         operand of sizeof, _Generic, and typeof. */
++      if (reduceTypeAllowed && !hasSEFcalls (tree->left))
++        {
++          ast *heir = NULL;
++
++          if (isAstEqual (tree->right->left, tree->right->right))
++            heir = tree->right->left;
++          else if (IS_AST_LIT_VALUE (tree->right->left) && IS_AST_LIT_VALUE (tree->right->right) &&
++                   ((resultType == RESULT_TYPE_IFX) || (resultType == RESULT_TYPE_BOOL)) &&
++                   (AST_FLOAT_VALUE (tree->right->left) != 0) == (AST_FLOAT_VALUE (tree->right->right) != 0))
++            heir = tree->right->right;
++
++          if (heir)
++            {
++              if (IS_PTR (RTYPE (tree)) && isWarningEnabled (W_NULL_TO_NONOPTIONAL))
++                {
++                  TTYPE (tree) = RTYPE (tree);
++                  TETYPE (tree) = getSpec (TTYPE (tree));
++                  heir->nullToNonoptionalSource = copyAst (tree);
++                }
++              return heir;
++            }
++        }
++
+       if (IS_AST_LIT_VALUE (tree->right->left) && IS_AST_LIT_VALUE (tree->right->right) &&
+           ((resultType == RESULT_TYPE_IFX) || (resultType == RESULT_TYPE_BOOL)))
+         {
+@@ -6896,26 +6925,10 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+               tree->right = NULL;
+               return decorateType (tree, resultTypeProp, reduceTypeAllowed);
+             }
+-          else
+-            {
+-              /* they have the same boolean value, make them equal */
+-              tree->right->left = tree->right->right;
+-            }
+-        }
+-
+-      /* if they are equal then replace the tree */
+-      if (isAstEqual (tree->right->left, tree->right->right))
+-        {
+-          ast *heir = tree->right->left;
+-          if (IS_PTR (RTYPE (tree)) && isWarningEnabled (W_NULL_TO_NONOPTIONAL))
+-            {
+-              TTYPE (tree) = RTYPE (tree);
+-              TETYPE (tree) = getSpec (TTYPE (tree));
+-              heir->nullToNonoptionalSource = copyAst (tree);
+-            }
+-          return heir;
+         }
+ 
++      /* Equal arms do not make it safe to discard the condition or the
++         conversions that determine the type of the expression. */
+       TTYPE (tree) = RTYPE (tree);
+       TETYPE (tree) = getSpec (TTYPE (tree));
+       return tree;
+diff --git a/support/regression/tests/bug-4368-2.c b/support/regression/tests/bug-4368-2.c
+new file mode 100644
+index 000000000..29b9266b7
+--- /dev/null
++++ b/support/regression/tests/bug-4368-2.c
+@@ -0,0 +1,111 @@
++/* bug-4368-2.c
++   A conditional expression with equal second and third operands did not
++   evaluate its first operand. In a condition, one with two constants of the
++   same truth value did not evaluate it either. The type of the expression
++   was the type of the operand, so two _Bool operands gave a _Bool.
++ */
++
++#include <testfwk.h>
++
++static unsigned char calls;
++static volatile unsigned char vc;
++static int k = 3;
++static unsigned char uc = 200;
++static int arr[4] = {1, 2, 3, 4};
++static int *p = arr;
++static struct s { int m; } st = {5};
++
++static int
++cond (void)
++{
++  ++calls;
++  return calls & 1;
++}
++
++void
++testEvaluation (void)
++{
++  int r = 0;
++
++  calls = 0;
++  ASSERT ((cond () ? 42 : 42) == 42);
++  ASSERT (calls == 1);
++  ASSERT ((cond () ? k : k) == 3);
++  ASSERT (calls == 2);
++  ASSERT ((cond () ? uc : uc) == 200);
++  ASSERT (calls == 3);
++  ASSERT ((cond () ? p : p) == arr);
++  ASSERT (calls == 4);
++  ASSERT ((cond () ? st : st).m == 5);
++  ASSERT (calls == 5);
++  r = cond () ? k : k;
++  ASSERT (r == 3);
++  ASSERT (calls == 6);
++  cond () ? r : r;
++  ASSERT (calls == 7);
++  (void) (cond () ? 1 : 1);
++  ASSERT (calls == 8);
++
++  ASSERT ((k++ ? 7 : 7) == 7);
++  ASSERT (k == 4);
++  ASSERT ((--k ? uc : uc) == 200);
++  ASSERT (k == 3);
++
++  /* a first operand without a side effect */
++  ASSERT ((vc ? k : k) == 3);
++  ASSERT ((k > 2 ? uc : uc) == 200);
++  ASSERT ((k ? 6 : 6) == 6);
++}
++
++void
++testCondition (void)
++{
++  int r = 0;
++
++  calls = 0;
++  /* two constants of the same truth value */
++  if (cond () ? 7 : 9)
++    r = 1;
++  ASSERT (r == 1);
++  ASSERT (calls == 1);
++  if (cond () ? 0 : 0)
++    r = 2;
++  ASSERT (r == 1);
++  ASSERT (calls == 2);
++  while (cond () ? 0 : 0)
++    r = 3;
++  ASSERT (r == 1);
++  ASSERT (calls == 3);
++  ASSERT (!(cond () ? 0 : 0));
++  ASSERT (calls == 4);
++  ASSERT ((cond () ? 3 : 5) && calls == 5);
++  r = (cond () ? 2 : 4) ? 10 : 20;
++  ASSERT (r == 10);
++  ASSERT (calls == 6);
++  if (k++ ? 1 : 2)
++    r = 4;
++  ASSERT (r == 4);
++  ASSERT (k == 4);
++  k = 3;
++}
++
++void
++testType (void)
++{
++  ASSERT (sizeof (vc ? k : k) == sizeof (int));
++  ASSERT (sizeof (vc ? p : p) == sizeof (int *));
++  ASSERT (sizeof (vc ? st : st) == sizeof (struct s));
++  ASSERT (sizeof (k ? p : p) == sizeof (int *));
++  ASSERT (sizeof (k ? st : st) == sizeof (struct s));
++#if defined (__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
++  {
++    volatile _Bool b = 1;
++    _Bool b2 = 1;
++
++    ASSERT (_Generic ((vc ? k : k), int: 1, default: 0));
++    ASSERT (_Generic ((vc ? p : p), int *: 1, default: 0));
++    ASSERT (_Generic ((vc ? b : b), _Bool: 0, default: 1));
++    ASSERT (_Generic ((k ? b2 : b2), _Bool: 0, default: 1));
++  }
++#endif
++}

@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Tue, 22 Dec 2026 23:49:39 -0800
+Subject: [PATCH] [bugs #4371] Give an arithmetic result a type without the
+ qualifiers of the operands
+
+computeType() makes the type of an arithmetic result from a copy of an
+operand's type, and the copy kept the operand's qualifiers. With
+
+    volatile unsigned char c;
+    const int a, b;
+    typeof (c ? a : b) result = 0;
+
+the object result was const, and an assignment to it got error 33.
+typeof (a + b) and typeof (+a) had the qualifier too.
+
+In C the value of an arithmetic expression does not have a qualified
+type. computeType() now removes the qualifiers from an arithmetic result
+type.
+
+The source change and tests/bug-4371.c are from the patch
+sdcc-4371-after-4337-v12.patch that Christopher Bazley attached to the
+ticket.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCsymt.c                      |  4 ++++
+ support/regression/tests/bug-4371.c | 34 +++++++++++++++++++++++++++++
+ 2 files changed, 38 insertions(+)
+ create mode 100644 support/regression/tests/bug-4371.c
+
+diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
+index e96825f88..ce1f8fb50 100644
+--- a/src/SDCCsymt.c
++++ b/src/SDCCsymt.c
+@@ -3229,6 +3229,10 @@ computeType (sym_link * type1, sym_link * type2, RESULT_TYPE resultType, int op)
+       SPEC_CONST (reType) = 0;
+     }
+ 
++  /* Arithmetic results do not inherit the operands' qualifiers. */
++  if (IS_ARITHMETIC (rType))
++    removeQualifiers (rType);
++
+   // "If both the second and third operands are pointers, the result type is a pointer to a type qualified
+   // with all the type qualifiers of the types referenced by both operands;" (ISO C2y draft N3685 §6.5.16p8).
+   if (op == ':' && IS_PTR (type1) && IS_PTR (type2))
+diff --git a/support/regression/tests/bug-4371.c b/support/regression/tests/bug-4371.c
+new file mode 100644
+index 000000000..acd3db7d7
+--- /dev/null
++++ b/support/regression/tests/bug-4371.c
+@@ -0,0 +1,34 @@
++/* Arithmetic results do not inherit top-level qualifiers. */
++
++#include <testfwk.h>
++
++#ifdef __SDCC
++#pragma std_c23
++#endif
++
++#if defined (__SDCC) || (defined (__STDC_VERSION__) && __STDC_VERSION__ >= 202311L)
++static const int a = 7, b = 11;
++static const volatile int x = 13, y = 17;
++static volatile int selectArm;
++#endif
++
++void
++testBug (void)
++{
++#if defined (__SDCC) || (defined (__STDC_VERSION__) && __STDC_VERSION__ >= 202311L)
++  /* typeof preserves qualifiers, so inspect the types before assigning. */
++  typeof (selectArm ? a : b) chosen = 0;
++  typeof (x + y) sum = 0;
++
++  ASSERT (_Generic (&chosen, int *: 1, default: 0));
++  ASSERT (_Generic (&sum, int *: 1, default: 0));
++  selectArm = 0;
++  chosen = selectArm ? a : b;
++  ASSERT (chosen == 11);
++  selectArm = 1;
++  chosen = selectArm ? a : b;
++  ASSERT (chosen == 7);
++  sum = x + y;
++  ASSERT (sum == 30);
++#endif
++}

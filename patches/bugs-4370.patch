@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Tue, 22 Dec 2026 23:51:30 -0800
+Subject: [PATCH] [bugs #4370] Give a conditional expression the known array
+ length of either pointer operand
+
+For a conditional expression with two pointer operands, computeType()
+makes the result type from a copy of one operand's type. With
+
+    int (*a)[];
+    int (*b)[3];
+
+the type of c ? b : a had the array length 3, and the type of c ? a : b
+did not have a length, so sizeof *(c ? a : b) got error 176.
+
+The composite type of the two pointer types has the known length.
+computeType() now takes a known constant length from the other
+operand's type when the result type does not have one. It does this
+for both operands, because the result type is a copy of the second
+operand's type when that one is the generic pointer of the two, as in
+c ? xdata_pointer : generic_pointer.
+
+The first block of the source change and tests/bug-4370.c are from the
+patch sdcc-4370-after-4337-v12.patch that Christopher Bazley attached to
+the ticket. The block for a result type from the second operand and
+tests/bug-4370-2.c are additions for the generic pointer rule of this
+tree.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCsymt.c                        | 19 ++++++++++++
+ support/regression/tests/bug-4370-2.c | 44 +++++++++++++++++++++++++++
+ support/regression/tests/bug-4370.c   | 16 ++++++++++
+ 3 files changed, 79 insertions(+)
+ create mode 100644 support/regression/tests/bug-4370-2.c
+ create mode 100644 support/regression/tests/bug-4370.c
+
+diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
+index ce1f8fb50..f32d3a2e4 100644
+--- a/src/SDCCsymt.c
++++ b/src/SDCCsymt.c
+@@ -3237,6 +3237,15 @@ computeType (sym_link * type1, sym_link * type2, RESULT_TYPE resultType, int op)
+   // with all the type qualifiers of the types referenced by both operands;" (ISO C2y draft N3685 §6.5.16p8).
+   if (op == ':' && IS_PTR (type1) && IS_PTR (type2))
+     {
++      /* Use the known constant bound regardless of operand order. */
++      if (IS_ARRAY (rType->next) && IS_ARRAY (type2->next) &&
++          DCL_ARRAY_LENGTH_TYPE (rType->next) == ARRAY_LENGTH_UNKNOWN &&
++          DCL_ARRAY_LENGTH_TYPE (type2->next) == ARRAY_LENGTH_KNOWN_CONST && DCL_ELEM (type2->next))
++        {
++          DCL_ELEM (rType->next) = DCL_ELEM (type2->next);
++          DCL_ARRAY_LENGTH_TYPE (rType->next) = ARRAY_LENGTH_KNOWN_CONST;
++        }
++
+       if (IS_PTR (rType) && IS_SPEC (rType->next))
+         {
+           SPEC_CONST (rType->next) = isConst (type1->next) || isConst (type2->next);
+@@ -3253,6 +3262,16 @@ computeType (sym_link * type1, sym_link * type2, RESULT_TYPE resultType, int op)
+           DCL_PTR_ATOMIC (rType->next) = isAtomic (type1->next) || isAtomic (type2->next);
+           DCL_PTR_OPTIONAL (rType->next) = isOptional (type1->next) || isOptional (type2->next);
+         }
++
++      /* The result is a copy of the second type when that one is the generic
++         pointer of the two. The known bound is then in the first type. */
++      if (IS_ARRAY (rType->next) && IS_ARRAY (type1->next) &&
++          DCL_ARRAY_LENGTH_TYPE (rType->next) == ARRAY_LENGTH_UNKNOWN &&
++          DCL_ARRAY_LENGTH_TYPE (type1->next) == ARRAY_LENGTH_KNOWN_CONST && DCL_ELEM (type1->next))
++        {
++          DCL_ELEM (rType->next) = DCL_ELEM (type1->next);
++          DCL_ARRAY_LENGTH_TYPE (rType->next) = ARRAY_LENGTH_KNOWN_CONST;
++        }
+     }
+ 
+   switch (resultType)
+diff --git a/support/regression/tests/bug-4370-2.c b/support/regression/tests/bug-4370-2.c
+new file mode 100644
+index 000000000..3f89064f6
+--- /dev/null
++++ b/support/regression/tests/bug-4370-2.c
+@@ -0,0 +1,44 @@
++/* bug-4370-2.c
++   A conditional expression with a pointer to an array of known length and a
++   pointer to an array of unknown length has the known length in both operand
++   orders, also when one of the two pointers is a generic pointer and the
++   other one is a pointer to xdata. The generic pointer type is then the type
++   of the result.
++ */
++
++#include <testfwk.h>
++
++#ifdef __SDCC_mcs51
++static volatile int c;
++static __xdata int xa[3];
++static int a[3];
++#endif
++
++void
++testBug (void)
++{
++#ifdef __SDCC_mcs51
++  __xdata int (*xcomplete)[3] = &xa;
++  __xdata int (*xincomplete)[] = &xa;
++  int (*complete)[3] = &a;
++  int (*incomplete)[] = &a;
++
++  ASSERT (sizeof *(c ? xcomplete : incomplete) == sizeof (int[3]));
++  ASSERT (sizeof *(c ? incomplete : xcomplete) == sizeof (int[3]));
++  ASSERT (sizeof *(c ? xincomplete : complete) == sizeof (int[3]));
++  ASSERT (sizeof *(c ? complete : xincomplete) == sizeof (int[3]));
++  ASSERT (sizeof *(c ? xcomplete : xincomplete) == sizeof (int[3]));
++  ASSERT (sizeof *(c ? xincomplete : xcomplete) == sizeof (int[3]));
++
++  xa[2] = 17;
++  a[1] = 42;
++  c = 0;
++  ASSERT ((*(c ? xcomplete : incomplete))[1] == 42);
++  ASSERT ((*(c ? incomplete : xcomplete))[2] == 17);
++  ASSERT ((*(c ? xincomplete : complete))[1] == 42);
++  c = 1;
++  ASSERT ((*(c ? xcomplete : incomplete))[2] == 17);
++  ASSERT ((*(c ? incomplete : xcomplete))[1] == 42);
++  ASSERT ((*(c ? xincomplete : complete))[2] == 17);
++#endif
++}
+diff --git a/support/regression/tests/bug-4370.c b/support/regression/tests/bug-4370.c
+new file mode 100644
+index 000000000..d9c431f72
+--- /dev/null
++++ b/support/regression/tests/bug-4370.c
+@@ -0,0 +1,16 @@
++/* A composite pointer to an array keeps the known bound. */
++
++#include <testfwk.h>
++
++static volatile int c;
++
++void
++testBug (void)
++{
++  int (*complete)[3] = 0;
++  int (*incomplete)[] = 0;
++
++  /* The conditional result has the known bound in either operand order. */
++  ASSERT (sizeof *(c ? complete : incomplete) == sizeof (int[3]));
++  ASSERT (sizeof *(c ? incomplete : complete) == sizeof (int[3]));
++}

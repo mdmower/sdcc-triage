@@ -73,6 +73,7 @@ bugs-4273.patch	0e83cf54cb95b7dd5e80e4262edcd1f65aa13681	r17449	[bugs #4273] Cle
 bugs-4282.patch	465f19c4bdc8adc260c8041a03e9700e26dd181e	r17518	[bugs #4282] Use the type's range for a left shift that moves bits out of its result type
 bugs-4282-2.patch	b1ae464efbe26396c897371a515959e8ad2784ca	series	[bugs #4282] Use the type's range for a left shift whose upper bound does not fit in the result type
 bugs-4288.patch	e8f868bba0db0e45800f9c265fe207bc98905e62	series	[bugs #4288] Set the type operand of a cast that optimizeOpWidth() narrows
+bugs-4290.patch	0ec9d3ea1d72812a8cc0139d0394e56139f0e76f	series	[bugs #4290] Set the type operand when optimizeOpWidth() changes an assignment of a loop counter into a cast
 bugs-4291.patch	27caa4ec45c8e548951ea0dd3616cede18f7acff	r17547	[bugs #4291] Compute the logical negation of float and _BitInt literals from their values
 bugs-4301.patch	9998155f386b0a1880469ffde7b76a1f674a766d	r17541	[bugs #4301] Keep stores through pointers when a wide loop counter is narrowed
 bugs-4301-2.patch	4585ba6aa4f3dda5834731ed1ac1a0a2db24a821	series	[bugs #4301] Test loops that store a wide counter as the index, as the value, and as both
@@ -80,6 +81,12 @@ bugs-4332.patch	b09ac597ab998fa3989e121d185d11b29d1e4028	r17600	[bugs #4332] Com
 bugs-4332-2.patch	1b7bbf92bb413c46e95700254eeb283a5e87e84d	series	[bugs #4332] Test quotients and remainders of constants with long long, _BitInt, long, int, and char types
 bugs-4352.patch	ce801b9b3c18e920e8ea65c9112fb96494d15cb1	series	[bugs #4352] Accept &* on an array that is reached through a pointer to an _Optional type
 bugs-4356.patch	f11be5ee1555478e7417d2f111dc1184717323a5	series	[bugs #4356] Accept initializer lists that leave out the braces of a nested struct, union, or array
+bugs-4368.patch	2315ab53d8053b277baa8deee0fbe9593837af7f	series	[bugs #4368] Evaluate the first operand of a conditional expression with equal second and third operands
+bugs-4369.patch	d49a1543d8f7afba7dd736c748942a3d74d899a6	series	[bugs #4369] Give a char or _Bool operand and a narrower _BitInt operand the common type int
+bugs-4370.patch	129ce498f3113898d9d1871a8b688c4fcab37e93	series	[bugs #4370] Give a conditional expression the known array length of either pointer operand
+bugs-4371.patch	5c12a753f44d7c90435b7e7444d60b5900dea921	series	[bugs #4371] Give an arithmetic result a type without the qualifiers of the operands
+bugs-4372.patch	a775fb9c48dbdd4951b30f6313811ecca771331d	series	[bugs #4372] Give a standard integer operand and a _BitInt operand of the same width the standard type
+bugs-4373.patch	d8c88c2dc156f5dcb0f108f212085bcbfbda0dbd	series	[bugs #4373] Give a remainder of operands narrower than int the type int for sizeof, _Generic, and typeof
 feature-requests-342.patch	be02f219f6752dc7b21407bf9590c96fba6a4667	series	[feature-requests #342] mcs51: do not emit initial data or code for all-zero initializers
 feature-requests-1038.patch	25ae121f43b7c33a20b0049b2fbaf6dcf6165606	series	[feature-requests #1038] Compile a case range as one case with two bounds
 local-0001.patch	256675902bcbbe678e41f6be33e1570b469b2f67	series	[local #0001] Initialize a pointer of any type with the label of a string literal
@@ -140,8 +147,12 @@ local-0061.patch	45a8121d87001814438e9a0187072c305a4ffa9a	series	[local #0061] R
 local-0062.patch	19ea0c6b1c8ef3c8733bfceaf4e3cf7cbf0534ca	series	[local #0062] Keep the return type's pointer in function type names such as char *(void)
 local-0063.patch	0dabb45f400e58304d6e5863801143f832227e9a	series	[local #0063] Take the result of a pointer set as a use when killiCode() removes the iCode
 local-0067.patch	34dde43b34d058f5b85280a66d82cdda95e06995	series	[local #0067] Read identifiers after a typeof specifier as declarator names
+local-0073.patch	272e618ede69f4a217d47790ec32b28921574a04	series	[local #0073] Use the type's range for a signed char result whose range exceeds the type's maximum
 local-0075.patch	bbe9916da1a25cf48ca23ba644f6bcd4de86dd1d	series	[local #0075] mcs51: pop r0 and r1 in the reverse order of the pushes when &, |, or ^ exchanges its operands
+local-0078.patch	31102290d802caf3f3cea696fadbd9a9fc194055	series	[local #0078] Give the address of an array in an initializer the address space of the array
 local-0080.patch	ce9c867cc55d9b7ecc1e3934c79a35f36f6e1719	series	[local #0080] Initialize the compound literals in initializers of an inline function that another function inlines
 local-0081.patch	d9db42eae3ce8294ca337fefaf3b9b3438ac6fc2	series	[local #0081] Do not declare a constexpr object with typeof or auto from a computed expression
 local-0082.patch	05d34767c2a0833414708089a5693bc9c87727b7	series	[local #0082] Compute the logical negation of _BitInt literals from their values
 local-0083.patch	e1d3a63d0d06db3bd2736b2268d4a8c75e21b421	series	[local #0083] Allocate all static objects of an inline function that another function inlines
+local-0085.patch	9244aab5140bcc596e406d9150f524f3f2f1f359	series	[local #0085] Give a wide loop counter a 16-bit type only for an array access in the loop
+local-0087.patch	9f0caf11e5f350e5fc8f69abf8c9861ede4b31ff	series	[local #0087] Give a wide loop counter a 16-bit type only when its first value is known to fit

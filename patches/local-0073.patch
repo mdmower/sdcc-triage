@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Tue, 22 Dec 2026 23:01:59 -0800
+Subject: [PATCH] [local #0073] Use the type's range for a signed char result
+ whose range exceeds the type's maximum
+
+For a signed char result, recompute_node() starts with the range -128 to
+255 that getTypeValinfo (type, true) gives. valinfoPlus(), valinfoMinus(),
+valinfoMult(), and valinfoLeft() accept each range that they compute
+inside it, and valinfoOr() and valinfoXor() do not compare their range
+with it. A result above 127 wraps to a negative value. Its range stayed
+above 127, so the compiler took the result as nonnegative.
+
+In
+
+    int8_t f (uint8_t a)
+    {
+      int8_t x = (int8_t)(a % 101u);
+      int8_t y = (int8_t)(x + x);
+      return (y >= 0) ? 1 : 0;
+    }
+
+x is in the range 0 to 100, and the range of y was 0 to 200. The compiler
+took y >= 0 as true, so f returned 1 for a = 100, where y is -56.
+Conversions to wider types, multiplications with wider results, right
+shifts, divisions, remainders, and the ranges after a branch used such a
+range of y too.
+
+recompute_node() now gives a signed result the range of
+getTypeValinfo (type, true) when the maximum of its range is above the
+type's maximum. It compares after valinfoUpdate(), which can lower the
+maximum from the known bits.
+
+Adds tests/signed-char-wrap.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCgenconstprop.cc                     |  12 ++
+ support/regression/tests/signed-char-wrap.c | 187 ++++++++++++++++++++
+ 2 files changed, 199 insertions(+)
+ create mode 100644 support/regression/tests/signed-char-wrap.c
+
+diff --git a/src/SDCCgenconstprop.cc b/src/SDCCgenconstprop.cc
+index 5e3bd654d..6a2a6a74a 100644
+--- a/src/SDCCgenconstprop.cc
++++ b/src/SDCCgenconstprop.cc
+@@ -1249,6 +1249,18 @@ recompute_node (cfg_t &G, unsigned int i, ebbIndex *ebbi, std::pair<std::queue<u
+       if (resultsym)
+         {
+           valinfoUpdate (&resultvalinfo);
++          // A signed result above its type's maximum wraps to a negative value. The loose upper limit allows a range with such values, and that range is not the result's range.
++          // valinfoUpdate () comes first, because it can lower the maximum from the known bits.
++          sym_link *resulttype = operandType (ic->result);
++          if (!resultvalinfo.anything && IS_INTEGRAL (resulttype) && !IS_UNSIGNED (resulttype))
++            {
++              const struct valinfo typevalinfo = getTypeValinfo (resulttype, false);
++              if (!typevalinfo.anything && resultvalinfo.max > typevalinfo.max)
++                {
++                  resultvalinfo.min = typevalinfo.min;
++                  resultvalinfo.max = getTypeValinfo (resulttype, true).max;
++                }
++            }
+ #ifdef DEBUG_GCP_ANALYSIS
+           std::cout << "resultvalinfo op " << ic->result->key << " anything " << resultvalinfo.anything << " knownbitsmask 0x" << std::hex << resultvalinfo.knownbitsmask << " knownbits 0x" << resultvalinfo.knownbits << std::dec << " min " << resultvalinfo.min << " max " << resultvalinfo.max << " nonnull " << resultvalinfo.nonnull << " maxsize " << resultvalinfo.maxsize << "\n";
+ #endif
+diff --git a/support/regression/tests/signed-char-wrap.c b/support/regression/tests/signed-char-wrap.c
+new file mode 100644
+index 000000000..190e01456
+--- /dev/null
++++ b/support/regression/tests/signed-char-wrap.c
+@@ -0,0 +1,187 @@
++/* signed-char-wrap.c
++   Results of type signed char that are above 127 before the conversion to
++   the type, and negative after it. Generalized constant propagation has a
++   range of 0 to 100 for each operand, and it must not take such a result as
++   nonnegative.
++ */
++
++#include <testfwk.h>
++
++#include <stdint.h>
++
++static int8_t
++add (uint8_t a)
++{
++  int8_t x = (int8_t)(a % 101u);
++  int8_t y = (int8_t)(x + x);
++  return (y >= 0) ? 1 : 0;
++}
++
++static int8_t
++shift (uint8_t a)
++{
++  int8_t x = (int8_t)(a % 101u);
++  int8_t y = (int8_t)(x << 1);
++  return (y >= 0) ? 1 : 0;
++}
++
++static int8_t
++multiply (uint8_t a)
++{
++  int8_t x = (int8_t)(a % 101u);
++  int8_t y = (int8_t)(x * 2);
++  return (y >= 0) ? 1 : 0;
++}
++
++static int8_t
++subtract (uint8_t a)
++{
++  int8_t x = (int8_t)(a % 101u);
++  int8_t y = (int8_t)(x - (-100));
++  return (y >= 0) ? 1 : 0;
++}
++
++/* The operation has the type signed char when one operand has it. */
++static int8_t
++addMixed (uint8_t a, uint8_t b)
++{
++  uint8_t u = a % 101u;
++  int8_t s = (int8_t)(b % 101u);
++  int8_t y = (int8_t)(u + s);
++  return (y >= 0) ? 1 : 0;
++}
++
++static int8_t
++orMixed (uint8_t a, uint8_t b)
++{
++  int8_t s = (int8_t)(b % 101u);
++  int8_t y = (int8_t)(a | s);
++  return (y >= 0) ? 1 : 0;
++}
++
++static int8_t
++xorMixed (uint8_t a, uint8_t b)
++{
++  int8_t s = (int8_t)(b % 101u);
++  int8_t y = (int8_t)(a ^ s);
++  return (y >= 0) ? 1 : 0;
++}
++
++/* The result is an operand of a conversion to a wider type, a
++   multiplication with a wider result, a right shift, a division, and a
++   remainder. */
++static int8_t
++widen (uint8_t a)
++{
++  int8_t x = (int8_t)(a % 101u);
++  int8_t y = (int8_t)(x + x);
++  int z = y;
++  return (z + 1000 >= 1000) ? 1 : 0;
++}
++
++static int
++multiplyWider (uint8_t a)
++{
++  int8_t x = (int8_t)(a % 101u);
++  int8_t y = (int8_t)(x + x);
++  return y * 3;
++}
++
++static int8_t
++shiftRight (uint8_t a)
++{
++  int8_t x = (int8_t)(a % 101u);
++  int8_t y = (int8_t)(x + x);
++  int8_t z = y >> 1;
++  return (z >= 0) ? 1 : 0;
++}
++
++static int8_t
++divide (uint8_t a)
++{
++  int8_t x = (int8_t)(a % 101u);
++  int8_t y = (int8_t)(x + x);
++  return y / 2;
++}
++
++static int8_t
++modulo (uint8_t a)
++{
++  int8_t x = (int8_t)(a % 101u);
++  int8_t y = (int8_t)(x + x);
++  return y % 3;
++}
++
++/* The second comparison follows a branch on the result. */
++static int8_t
++branch (uint8_t a)
++{
++  int8_t x = (int8_t)(a % 101u);
++  int8_t y = (int8_t)(x + x);
++  if (y > 50)
++    return 2;
++  return (y >= 0) ? 1 : 0;
++}
++
++/* The result of the addition is converted to unsigned char and stays 200. */
++static uint8_t
++addUnsigned (uint8_t a)
++{
++  int8_t x = (int8_t)(a % 101u);
++  uint8_t y = (uint8_t)(x + x);
++  return (y >= 128) ? 1 : 0;
++}
++
++void
++testCompare (void)
++{
++  ASSERT (add (10) == 1);
++  ASSERT (add (100) == 0);
++  ASSERT (shift (10) == 1);
++  ASSERT (shift (100) == 0);
++  ASSERT (multiply (10) == 1);
++  ASSERT (multiply (100) == 0);
++  ASSERT (subtract (10) == 1);
++  ASSERT (subtract (100) == 0);
++}
++
++void
++testMixed (void)
++{
++  ASSERT (addMixed (10, 10) == 1);
++  ASSERT (addMixed (100, 100) == 0);
++  ASSERT (orMixed (0x01, 10) == 1);
++  ASSERT (orMixed (0x80, 10) == 0);
++  ASSERT (xorMixed (0x01, 10) == 1);
++  ASSERT (xorMixed (0x80, 10) == 0);
++}
++
++void
++testOperand (void)
++{
++  ASSERT (widen (10) == 1);
++  ASSERT (widen (100) == 0);
++  ASSERT (multiplyWider (10) == 60);
++  ASSERT (multiplyWider (100) == -168);
++  ASSERT (shiftRight (10) == 1);
++  ASSERT (shiftRight (100) == 0);
++  ASSERT (divide (10) == 10);
++  ASSERT (divide (100) == -28);
++  ASSERT (modulo (10) == 2);
++  ASSERT (modulo (100) == -2);
++}
++
++void
++testBranch (void)
++{
++  ASSERT (branch (10) == 1);
++  ASSERT (branch (30) == 2);
++  ASSERT (branch (100) == 0);
++}
++
++void
++testUnsigned (void)
++{
++  ASSERT (addUnsigned (10) == 0);
++  ASSERT (addUnsigned (100) == 1);
++}

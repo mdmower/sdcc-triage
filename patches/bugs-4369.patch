@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Tue, 22 Dec 2026 23:16:17 -0800
+Subject: [PATCH] [bugs #4369] Give a char or _Bool operand and a narrower
+ _BitInt operand the common type int
+
+For a char operand and a _BitInt operand that does not have more bits
+than a char, computeType() selected a result of char size, unless both
+had 8 bits and the _BitInt was the right operand. For |, ^, and the
+conditional operator the assertion in computeTypeOr() then failed with
+internal error 9, as for n | u and c ? n : u with
+
+    volatile unsigned _BitInt(4) n;
+    volatile unsigned char c, u;
+
+n & u got a char type, and n | b with a _Bool b got the type of n.
+
+In C the char or _Bool operand is promoted to int, and int represents
+each value of a _BitInt type that is narrower than int, so the common
+type is int. The new function computeMixedBitIntType() returns int for
+these operands, and computeType() calls it after its rules for shifts
+and pointers.
+
+The source change and tests/bug-4369.c are from the patch
+sdcc-4369-after-4337-v12.patch that Christopher Bazley attached to the
+ticket. The function is in front of computeType() here, because the
+functions of the patch for bug #4337 that precede it in the patch are
+not in this tree.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCsymt.c                      | 26 +++++++++++++++++
+ support/regression/tests/bug-4369.c | 45 +++++++++++++++++++++++++++++
+ 2 files changed, 71 insertions(+)
+ create mode 100644 support/regression/tests/bug-4369.c
+
+diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
+index b8a63d9e4..216ea4c89 100644
+--- a/src/SDCCsymt.c
++++ b/src/SDCCsymt.c
+@@ -3030,6 +3030,27 @@ gatherPtrTypeQual (sym_link *to, sym_link *from)
+   return to;
+ }
+ 
++/*------------------------------------------------------------------*/
++/* computeMixedBitIntType - common type for a _BitInt and a standard */
++/* integer operand in cases handled here; NULL for the other cases  */
++/*------------------------------------------------------------------*/
++static sym_link *
++computeMixedBitIntType (sym_link *left, sym_link *right)
++{
++  sym_link *bitInt = IS_BITINT (left) ? left : right;
++  sym_link *standard = bitInt == left ? right : left;
++
++  if (!IS_BITINT (bitInt))
++    return NULL;
++
++  /* A char or _Bool promotes to int, which also represents every
++     value of a narrower bit-precise integer type. */
++  if ((IS_CHAR (standard) || IS_BOOL (standard)) && SPEC_BITINTWIDTH (bitInt) < INTSIZE * 8)
++    return newIntLink ();
++
++  return NULL;
++}
++
+ /*------------------------------------------------------------------*/
+ /* computeType - computes the resultant type from two types         */
+ /*------------------------------------------------------------------*/
+@@ -3122,6 +3143,11 @@ computeType (sym_link * type1, sym_link * type2, RESULT_TYPE resultType, int op)
+   else if (IS_PTR (type2) || IS_ARRAY (type2))
+     rType = copyLinkChain (type2);
+ 
++  /* Shifts and pointer operations were handled above. For arithmetic
++     binary operands, try the common type before the legacy width rules. */
++  else if (type2 && (rType = computeMixedBitIntType (type1, type2)))
++    return rType;
++
+   /* if one of them is a float then result is a float */
+   /* here we assume that the types passed are okay */
+   /* and can be cast to one another                */
+diff --git a/support/regression/tests/bug-4369.c b/support/regression/tests/bug-4369.c
+new file mode 100644
+index 000000000..528236f57
+--- /dev/null
++++ b/support/regression/tests/bug-4369.c
+@@ -0,0 +1,45 @@
++/* Integer promotion precedes conversion of char and _BitInt to a common type. */
++
++#include <limits.h>
++#include <testfwk.h>
++
++#if defined (__SDCC)
++#pragma std_c23
++#define TEST_BITINT_MAXWIDTH __SDCC_BITINT_MAXWIDTH
++#elif defined (BITINT_MAXWIDTH)
++#define TEST_BITINT_MAXWIDTH BITINT_MAXWIDTH
++#endif
++
++void
++testBug (void)
++{
++#if defined (TEST_BITINT_MAXWIDTH) && TEST_BITINT_MAXWIDTH >= 4 && INT_MAX >= UCHAR_MAX
++  volatile unsigned _BitInt(4) n = 3;
++  volatile _BitInt(4) s = -1;
++  volatile unsigned char u = 240;
++  volatile _Bool c = 0;
++  volatile unsigned char count = 1;
++
++  ASSERT (_Generic (c ? n : u, int: 1, default: 0));
++  ASSERT (_Generic (c ? u : n, int: 1, default: 0));
++  ASSERT (_Generic (n | u, int: 1, default: 0));
++  ASSERT (_Generic (u | n, int: 1, default: 0));
++  ASSERT (_Generic (n + c, int: 1, default: 0));
++  ASSERT (_Generic (c + n, int: 1, default: 0));
++  ASSERT ((c ? n : u) == 240);
++  ASSERT ((c ? u : n) == 3);
++  ASSERT ((n | u) == 243);
++  ASSERT ((u | n) == 243);
++  ASSERT ((u | s) == -1);
++  ASSERT ((s | u) == -1);
++  c = 1;
++  ASSERT ((c ? n : u) == 3);
++  ASSERT ((c ? u : n) == 240);
++  ASSERT (n + c == 4);
++  ASSERT (c + n == 4);
++
++  /* A shift keeps the bit-precise type of its left operand. */
++  ASSERT (_Generic (n << count, unsigned _BitInt(4): 1, default: 0));
++  ASSERT ((n << count) == 6);
++#endif
++}

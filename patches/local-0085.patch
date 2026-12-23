@@ -1,0 +1,252 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Tue, 22 Dec 2026 22:49:24 -0800
+Subject: [PATCH] [local #0085] Give a wide loop counter a 16-bit type only for
+ an array access in the loop
+
+For a loop with an unsigned counter wider than 16 bits, optimizeOpWidth()
+gives the counter a 16-bit type and converts the bound to 16 bits when an
+array access has the counter as its index, because objects are smaller
+than 65536 bytes and an index above that is undefined behavior. The
+function started its search for the access at each use of the counter in
+the function and followed the first use of each result. It accepted
+accesses that do not limit the counter in the loop:
+
+- an access before the loop, which has the first value of the counter
+  as its index,
+- an access after the loop that the program does not have to execute,
+- an access that it reached through a variable, or through a temporary
+  with more than one definition, whose first use can be anywhere in the
+  function.
+
+A loop with a bound above 65535 then ended early. In
+
+    uint32_t buf[4], g, y;
+    void f (void) { y = buf[g]; for (uint32_t i = 65530UL; i < 65540UL; i++) g = i + 2; }
+
+the loop did not execute, and g kept its value.
+
+The search now starts at the uses of the counter in the loop body,
+follows a result only when it is a temporary with one definition, and
+accepts an access only in the loop body.
+
+Adds tests/loop-counter-width.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCopt.c                                 |  33 ++++-
+ support/regression/tests/loop-counter-width.c | 136 ++++++++++++++++++
+ 2 files changed, 167 insertions(+), 2 deletions(-)
+ create mode 100644 support/regression/tests/loop-counter-width.c
+
+diff --git a/src/SDCCopt.c b/src/SDCCopt.c
+index 150bcae29..400d49aac 100644
+--- a/src/SDCCopt.c
++++ b/src/SDCCopt.c
+@@ -2518,6 +2518,22 @@ discardDeadParamReceives (eBBlock ** ebbs, int count)
+     }
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* isInLoopBody - check if ic is in the block body before the jump */
++/* back to label                                                   */
++/*-----------------------------------------------------------------*/
++static bool
++isInLoopBody (const iCode *ic, const eBBlock *body, const symbol *label)
++{
++  const iCode *bic;
++
++  for (bic = body->sch; bic && !(bic->op == GOTO && IC_LABEL (bic) == label); bic = bic->next)
++    if (bic == ic)
++      return true;
++
++  return false;
++}
++
+ /*-----------------------------------------------------------------*/
+ /* optimizeOpWidth - reduce operation width.                       */
+ /* Wide arithmetic operations where the result is cast to narrow   */
+@@ -2621,6 +2637,13 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
+                   break;
+                 }
+ 
++              /* An array access limits the counter only if each iteration
++                 executes it with the counter of that iteration. A use before
++                 the loop reads the first value of the counter, and the
++                 program need not reach an access after the loop. */
++              if (!isInLoopBody (uic, ebbs[i + 1], label))
++                continue;
++
+               if (uic && uic->op == '*')
+                 {
+                   mulotherop = isOperandEqual (IC_LEFT (ic), IC_LEFT (uic)) ? IC_RIGHT (uic) : IC_LEFT (uic);
+@@ -2636,11 +2659,16 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
+                  general is unrelated to the loop counter (the counter may well
+                  only be the assigned value). Following the uses of the target
+                  address would just loop back to the assignment itself. */
++              /* The traversal also stops at a result that is a variable or a
++                 temporary with more than one definition. Its uses can be
++                 anywhere in the function, and they can read a value from
++                 another definition. */
+               for (int i = 0;
+                    i < 8 && uic &&
+                    (uic->op == CAST && bitsForType (operandType (IC_RESULT (uic))) >= 16 ||
+                     uic->op == '=' && !POINTER_SET (uic) || uic->op == '+' || uic->op == LEFT_OP ||
+-                    uic->op == '*' && IS_OP_LITERAL (IC_RIGHT (uic)) && operandLitValue (IC_RIGHT (uic)) >= 1);
++                    uic->op == '*' && IS_OP_LITERAL (IC_RIGHT (uic)) && operandLitValue (IC_RIGHT (uic)) >= 1) &&
++                   IS_ITEMP (IC_RESULT (uic)) && bitVectnBitsOn (OP_DEFS (IC_RESULT (uic))) == 1;
+                    i++)
+                 {
+                   prevresult = IC_RESULT (uic);
+@@ -2651,7 +2679,8 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
+                 continue;
+ 
+               // Use as array index?
+-              if (uic->op == GET_VALUE_AT_ADDRESS || POINTER_SET(uic) && isOperandEqual (IC_RESULT (uic), prevresult))
++              if ((uic->op == GET_VALUE_AT_ADDRESS || POINTER_SET(uic) && isOperandEqual (IC_RESULT (uic), prevresult)) &&
++                  isInLoopBody (uic, ebbs[i + 1], label))
+                 {
+                   found = true;
+                   if (mul_candidate)
+diff --git a/support/regression/tests/loop-counter-width.c b/support/regression/tests/loop-counter-width.c
+new file mode 100644
+index 000000000..6ef5b8f8a
+--- /dev/null
++++ b/support/regression/tests/loop-counter-width.c
+@@ -0,0 +1,136 @@
++/* loop-counter-width.c
++   A loop counter that is wider than 16 bits gets a 16-bit type when an
++   array access in the loop has the counter as its index. An array access
++   outside the loop does not limit the counter.
++ */
++
++#include <testfwk.h>
++
++#include <stdint.h>
++
++static uint32_t buf[4];
++static uint32_t g;
++static uint32_t n;
++static uint32_t last;
++
++/* The loop assigns the counter to a variable that an array read before
++   the loop has as its index. */
++static void
++variableBefore (void)
++{
++    last = buf[g];
++    for (uint32_t i = 65530UL; i < 65540UL; i++)
++        g = i;
++}
++
++/* The loop assigns the counter plus 2 to that variable. */
++static void
++sumBefore (void)
++{
++    last = buf[g];
++    for (uint32_t i = 65530UL; i < 65540UL; i++)
++        g = i + 2;
++}
++
++/* The loop assigns the counter to a local variable that has another
++   definition, and an array read before the loop has the variable as its
++   index. */
++static uint32_t
++localBefore (uint32_t s)
++{
++    uint32_t y = s;
++    uint32_t x = buf[y];
++
++    for (uint32_t i = 65530UL; i < 65540UL; i++)
++        y = i;
++    return x + y;
++}
++
++/* A parameter is the index of an array read and then the counter. */
++static void
++counterBefore (uint32_t i)
++{
++    last = buf[i];
++    for (; i < 65539UL; i++)
++        n++;
++}
++
++/* The loop assigns the counter to a local variable, and an array read
++   after the loop has the variable as its index. The call does not
++   execute the read. */
++static uint32_t
++localAfter (uint8_t c)
++{
++    uint32_t k;
++    uint32_t x = 0;
++
++    for (uint32_t i = 65530UL; i < 65540UL; i++)
++    {
++        k = i;
++        n++;
++    }
++    if (c)
++        x = buf[k];
++    return x;
++}
++
++/* A store in the loop has the counter as its index. */
++static void
++storeInLoop (void)
++{
++    for (uint32_t i = 0; i < 4; i++)
++    {
++        g = i;
++        buf[i] = i + 0x10000UL;
++    }
++}
++
++void
++testVariableBefore (void)
++{
++    buf[1] = 7;
++
++    g = 1;
++    variableBefore ();
++    ASSERT (last == 7);
++    ASSERT (g == 65539UL);
++
++    g = 1;
++    sumBefore ();
++    ASSERT (last == 7);
++    ASSERT (g == 65541UL);
++}
++
++void
++testLocalBefore (void)
++{
++    buf[1] = 5;
++    ASSERT (localBefore (1) == 65544UL);
++}
++
++void
++testCounterBefore (void)
++{
++    buf[1] = 6;
++    n = 0;
++    counterBefore (1);
++    ASSERT (last == 6);
++    ASSERT (n == 65538UL);
++}
++
++void
++testLocalAfter (void)
++{
++    n = 0;
++    ASSERT (localAfter (0) == 0);
++    ASSERT (n == 10);
++}
++
++void
++testStoreInLoop (void)
++{
++    storeInLoop ();
++    ASSERT (g == 3);
++    ASSERT (buf[0] == 0x10000UL);
++    ASSERT (buf[3] == 0x10003UL);
++}

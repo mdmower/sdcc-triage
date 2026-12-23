@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Tue, 22 Dec 2026 23:20:34 -0800
+Subject: [PATCH] [bugs #4373] Give a remainder of operands narrower than int
+ the type int for sizeof, _Generic, and typeof
+
+The remainder of two operands of char or _Bool type had a char type
+where C gives int, and so had the remainder of a char and a bit-field
+of at most 8 bits, and of two bit-fields of at most 4 bits.
+sizeof (u % v) was 1 and
+_Generic (u % v, int: 1, unsigned char: 2, default: 0) was 2 with
+
+    volatile unsigned char u, v;
+
+After auto x = u % v; the object x was an unsigned char.
+
+computeType() gives the remainder of such operands a char type so that
+the code generators compute it in one byte. decorateType() does not
+allow type reduction for the operands of sizeof, _Generic, and typeof,
+and for the initializer from which a declaration with auto gets its
+type. There it now promotes a remainder type that is narrower than int
+to int, as it does for a shift. valMod() does this for the remainder of
+two constants. The type of a remainder in an expression that the program
+evaluates stays, and with it the code.
+
+tests/bug-4373.c is from the patch sdcc-4373-after-4337-v13.patch that
+Christopher Bazley attached to the ticket. The source change of that
+patch needs the patch for bug #4337, which is not in this tree.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCast.c                       |  6 +++
+ src/SDCCval.c                       |  6 +++
+ support/regression/tests/bug-4373.c | 73 +++++++++++++++++++++++++++++
+ 3 files changed, 85 insertions(+)
+ create mode 100644 support/regression/tests/bug-4373.c
+
+diff --git a/src/SDCCast.c b/src/SDCCast.c
+index ee6bf986f..c5d38c189 100644
+--- a/src/SDCCast.c
++++ b/src/SDCCast.c
+@@ -5495,6 +5495,12 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+         }
+       TRVAL (tree) = LRVAL (tree) = RRVAL (tree) = 1;
+       TETYPE (tree) = getSpec (TTYPE (tree) = computeType (LTYPE (tree), RTYPE (tree), resultType, tree->opval.op));
++      if (!reduceTypeAllowed && IS_INTEGRAL (TETYPE (tree)) && bitsForType (TETYPE (tree)) < INTSIZE * 8 && !IS_BITINT (TETYPE (tree)))
++        {
++          // Promote to int for smaller types
++          SPEC_NOUN (TETYPE (tree)) = V_INT;
++          SPEC_USIGN (TETYPE (tree)) = 0;
++        }
+       return tree;
+ 
+       /*------------------------------------------------------------------*/
+diff --git a/src/SDCCval.c b/src/SDCCval.c
+index 96ff348f0..a38a0e40c 100644
+--- a/src/SDCCval.c
++++ b/src/SDCCval.c
+@@ -3228,6 +3228,12 @@ valMod (value * lval, value * rval, bool reduceType)
+   /* create a new value */
+   val = newValue ();
+   val->type = val->etype = computeType (lval->etype, rval->etype, RESULT_TYPE_INT, '%');
++  // If type reduction is not allowed, make sure we get integer promotion for smaller types
++  if (!reduceType && IS_INTEGRAL (val->etype) && bitsForType (val->etype) < INTSIZE * 8 && !IS_BITINT (val->etype))
++    {
++      SPEC_NOUN (val->etype) = V_INT;
++      SPEC_USIGN (val->etype) = 0;
++    }
+   SPEC_SCLS (val->etype) = S_LITERAL;   /* will remain literal */
+ 
+   if (valDivisionOverflow (val, lval, rval))
+diff --git a/support/regression/tests/bug-4373.c b/support/regression/tests/bug-4373.c
+new file mode 100644
+index 000000000..df1806160
+--- /dev/null
++++ b/support/regression/tests/bug-4373.c
+@@ -0,0 +1,73 @@
++/* Byte operands are promoted to int for remainder. */
++
++#include <testfwk.h>
++
++static volatile unsigned char u, v;
++static volatile signed char s, t;
++
++static void
++checkSizes (void)
++{
++  ASSERT (sizeof (u % v) == sizeof (int));
++  ASSERT (sizeof (s % t) == sizeof (int));
++  ASSERT (sizeof (u % s) == sizeof (int));
++  ASSERT (sizeof (s % u) == sizeof (int));
++  ASSERT (sizeof ((unsigned char) 240 % (unsigned char) 250) == sizeof (int));
++}
++
++static void
++checkValues (void)
++{
++  u = 240;
++  v = 250;
++  s = -3;
++  t = -120;
++
++  ASSERT (u % v == 240);
++  ASSERT (u % (unsigned char) 16 == 0);
++  /* A negative dividend does not turn a zero remainder negative. */
++  ASSERT (t % s == 0);
++  ASSERT (s % u == -3);
++  ASSERT (v % s == 1);
++  ASSERT (t % (signed char) 7 == -1);
++}
++
++#if defined (__STDC_VERSION__) && __STDC_VERSION__ >= 199901L
++static void
++checkBool (void)
++{
++  volatile _Bool b = 1, d = 1;
++  ASSERT (sizeof (b % d) == sizeof (int));
++  ASSERT (u % b == 0);
++  ASSERT (b % v == 1);
++  ASSERT (b % d == 0);
++#if __STDC_VERSION__ >= 201112L
++  ASSERT (_Generic (b % d, int: 1, default: 0));
++#endif
++}
++#endif
++
++#if defined (__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
++static void
++checkTypes (void)
++{
++  ASSERT (_Generic (u % v, int: 1, default: 0));
++  ASSERT (_Generic (s % t, int: 1, default: 0));
++  ASSERT (_Generic (u % s, int: 1, default: 0));
++  ASSERT (_Generic (s % u, int: 1, default: 0));
++  ASSERT (_Generic ((unsigned char) 240 % (unsigned char) 250, int: 1, default: 0));
++}
++#endif
++
++void
++testBug (void)
++{
++  checkSizes ();
++  checkValues ();
++#if defined (__STDC_VERSION__) && __STDC_VERSION__ >= 199901L
++  checkBool ();
++#if __STDC_VERSION__ >= 201112L
++  checkTypes ();
++#endif
++#endif
++}
