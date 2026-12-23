@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 23 Dec 2026 03:24:06 -0800
+Subject: [PATCH] [local #0092] Give the enumeration constants of a parameter
+ list the scope of the function body
+
+An enumeration constant that a parameter declaration of a function
+definition declares has the scope of the function body. Its symbol
+had the block of the parameter list, and findSymWithLevel() matches
+symbols of the same level only in one block, so the outermost block of
+the body did not find the constant. For
+
+    int f (enum { A = 3 } x)
+    {
+      return A + x;
+    }
+
+sdcc reported error 20 (Undefined identifier 'A').
+
+createFunctionDecl() now moves the enumeration constants of the
+parameter list to the block of the body. A second declaration of such
+a name in the outermost block of the body now gets an error. The
+constants of a function declaration that is not a definition stay in
+the block of the prototype.
+
+Adds tests/enum-constant-parameter.c to the regression tests and to
+valdiag.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCast.c                                 | 10 +++
+ src/SDCCsymt.c                                | 26 +++++++
+ src/SDCCsymt.h                                |  1 +
+ .../tests/enum-constant-parameter.c           | 46 ++++++++++++
+ .../valdiag/tests/enum-constant-parameter.c   | 72 +++++++++++++++++++
+ 5 files changed, 155 insertions(+)
+ create mode 100644 support/regression/tests/enum-constant-parameter.c
+ create mode 100644 support/valdiag/tests/enum-constant-parameter.c
+
+diff --git a/src/SDCCast.c b/src/SDCCast.c
+index 3f962a99c..17bc7c58f 100644
+--- a/src/SDCCast.c
++++ b/src/SDCCast.c
+@@ -9126,6 +9126,16 @@ createFunctionDecl (symbol *name)
+       args = args->next;
+     }
+ 
++  /* The enumeration constants that the parameter list declares have the scope of */
++  /* the function body. They move from the block of the parameters to the block */
++  /* of the body, which is the next block that the parser creates. */
++  for (args = FUNC_ARGS (type); args; args = args->next)
++    if (args->sym)
++      {
++        moveEnumConstants (args->sym->block, blockNo + 1);
++        break;
++      }
++
+   return name;
+ }
+ 
+diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
+index b97fab63f..553fdc725 100644
+--- a/src/SDCCsymt.c
++++ b/src/SDCCsymt.c
+@@ -2866,6 +2866,32 @@ leaveBlockScope (int block)
+     }
+ }
+ 
++/*------------------------------------------------------------------*/
++/* moveEnumConstants - move the enumeration constants of a block to */
++/*                     another block and mark them as in scope      */
++/*------------------------------------------------------------------*/
++void
++moveEnumConstants (int from, int to)
++{
++  int i;
++  bucket *chain;
++
++  /* go thru the entire  table  */
++  for (i = 0; i < HASHTAB_SIZE; i++)
++    {
++      for (chain = SymbolTab[i]; chain; chain = chain->next)
++        {
++          symbol *sym = (symbol *)chain->sym;
++
++          if (chain->block == from && sym->etype && SPEC_ENUM (sym->etype) && IS_LITERAL (sym->etype))
++            {
++              chain->block = sym->block = to;
++              sym->isinscope = 1;
++            }
++        }
++    }
++}
++
+ symbol *
+ getAddrspace (sym_link *type)
+ {
+diff --git a/src/SDCCsymt.h b/src/SDCCsymt.h
+index fa0e09d94..9d06e3530 100644
+--- a/src/SDCCsymt.h
++++ b/src/SDCCsymt.h
+@@ -815,6 +815,7 @@ void removeOptionalQualifier (sym_link *type);
+ value *aggregateToPointer (value *);
+ void convertArrayToPointerType (sym_link *);
+ void leaveBlockScope (int block);
++void moveEnumConstants (int from, int to);
+ void mergeKRDeclListIntoFuncDecl (symbol *funcDecl, symbol *kr_decls);
+ symbol *prepareDeclarationSymbol (attribute *attr, sym_link *declSpecs, symbol *initDeclList);
+ symbol *beginDeclaratorScope (sym_link *declSpecs, symbol *initDeclList);
+diff --git a/support/regression/tests/enum-constant-parameter.c b/support/regression/tests/enum-constant-parameter.c
+new file mode 100644
+index 000000000..8a6ed4ec6
+--- /dev/null
++++ b/support/regression/tests/enum-constant-parameter.c
+@@ -0,0 +1,46 @@
++/* enum-constant-parameter.c
++   An enumeration constant that the parameter list of a function definition
++   declares has the scope of the function body. The outermost block of the
++   body did not find it.
++ */
++
++#include <testfwk.h>
++
++static int
++outermostBlock (enum { PA = 3, PB = 40 } x)
++{
++  return PA + PB + x;
++}
++
++static int
++afterStatement (enum { PC = 5 } x, int y)
++{
++  int r = PC * y;
++
++  r += x;
++  int s = PC;
++
++  return r + s * 100;
++}
++
++static int
++nestedBlocks (int y, enum { PD = 6 } x)
++{
++  int r = 0;
++
++  {
++    r = PD + x;
++    { r += PD * 10; }
++  }
++  { enum { PD = 7 }; r += PD * 100; }
++
++  return r + PD * 1000 + y;
++}
++
++void
++testParameter (void)
++{
++  ASSERT (outermostBlock (200) == 243);
++  ASSERT (afterStatement (1, 2) == 511);
++  ASSERT (nestedBlocks (10000, 2) == 16768);
++}
+diff --git a/support/valdiag/tests/enum-constant-parameter.c b/support/valdiag/tests/enum-constant-parameter.c
+new file mode 100644
+index 000000000..ecfc5878f
+--- /dev/null
++++ b/support/valdiag/tests/enum-constant-parameter.c
+@@ -0,0 +1,72 @@
++/* enum-constant-parameter.c
++
++   An enumeration constant that the parameter list of a function definition
++   declares has the scope of the function body. A second declaration of its
++   name in the outermost block of the body is an error, and one in a nested
++   block is not.
++ */
++
++volatile int g;
++
++#ifdef TEST1
++int f (enum { PA = 3 } x)
++{
++  return PA + x;
++}
++#endif
++
++#ifdef TEST2
++int f (enum { PA = 3 } x) /* IGNORE */
++{
++  enum { PA = 4 } y = PA; /* ERROR */
++
++  return y + x;
++}
++#endif
++
++#ifdef TEST3
++int f (enum { PA = 3 } x) /* IGNORE */
++{
++  g = 1;
++  enum { PA = 4 } y = PA; /* ERROR */
++
++  return y + x;
++}
++#endif
++
++#ifdef TEST4
++int f (enum { PA = 3 } x) /* IGNORE */
++{
++  int PA = 4; /* ERROR */
++
++  return PA + x; /* IGNORE */
++} /* IGNORE */
++#endif
++
++#ifdef TEST5
++int f (enum { PA = 3 } x)
++{
++  { enum { PA = 4 } y = PA; x += y; }
++  g = 1;
++  { int PA = 5; x += PA; }
++
++  return PA + x;
++}
++#endif
++
++#ifdef TEST6
++/* The constant of a function declaration has the scope of the prototype. */
++int f (enum { PA = 3 } x);
++
++int h (void)
++{
++  return PA; /* ERROR */
++}
++#endif
++
++#ifdef TEST7
++int f (enum { PA = 3 } x, int PA) /* ERROR */
++{ /* IGNORE */
++  return PA + x;
++}
++#endif

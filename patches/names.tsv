@@ -18,6 +18,7 @@ bugs-3363.patch	b5c61a444e56973e5d5273542b47c59c8d1bcdd8	r17328	[bugs #3363] Re-
 bugs-3393.patch	bd6991277ae9f5139bcec5ef3f25a4388d442a31	r17435	[bugs #3393] Emit a designated union alternative that follows a nested anonymous union
 bugs-3393-2.patch	93142e13a4eace44a922303e07af986f7e85cbfb	series	[bugs #3393] Test designated union alternatives behind a nested anonymous union
 bugs-3395.patch	502cdc286716c278288934b338bccf550806967b	series	[bugs #3395] Re-enable gte_pr30185 for mcs51 with --stack-auto
+bugs-3495.patch	b2b14afb85a69890b039798fb02e49e4c66e7d83	series	[bugs #3495] Ignore enumeration constants of blocks that have ended in the duplicate symbol check
 bugs-3563.patch	603a182ccdfa67d7f09420ab16e47bebe4c88ec8	series	[bugs #3563] mcs51: do not overlay stack variables that are live at the same time
 bugs-3645.patch	3a364c94d07bd38e2041d5be22321a2f25627580	series	[bugs #3645] Do not take a code-memory array for a string literal initializer
 bugs-3674.patch	fee0533e954931744e032b49af58d70ac7f3aaf7	r17313	[bugs #3674] Do not promote an explicitly cast variable argument that is not a variable
@@ -77,6 +78,7 @@ bugs-4290.patch	0ec9d3ea1d72812a8cc0139d0394e56139f0e76f	series	[bugs #4290] Set
 bugs-4291.patch	27caa4ec45c8e548951ea0dd3616cede18f7acff	r17547	[bugs #4291] Compute the logical negation of float and _BitInt literals from their values
 bugs-4301.patch	9998155f386b0a1880469ffde7b76a1f674a766d	r17541	[bugs #4301] Keep stores through pointers when a wide loop counter is narrowed
 bugs-4301-2.patch	4585ba6aa4f3dda5834731ed1ac1a0a2db24a821	series	[bugs #4301] Test loops that store a wide counter as the index, as the value, and as both
+bugs-4319.patch	0a35d030744cbfbaade6a0249eafe89c5a02bcd4	series	[bugs #4319] Select the ckd_mul() function for two unsigned long operands by the result type
 bugs-4332.patch	b09ac597ab998fa3989e121d185d11b29d1e4028	r17600	[bugs #4332] Compute the quotient and remainder of two literal operands with valDiv() and valMod()
 bugs-4332-2.patch	1b7bbf92bb413c46e95700254eeb283a5e87e84d	series	[bugs #4332] Test quotients and remainders of constants with long long, _BitInt, long, int, and char types
 bugs-4352.patch	ce801b9b3c18e920e8ea65c9112fb96494d15cb1	series	[bugs #4352] Accept &* on an array that is reached through a pointer to an _Optional type
@@ -87,6 +89,9 @@ bugs-4370.patch	129ce498f3113898d9d1871a8b688c4fcab37e93	series	[bugs #4370] Giv
 bugs-4371.patch	5c12a753f44d7c90435b7e7444d60b5900dea921	series	[bugs #4371] Give an arithmetic result a type without the qualifiers of the operands
 bugs-4372.patch	a775fb9c48dbdd4951b30f6313811ecca771331d	series	[bugs #4372] Give a standard integer operand and a _BitInt operand of the same width the standard type
 bugs-4373.patch	d8c88c2dc156f5dcb0f108f212085bcbfbda0dbd	series	[bugs #4373] Give a remainder of operands narrower than int the type int for sizeof, _Generic, and typeof
+bugs-4382.patch	85facbb85977e0e09f6f06cb4c7935caa9708510	series	[bugs #4382] Emit a string literal once for a pointer initialized with a cast or an element of it
+bugs-4383-1.patch	4e467243ece495f301de9e5d7a0abdf3cf1307ad	series	[bugs #4383] Compare case values by their whole values
+bugs-4383-2.patch	defd4095884902fdb47cf47b25dff27555fb36b4	series	[bugs #4383] Make a jump table only when its range check is exact for the type of the condition
 feature-requests-342.patch	be02f219f6752dc7b21407bf9590c96fba6a4667	series	[feature-requests #342] mcs51: do not emit initial data or code for all-zero initializers
 feature-requests-1038.patch	25ae121f43b7c33a20b0049b2fbaf6dcf6165606	series	[feature-requests #1038] Compile a case range as one case with two bounds
 local-0001.patch	256675902bcbbe678e41f6be33e1570b469b2f67	series	[local #0001] Initialize a pointer of any type with the label of a string literal
@@ -156,3 +161,6 @@ local-0082.patch	05d34767c2a0833414708089a5693bc9c87727b7	series	[local #0082] C
 local-0083.patch	e1d3a63d0d06db3bd2736b2268d4a8c75e21b421	series	[local #0083] Allocate all static objects of an inline function that another function inlines
 local-0085.patch	9244aab5140bcc596e406d9150f524f3f2f1f359	series	[local #0085] Give a wide loop counter a 16-bit type only for an array access in the loop
 local-0087.patch	9f0caf11e5f350e5fc8f69abf8c9861ede4b31ff	series	[local #0087] Give a wide loop counter a 16-bit type only when its first value is known to fit
+local-0091.patch	58339736c80b5abeae770b2b4c2284413c554a98	series	[local #0091] End the scope of the enumeration constants of a block at the end of the block
+local-0092.patch	cb849536fc5c23ba294995cda55db02755132106	series	[local #0092] Give the enumeration constants of a parameter list the scope of the function body
+local-0094.patch	da9a33a9b05bb48e5cdc39848b5707218382cd0a	series	[local #0094] Compare the condition with the first value of a case range after an unsigned case value

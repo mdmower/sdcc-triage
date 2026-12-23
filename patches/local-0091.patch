@@ -1,0 +1,410 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 23 Dec 2026 03:45:28 -0800
+Subject: [PATCH] [local #0091] End the scope of the enumeration constants of a
+ block at the end of the block
+
+leaveBlockScope() left the enumeration constants of a block in scope
+after the end of the block. resolveSymbols() looks for identifiers by
+name after the parser has read the function body, and BLOCK nodes do
+not list enumeration constants, so it could not find them otherwise.
+Later blocks and later functions therefore found these constants too,
+and such a constant replaced a constant or an object of the same name
+at file scope. In
+
+    enum { A = 1 };
+
+    int f (void)
+    {
+      int r;
+
+      { enum { A = 2 }; r = A; }
+      { { r += 10 * A; } }
+
+      return r;
+    }
+
+f() returned 22, and the result is 12.
+
+The parser now replaces an identifier that names an enumeration
+constant of a block by the value of the constant, and leaveBlockScope()
+marks these constants as out of scope like the other symbols of the
+block. In the initializer of a declarator with the same name, the
+identifier is the object that the declarator declares, and
+resolveSymbols() looks for it by name as before. It also looks for the
+enumeration constants at file scope by name as before. The check that
+the commit for bugs #3495 added to addSymChain() is removed, because
+findSymWithLevel() does not return the constants of blocks that have
+ended.
+
+The change also corrects one form of local #0092. The body of an inline
+function looked for the enumeration constants of its blocks by name in
+each function that called it. There sdcc reported error 20 (Undefined
+identifier) when a declaration at file scope came before the calling
+function.
+
+Adds tests/enum-constant-scope.c to the regression tests and to
+valdiag, and tests/enum-constant-inline.c to the regression tests.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCC.y                                    |  28 ++++-
+ src/SDCCsymt.c                                |  26 +----
+ .../regression/tests/enum-constant-inline.c   |  55 +++++++++
+ .../regression/tests/enum-constant-scope.c    | 106 ++++++++++++++++++
+ support/valdiag/tests/enum-constant-scope.c   |  55 +++++++++
+ 5 files changed, 246 insertions(+), 24 deletions(-)
+ create mode 100644 support/regression/tests/enum-constant-inline.c
+ create mode 100644 support/regression/tests/enum-constant-scope.c
+ create mode 100644 support/valdiag/tests/enum-constant-scope.c
+
+diff --git a/src/SDCC.y b/src/SDCC.y
+index 25e4c02ac..c93bcbcb6 100644
+--- a/src/SDCC.y
++++ b/src/SDCC.y
+@@ -70,6 +70,7 @@ STACK_DCL(blockNum,int,MAX_NEST_LEVEL*3)
+ 
+ value *cenum = NULL;        /* current enumeration  type chain*/
+ bool uselessDecl = true;
++static symbol *initDeclarator; /* declarator whose initializer is parsed */
+ 
+ static void checkTagKind (symbol *tag, int kind);
+ 
+@@ -181,7 +182,22 @@ static void checkTagKind (symbol *tag, int kind);
+    /* C23 A.2.1 Expressions */
+ 
+ primary_expression
+-   : identifier      { $$ = newAst_VALUE (symbolVal ($1)); }
++   : identifier
++        {
++          symbol *csym = findSymWithLevel (SymbolTab, $1);
++
++          /* resolveSymbols() looks for an identifier by its name after the end of the */
++          /* function body, when the enumeration constants of the blocks are out of scope. */
++          /* The value of such a constant replaces the identifier here, where the constant */
++          /* is in scope. In the initializer of a declarator with the same name, the */
++          /* identifier is the object that the declarator declares, which is not in the */
++          /* symbol table yet. */
++          if (csym && csym->level && csym->etype && SPEC_ENUM (csym->etype) && IS_LITERAL (csym->etype) &&
++              !(initDeclarator && !strcmp (initDeclarator->name, $1->name)))
++            $$ = newAst_VALUE (valFromType (csym->type));
++          else
++            $$ = newAst_VALUE (symbolVal ($1));
++        }
+    | CONSTANT        { $$ = newAst_VALUE ($1); }
+    | string_literal_val
+    | '(' expression ')'    { $$ = $2; }
+@@ -612,7 +628,12 @@ init_declarator_list
+ 
+ init_declarator
+    : declarator                  { $1->ival = NULL; }
+-   | declarator '=' initializer  { $1->ival = $3; seqPointNo++; }
++   | declarator initializer_start initializer  { $1->ival = $3; seqPointNo++; initDeclarator = NULL; }
++   ;
++
++/* $0 is the declarator. */
++initializer_start
++   : '='                         { initDeclarator = $<sym>0; }
+    ;
+ 
+ attribute_declaration
+@@ -620,11 +641,12 @@ attribute_declaration
+    ;
+ 
+ simple_declaration
+-   : /*attribute_specifier_sequence_opt*/ declaration_specifiers declarator '=' initializer
++   : /*attribute_specifier_sequence_opt*/ declaration_specifiers declarator initializer_start initializer
+       {
+          // imitate "init_declarator"
+          $2->ival = $4;
+          seqPointNo++;
++         initDeclarator = NULL;
+ 
+          /* add the specifier list to the id */
+          symbol *sym1 = prepareDeclarationSymbol (NULL, $1, $2);
+diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
+index 553fdc725..a0944cec5 100644
+--- a/src/SDCCsymt.c
++++ b/src/SDCCsymt.c
+@@ -26,7 +26,6 @@
+ #include "dbuf_string.h"
+ 
+ #include "SDCCsymt.h"
+-#include "SDCCbtree.h"
+ 
+ value *aggregateToPointer (value * val);
+ void printTypeChainRaw (sym_link * start, FILE * of);
+@@ -1729,16 +1728,8 @@ addSymChain (symbol **symHead)
+             }
+         }
+ 
+-      csym = findSymWithLevel (SymbolTab, sym);
+-      /* leaveBlockScope() leaves enumeration constants in scope. Those whose block
+-         does not contain this declaration's block are from blocks that have ended,
+-         and they do not conflict with this declaration. */
+-      if (csym && csym->level && csym->etype && SPEC_ENUM (csym->etype) && IS_LITERAL (csym->etype) &&
+-        btree_lowest_common_ancestor (csym->block, sym->block) != csym->block)
+-        csym = NULL;
+-
+       /* if already exists in the symbol table on the same level, ignoring sublevels */
+-      if (csym && csym->level / LEVEL_UNIT == sym->level / LEVEL_UNIT)
++      if ((csym = findSymWithLevel (SymbolTab, sym)) && csym->level / LEVEL_UNIT == sym->level / LEVEL_UNIT)
+         {
+           /* if not formal parameter and not in file scope
+              then show symbol redefined error
+@@ -2849,17 +2840,10 @@ leaveBlockScope (int block)
+             {
+               symbol *sym = (symbol *)chain->sym;
+ 
+-              /* Temporary fix for bug #3289 - leave enums in scope. */
+-              /* This is also buggy but compatible with 4.1.0 and    */
+-              /* earlier behavior and less likely to trigger errors. */
+-              /* It applies to enumeration constants only. BLOCK     */
+-              /* nodes do not list them, so resolveSymbols() cannot  */
+-              /* mark them as in scope again. Objects and typedef    */
+-              /* names of an enumerated type are marked out of scope */
+-              /* like the symbols of other types.                    */
+-              if (sym->etype && SPEC_ENUM(sym->etype) && IS_LITERAL(sym->etype))
+-                continue;
+-              /* Everything else, mark as out of scope. */
++              /* resolveSymbols() marks the symbols that BLOCK nodes */
++              /* list as in scope again. BLOCK nodes do not list     */
++              /* enumeration constants, and the parser replaces      */
++              /* their uses by their values.                         */
+               sym->isinscope = 0;
+             }
+         }
+diff --git a/support/regression/tests/enum-constant-inline.c b/support/regression/tests/enum-constant-inline.c
+new file mode 100644
+index 000000000..b95770fa5
+--- /dev/null
++++ b/support/regression/tests/enum-constant-inline.c
+@@ -0,0 +1,55 @@
++/* enum-constant-inline.c
++   The body of an inline function found the enumeration constants of its
++   blocks by their names in the function that called it. After a declaration
++   at file scope the constants were undefined there. The second calling
++   function has objects with the names of the constants.
++ */
++
++#include <testfwk.h>
++
++static inline int
++scale (int x)
++{
++  enum { K = 5 };
++  int r = x * K;
++
++  { enum { K = 2, L = 30 }; r += K + L; }
++
++  return r + K * 100;
++}
++
++static inline int
++parameterConstant (enum { M = 4 } x)
++{
++  { return M * 10 + x; }
++}
++
++unsigned char calls;
++
++static int
++plainCaller (int x)
++{
++  calls++;
++
++  return scale (x) + parameterConstant (1);
++}
++
++static int
++sameNames (void)
++{
++  int K = 1000;
++  int L = 2000;
++  int M = 4000;
++
++  { return scale (2) + parameterConstant (2) + K + L + M; }
++}
++
++void
++testInline (void)
++{
++  calls = 0;
++
++  ASSERT (plainCaller (1) == 578);
++  ASSERT (calls == 1);
++  ASSERT (sameNames () == 7584);
++}
+diff --git a/support/regression/tests/enum-constant-scope.c b/support/regression/tests/enum-constant-scope.c
+new file mode 100644
+index 000000000..dd5d79b42
+--- /dev/null
++++ b/support/regression/tests/enum-constant-scope.c
+@@ -0,0 +1,106 @@
++/* enum-constant-scope.c
++   The enumeration constants of a block stayed visible after the end of the
++   block, also in the functions that followed. There they replaced constants
++   and objects of the same name at file scope.
++ */
++
++#include <testfwk.h>
++
++enum { EA = 1 };
++static int eb = 11;
++
++struct link
++{
++  struct link *next;
++  int n;
++};
++
++static int
++laterBlock (void)
++{
++  int r;
++
++  { enum { EA = 2 }; r = EA; }
++  { { r += 10 * EA; } }
++
++  return r;
++}
++
++static int
++nestedConstants (void)
++{
++  enum { EC = 1 };
++  int r;
++
++  { enum { EC = 2 }; r = EC; { r += 10 * EC; } }
++  { { r += 100 * EC; } }
++
++  return r + 1000 * EC;
++}
++
++static int
++declaresConstants (void)
++{
++  enum { EA = 2, eb = 12 };
++
++  return EA + eb;
++}
++
++/* The function before this one declares constants with the names EA and eb. */
++static int
++laterFunction (void)
++{
++  int r;
++
++  { r = EA; }
++  { r += eb; }
++  r++;
++  int s = EA;
++
++  return r + 100 * s;
++}
++
++/* The scope of an object begins before its initializer. */
++static int
++ownInitializer (void)
++{
++  enum { node = 3, size = 9 };
++  int r = node + size;
++
++  {
++    struct link node = { &node, 4 };
++    unsigned char size = sizeof size;
++
++    r += 10 * node.next->n + 100 * size;
++  }
++
++  return r;
++}
++
++static int
++constantExpressions (int i)
++{
++  enum { LEN = 3, SEL = 2 };
++  unsigned char a[LEN] = { [SEL] = 7 };
++  static const unsigned char t[] = { LEN, SEL + 4 };
++
++  switch (i)
++    {
++    case SEL:
++      return a[SEL] + sizeof (a) * 10 + t[0] * 100 + t[1] * 1000;
++    default:
++      return (int) (enum { CAST = 5 }) 1 + CAST;
++    }
++}
++
++void
++testScope (void)
++{
++  ASSERT (laterBlock () == 12);
++  ASSERT (nestedConstants () == 1122);
++  ASSERT (declaresConstants () == 14);
++  ASSERT (laterFunction () == 113);
++  ASSERT (ownInitializer () == 152);
++  ASSERT (constantExpressions (2) == 6337);
++  ASSERT (constantExpressions (0) == 6);
++}
+diff --git a/support/valdiag/tests/enum-constant-scope.c b/support/valdiag/tests/enum-constant-scope.c
+new file mode 100644
+index 000000000..790c10c82
+--- /dev/null
++++ b/support/valdiag/tests/enum-constant-scope.c
+@@ -0,0 +1,55 @@
++/* enum-constant-scope.c
++
++   The enumeration constants of a block are not visible after the end of the
++   block, and those of a function declarator in a block are not visible after
++   its parameter list.
++ */
++
++#ifdef TEST1
++int f (void)
++{
++  int r;
++
++  { enum { EA = 2 }; r = EA; }
++  { { r += EA; } } /* ERROR */
++
++  return r;
++}
++#endif
++
++#ifdef TEST2
++int f1 (void)
++{
++  enum { EA = 2 };
++
++  return EA;
++}
++
++int f2 (void)
++{
++  { return EA; } /* ERROR */
++}
++#endif
++
++#ifdef TEST3
++int f (void)
++{
++  int (*fp) (enum { EA = 2 } x) = 0;
++
++  { return fp ? EA : 0; } /* ERROR */
++}
++#endif
++
++#ifdef TEST4
++int f (void)
++{
++  enum { EA = 2 };
++  int r = EA;
++
++  { r += EA; { enum { EA = 3 }; r += EA; } r += EA; }
++  r++;
++  int s = EA;
++
++  return r + s;
++}
++#endif

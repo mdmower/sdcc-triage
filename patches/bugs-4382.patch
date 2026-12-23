@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 23 Dec 2026 02:30:49 -0800
+Subject: [PATCH] [bugs #4382] Emit a string literal once for a pointer
+ initialized with a cast or an element of it
+
+For an object that is initialized by data, emitStaticSeg() emits a
+string literal of the initializer when its name is in ccpStr, once for
+each symbol of that name in statsg. Three kinds of pointer initializers
+did not get the string once:
+
+    static const test_t t3 = { .p = (void *) "test3" };
+    const char * const c = (char *) "CD";
+    const char * const e = &"LMN"[2];
+
+For the first, printIvalPtr() printed the label of the string and did
+not enter the string in ccpStr, so the label was not defined and the
+linker reported an undefined global. This applied to pointers to types
+other than char and unsigned int, for a cast, an element, the address,
+or an offset of a string literal. For the second, initValPointer()
+returned a value with a copy of the string's symbol, printIvalCharPtr()
+added the copy to statsg, and the string was emitted twice with one
+label, which the assembler rejects. For the third, and for
+(char *) &"WXY" + 1, the value did not have the symbol of the string,
+so the label was not defined for a character pointer either. The faults
+occurred on mcs51, stm8, and z80. On mcs51 they occurred for const
+objects in every model.
+
+initValPointer() now returns a value with the string literal's own
+symbol for a string literal, for an element of one, and for a cast of
+its address plus an offset. printIvalPtr() enters the string in ccpStr
+and in statsg when it prints the address by name.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCglue.c                      |  34 +++++++-
+ support/regression/tests/bug-4382.c | 122 ++++++++++++++++++++++++++++
+ 2 files changed, 154 insertions(+), 2 deletions(-)
+ create mode 100644 support/regression/tests/bug-4382.c
+
+diff --git a/src/SDCCglue.c b/src/SDCCglue.c
+index 8725a50ca..b5f0343a9 100644
+--- a/src/SDCCglue.c
++++ b/src/SDCCglue.c
+@@ -444,7 +444,14 @@ initValPointer (ast *expr)
+ 
+       /* if address of indexed array */
+       if (IS_ARRAY_OP (expr->left))
+-        return valForArray (expr->left);
++        {
++          val = valForArray (expr->left);
++          /* the value of an address in a string literal gets the symbol of the
++             literal, which has to be emitted too */
++          if (val && IS_AST_SYM_VALUE (expr->left->left) && AST_SYMBOL (expr->left->left)->isstrlit)
++            val->sym = AST_SYMBOL (expr->left->left);
++          return val;
++        }
+ 
+       /* if address of structure element then
+          case 1. a.b ; */
+@@ -472,7 +479,12 @@ initValPointer (ast *expr)
+       (expr->opval.op == '+' || expr->opval.op == '-') &&
+       IS_CAST_OP (expr->left) && IS_ADDRESS_OF_OP (expr->left->right) && IS_AST_LIT_VALUE (expr->right))
+     {
+-      return valForCastAggr (expr->left->right->left, expr->left->left->opval.lnk, expr->right, expr->opval.op);
++      val = valForCastAggr (expr->left->right->left, expr->left->left->opval.lnk, expr->right, expr->opval.op);
++      /* the value of an address in a string literal gets the symbol of the
++         literal, which has to be emitted too */
++      if (val && AST_SYMBOL (expr->left->right->left)->isstrlit)
++        val->sym = AST_SYMBOL (expr->left->right->left);
++      return val;
+     }
+ 
+   /* case 4. (array type) */
+@@ -482,6 +494,10 @@ initValPointer (ast *expr)
+       memmap *oclass = SPEC_OCLS (expr->etype);
+ 
+       val = copyValue (AST_VALUE (expr));
++      /* the value of a string literal keeps the symbol of the literal. The
++         string is emitted once for each symbol, and a copy has the same label */
++      if (AST_SYMBOL (expr)->isstrlit)
++        val->sym = AST_SYMBOL (expr);
+       val->type = newLink (DECLARATOR);
+       if (SPEC_SCLS (expr->etype) == S_CODE)
+         {
+@@ -2106,6 +2122,20 @@ printIvalPtr (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oBuf)
+       return;
+     }
+ 
++  /* the string literal that the address is in has to be emitted, as in printIvalCharPtr() */
++  if (val->sym && val->sym->isstrlit)
++    {
++      char *p;
++
++      if (!!(p = (char *) malloc (strlen (val->sym->name) + 1)))
++        {
++          strcpy (p, val->sym->name);
++          addSet (&ccpStr, p);
++        }
++      if (!noInit && !isinSet (statsg->syms, val->sym))
++        addSet (&statsg->syms, val->sym);
++    }
++
+   size = getSize (type);
+ 
+   if (use_ret && size == 2)
+diff --git a/support/regression/tests/bug-4382.c b/support/regression/tests/bug-4382.c
+new file mode 100644
+index 000000000..64f7a86f3
+--- /dev/null
++++ b/support/regression/tests/bug-4382.c
+@@ -0,0 +1,122 @@
++/* bug-4382.c
++   A const pointer that was initialized with a cast, an element, or the
++   address of a string literal got the label of a string that was not
++   emitted. A const character pointer that was initialized with a cast of
++   a string literal got a string that was emitted twice with one label.
++ */
++
++#include <testfwk.h>
++
++typedef struct
++{
++  const void *p;
++} test_t;
++
++/* the objects of the bug report */
++static const test_t t1 = { .p = "test1" };
++static test_t t2 = { .p = "test2" };
++static const test_t t3 = { .p = (void *) "test3" };
++
++const void * const castVoid = (void *) "AB";
++const char * const castChar = (char *) "CD";
++const unsigned char * const castUChar = (const unsigned char *) "EF";
++const int * const castInt = (const int *) "GH";
++
++const void * const elemVoid = &"IJK"[1];
++const char * const elemChar = &"LMN"[2];
++const void * const sumVoid = (void *) ("OPQ" + 1);
++const char (* const arrPtr)[3] = &"RS";
++const void * const aggrVoid = (char *) &"TUV" + 2;
++const char * const aggrChar = (char *) &"WXY" + 1;
++
++/* one literal for several pointers */
++const char * const same1 = "same";
++const char * const same2 = (char *) "same";
++const void * const same3 = (void *) "same";
++const test_t same4[2] = { { (void *) "same" }, { &"same"[1] } };
++
++/* objects that are not const */
++void *varVoid = (void *) "ab";
++char *varChar = (char *) "cd";
++
++#define NARROW(p) ((const char *) (p))
++
++void
++testReport (void)
++{
++  ASSERT (NARROW (t1.p)[0] == 't');
++  ASSERT (NARROW (t1.p)[4] == '1');
++  ASSERT (NARROW (t1.p)[5] == 0);
++
++  ASSERT (NARROW (t2.p)[0] == 't');
++  ASSERT (NARROW (t2.p)[4] == '2');
++  ASSERT (NARROW (t2.p)[5] == 0);
++
++  ASSERT (NARROW (t3.p)[0] == 't');
++  ASSERT (NARROW (t3.p)[4] == '3');
++  ASSERT (NARROW (t3.p)[5] == 0);
++}
++
++void
++testCast (void)
++{
++  static const void * const localVoid = (void *) "ef";
++
++  ASSERT (NARROW (castVoid)[0] == 'A');
++  ASSERT (NARROW (castVoid)[1] == 'B');
++  ASSERT (NARROW (castVoid)[2] == 0);
++
++  ASSERT (castChar[0] == 'C');
++  ASSERT (castChar[1] == 'D');
++  ASSERT (castChar[2] == 0);
++
++  ASSERT (castUChar[0] == 'E');
++  ASSERT (castUChar[1] == 'F');
++
++  ASSERT (NARROW (castInt)[0] == 'G');
++  ASSERT (NARROW (castInt)[1] == 'H');
++
++  ASSERT (NARROW (localVoid)[0] == 'e');
++  ASSERT (NARROW (localVoid)[1] == 'f');
++
++  ASSERT (NARROW (varVoid)[0] == 'a');
++  ASSERT (NARROW (varVoid)[1] == 'b');
++  ASSERT (varChar[0] == 'c');
++  ASSERT (varChar[1] == 'd');
++}
++
++void
++testElement (void)
++{
++  ASSERT (NARROW (elemVoid)[-1] == 'I');
++  ASSERT (NARROW (elemVoid)[0] == 'J');
++
++  ASSERT (elemChar[-2] == 'L');
++  ASSERT (elemChar[0] == 'N');
++
++  ASSERT (NARROW (sumVoid)[-1] == 'O');
++  ASSERT (NARROW (sumVoid)[0] == 'P');
++
++  ASSERT ((*arrPtr)[0] == 'R');
++  ASSERT ((*arrPtr)[1] == 'S');
++  ASSERT ((*arrPtr)[2] == 0);
++
++  ASSERT (NARROW (aggrVoid)[-2] == 'T');
++  ASSERT (NARROW (aggrVoid)[0] == 'V');
++
++  ASSERT (aggrChar[-1] == 'W');
++  ASSERT (aggrChar[0] == 'X');
++}
++
++void
++testShared (void)
++{
++  ASSERT (same1[0] == 's');
++  ASSERT (same1[4] == 0);
++  ASSERT (same2[1] == 'a');
++  ASSERT (same2[3] == 'e');
++  ASSERT (NARROW (same3)[2] == 'm');
++  ASSERT (NARROW (same4[0].p)[0] == 's');
++  ASSERT (NARROW (same4[1].p)[-1] == 's');
++  ASSERT (NARROW (same4[1].p)[0] == 'a');
++}

@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 23 Dec 2026 03:55:42 -0800
+Subject: [PATCH] [local #0094] Compare the condition with the first value of a
+ case range after an unsigned case value
+
+geniCodeSwitch() omits the comparison of the condition with the first value of a case range when the condition cannot be below that value there. It decided that from the type of each case value as written. For case 0u on an int, the comparison of the condition with the case value is unsigned, so no value of the condition is below it. A case range from 1 to 5 after that case got no comparison with 1, and its statements were executed for each value of the condition below 0.
+
+geniCodeSwitch() now makes the test with a constant that has a signed type for a value that long has. That is the type that the first value of a case range has.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCicode.c                               |  15 ++-
+ .../tests/case-range-after-unsigned-case.c    | 110 ++++++++++++++++++
+ 2 files changed, 123 insertions(+), 2 deletions(-)
+ create mode 100644 support/regression/tests/case-range-after-unsigned-case.c
+
+diff --git a/src/SDCCicode.c b/src/SDCCicode.c
+index 036b19ee8..fe9d6afb5 100644
+--- a/src/SDCCicode.c
++++ b/src/SDCCicode.c
+@@ -4567,6 +4567,8 @@ geniCodeSwitch (ast * tree, int lvl)
+   struct dbuf_s dbuf;
+   char *name;
+   bool noneBelow = false;
++  sym_link *lowType;
++  long long low;
+ 
+   /* If the condition is a literal, then just jump to the */
+   /* appropriate case label. */
+@@ -4627,8 +4629,17 @@ geniCodeSwitch (ast * tree, int lvl)
+ 
+       /* The condition cannot be below this case here if the case has */
+       /* the lowest value of the type, or if the cases before it have */
+-      /* all the values below it.                                     */
+-      if (checkConstantRange (operandType (cond), caseVals->etype, '<', false) == CCR_ALWAYS_FALSE)
++      /* all the values below it. The test uses a constant that has a */
++      /* signed type for a value that long has, as the first value of */
++      /* a case range has. The comparison of a signed condition with  */
++      /* an unsigned case value such as 0u is unsigned and does not   */
++      /* find the values below 0, and a case range after that case    */
++      /* compares the condition as signed.                            */
++      lowType = caseVals->etype;
++      low = (long long) ullFromVal (caseVals);
++      if (low == (TYPE_TARGET_LONG) low && (low >= 0 || !SPEC_USIGN (lowType)))
++        lowType = valueFromLit ((double) low)->etype;
++      if (checkConstantRange (operandType (cond), lowType, '<', false) == CCR_ALWAYS_FALSE)
+         noneBelow = true;
+ 
+       /* a case range takes two comparisons, however many values it has */
+diff --git a/support/regression/tests/case-range-after-unsigned-case.c b/support/regression/tests/case-range-after-unsigned-case.c
+new file mode 100644
+index 000000000..a6fd7771f
+--- /dev/null
++++ b/support/regression/tests/case-range-after-unsigned-case.c
+@@ -0,0 +1,110 @@
++/** case-range-after-unsigned-case.c
++    A case range that follows a case with an unsigned constant, in a switch
++    statement on a signed condition. The values of the condition below the
++    unsigned constant are not values of the range.
++ */
++
++#include <testfwk.h>
++
++#ifdef __SDCC
++_Pragma("save")
++// case range expressions are a C2y feature
++_Pragma("std_c2y")
++#endif
++
++// case range expressions were originally a GNU extension => test GNU-like host compilers, too
++#if defined(__SDCC) || defined(__GNUC__)
++
++static unsigned char
++intRange (int x)
++{
++  switch (x)
++    {
++    case 0u:
++      return 1;
++    case 1 ... 5:
++      return 2;
++    default:
++      return 0;
++    }
++}
++
++static unsigned char
++charRange (signed char x)
++{
++  switch (x)
++    {
++    case 0u:
++      return 1;
++    case 1 ... 5:
++      return 2;
++    default:
++      return 0;
++    }
++}
++
++/* A case with one value is between the unsigned constant and the range */
++static unsigned char
++longRange (long x)
++{
++  switch (x)
++    {
++    case 0ul:
++      return 1;
++    case 1:
++      return 2;
++    case 2 ... 100:
++      return 3;
++    default:
++      return 0;
++    }
++}
++
++#endif
++
++void
++testIntRange (void)
++{
++#if defined(__SDCC) || defined(__GNUC__)
++  ASSERT (intRange (-32767 - 1) == 0);
++  ASSERT (intRange (-7) == 0);
++  ASSERT (intRange (-1) == 0);
++  ASSERT (intRange (0) == 1);
++  ASSERT (intRange (1) == 2);
++  ASSERT (intRange (5) == 2);
++  ASSERT (intRange (6) == 0);
++#endif
++}
++
++void
++testCharRange (void)
++{
++#if defined(__SDCC) || defined(__GNUC__)
++  ASSERT (charRange (-128) == 0);
++  ASSERT (charRange (-7) == 0);
++  ASSERT (charRange (-1) == 0);
++  ASSERT (charRange (0) == 1);
++  ASSERT (charRange (1) == 2);
++  ASSERT (charRange (5) == 2);
++  ASSERT (charRange (6) == 0);
++#endif
++}
++
++void
++testLongRange (void)
++{
++#if defined(__SDCC) || defined(__GNUC__)
++  ASSERT (longRange (-2147483647L - 1) == 0);
++  ASSERT (longRange (-7) == 0);
++  ASSERT (longRange (-1) == 0);
++  ASSERT (longRange (0) == 1);
++  ASSERT (longRange (1) == 2);
++  ASSERT (longRange (2) == 3);
++  ASSERT (longRange (100) == 3);
++  ASSERT (longRange (101) == 0);
++#endif
++}
++
++#ifdef __SDCC
++_Pragma("restore")
++#endif

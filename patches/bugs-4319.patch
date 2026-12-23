@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 23 Dec 2026 03:06:34 -0800
+Subject: [PATCH] [bugs #4319] Select the ckd_mul() function for two unsigned
+ long operands by the result type
+
+ckd_mul() called __ckd_mul_ulongull() for two unsigned long operands with
+every result type. That function has an unsigned long result. For another
+result type it stored four bytes through the pointer, and it returned true
+only for a product that an unsigned long cannot represent. sdcc also
+checks that call when the operands have other types, which gave warning
+244 for each result type other than unsigned long.
+
+stdckdint.h now has a function with an unsigned long long product for each
+result type, and ckd_mul() selects it by the type of the pointer, with a
+cast as in __ckd_mul_default().
+
+The checkedint test calls ckd_mul() in its last two assertions, where it
+called ckd_add().
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ device/include/stdckdint.h               | 21 +++++-
+ support/regression/tests/bug-4319.c      | 84 ++++++++++++++++++++++++
+ support/regression/tests/checkedint.c.in |  4 +-
+ support/valdiag/tests/bug-4319.c         | 41 ++++++++++++
+ 4 files changed, 147 insertions(+), 3 deletions(-)
+ create mode 100644 support/regression/tests/bug-4319.c
+ create mode 100644 support/valdiag/tests/bug-4319.c
+
+diff --git a/device/include/stdckdint.h b/device/include/stdckdint.h
+index 77f943bb2..812b496a7 100644
+--- a/device/include/stdckdint.h
++++ b/device/include/stdckdint.h
+@@ -76,6 +76,14 @@ inline _Bool __ckd_mul_uint __CKD_DEFAULT_IMPL(unsigned int, *)
+ inline _Bool __ckd_mul_long __CKD_DEFAULT_IMPL(long, *)
+ inline _Bool __ckd_mul_ulong __CKD_DEFAULT_IMPL(unsigned long, *)
+ 
++// For unsigned long times unsigned long. A negative *r converts to an unsigned long long value that is greater than each such product, so the comparison is right for the signed types too.
++inline _Bool __ckd_mul_scharull __CKD_ULL_IMPL(signed char, *)
++inline _Bool __ckd_mul_ucharull __CKD_ULL_IMPL(unsigned char, *)
++inline _Bool __ckd_mul_shortull __CKD_ULL_IMPL(short, *)
++inline _Bool __ckd_mul_ushortull __CKD_ULL_IMPL(unsigned short, *)
++inline _Bool __ckd_mul_intull __CKD_ULL_IMPL(int, *)
++inline _Bool __ckd_mul_uintull __CKD_ULL_IMPL(unsigned int, *)
++inline _Bool __ckd_mul_longull __CKD_ULL_IMPL(long, *)
+ inline _Bool __ckd_mul_ulongull __CKD_ULL_IMPL(unsigned long, *)
+ 
+ #if 0 // Elegant C, but inefficient asm - SDCC can't inline the calls!
+@@ -154,6 +162,17 @@ inline _Bool __ckd_mul_ulongull __CKD_ULL_IMPL(unsigned long, *)
+     unsigned long * : __ckd_mul_ulong((unsigned long *)(r), (a), (b)))
+ #endif
+ 
++#define __ckd_mul_ull(r, a, b) \
++  _Generic ((r), \
++    signed char * : __ckd_mul_scharull((signed char *)(r), (a), (b)), \
++    unsigned char * : __ckd_mul_ucharull((unsigned char *)(r), (a), (b)), \
++    short * : __ckd_mul_shortull((short *)(r), (a), (b)), \
++    unsigned short * : __ckd_mul_ushortull((unsigned short *)(r), (a), (b)), \
++    int * : __ckd_mul_intull((int *)(r), (a), (b)), \
++    unsigned int * : __ckd_mul_uintull((unsigned int *)(r), (a), (b)), \
++    long * : __ckd_mul_longull((long *)(r), (a), (b)), \
++    unsigned long * : __ckd_mul_ulongull((unsigned long *)(r), (a), (b)))
++
+ 
+ extern _Bool __ckd_add_unimplemented (void *, unsigned long long, unsigned long long);
+ 
+@@ -202,7 +221,7 @@ extern _Bool __ckd_mul_unimplemented (void *, unsigned long long, unsigned long
+     _Generic ((b), \
+     signed long long: __ckd_mul_unimplemented(r, a, b), \
+     unsigned long long: __ckd_mul_unimplemented(r, a, b), \
+-    unsigned long: __ckd_mul_ulongull(r, a, b), \
++    unsigned long: __ckd_mul_ull(r, a, b), \
+     default: __ckd_mul_default(r, a, b)), \
+   default: \
+     _Generic ((b), \
+diff --git a/support/regression/tests/bug-4319.c b/support/regression/tests/bug-4319.c
+new file mode 100644
+index 000000000..1ebc44646
+--- /dev/null
++++ b/support/regression/tests/bug-4319.c
+@@ -0,0 +1,84 @@
++/* bug-4319.c
++   ckd_mul() with two unsigned long operands called a function for an
++   unsigned long result, whatever the type of the result. The function
++   stored four bytes through the pointer to the result, and it returned
++   true only for a product that an unsigned long cannot represent.
++ */
++
++#include <testfwk.h>
++
++#if defined(__SDCC) && !defined(__SDCC_pdk14) && !defined(__SDCC_pdk15) && !defined(__SDCC_ds390) // Lack of memory, bug #3469
++#define TEST_CKD_MUL
++
++#pragma std_c23
++#include <stdckdint.h>
++
++static unsigned char bytes[6];
++static long sl;
++static unsigned long ul;
++
++/* The three calls are in one function. Three functions with one call each
++   need 20 more bytes of data memory, and the test then does not fit in the
++   small model of mcs51. */
++static bool
++mul (unsigned char result, unsigned long a, unsigned long b)
++{
++  switch (result)
++    {
++    case 0:
++      return ckd_mul (&bytes[1], a, b);
++    case 1:
++      return ckd_mul (&sl, a, b);
++    default:
++      return ckd_mul (&ul, a, b);
++    }
++}
++#endif
++
++void
++testByte (void)
++{
++#ifdef TEST_CKD_MUL
++  bytes[0] = 0xa5;
++  bytes[2] = 0x5a;
++  bytes[3] = 0x5b;
++  bytes[4] = 0x5c;
++  bytes[5] = 0x5d;
++
++  ASSERT (!mul (0, 3, 5));
++  ASSERT (bytes[1] == 15);
++  ASSERT (mul (0, 300, 5));
++  ASSERT (bytes[1] == 0xdc);
++  ASSERT (mul (0, 0x10000, 0x10000));
++  ASSERT (bytes[1] == 0);
++
++  ASSERT (bytes[0] == 0xa5);
++  ASSERT (bytes[2] == 0x5a && bytes[3] == 0x5b && bytes[4] == 0x5c && bytes[5] == 0x5d);
++#endif
++}
++
++void
++testLong (void)
++{
++#ifdef TEST_CKD_MUL
++  ASSERT (!mul (1, 0x10000, 0x7fff));
++  ASSERT (sl == 0x7fff0000);
++  ASSERT (mul (1, 0x10000, 0x8000));
++  ASSERT (sl == -0x7fffffff - 1);
++  ASSERT (mul (1, 0xffffffff, 0xffffffff));
++  ASSERT (sl == 1);
++#endif
++}
++
++void
++testUlong (void)
++{
++#ifdef TEST_CKD_MUL
++  ASSERT (!mul (2, 0x10000, 0xffff));
++  ASSERT (ul == 0xffff0000);
++  ASSERT (mul (2, 0x10000, 0x10000));
++  ASSERT (ul == 0);
++  ASSERT (mul (2, 0xffffffff, 0xffffffff));
++  ASSERT (ul == 1);
++#endif
++}
+diff --git a/support/regression/tests/checkedint.c.in b/support/regression/tests/checkedint.c.in
+index 418c9e729..d9428b47b 100644
+--- a/support/regression/tests/checkedint.c.in
++++ b/support/regression/tests/checkedint.c.in
+@@ -49,10 +49,10 @@ testCkd (void)
+ 	ASSERT ((sub_func (l, r) != (signed long long)l - r) == ckd_sub (&result, l, r));
+ 	l = 1;
+ 	r = 2;
+-	ASSERT ((mul_func (l, r) != (signed long long)l * r) == ckd_add (&result, l, r));
++	ASSERT ((mul_func (l, r) != (signed long long)l * r) == ckd_mul (&result, l, r));
+ 	l = 100;
+ 	r = 200;
+-	ASSERT ((mul_func (l, r) != (signed long long)l * r) == ckd_add (&result, l, r));
++	ASSERT ((mul_func (l, r) != (signed long long)l * r) == ckd_mul (&result, l, r));
+ #endif
+ #endif
+ #endif
+diff --git a/support/valdiag/tests/bug-4319.c b/support/valdiag/tests/bug-4319.c
+new file mode 100644
+index 000000000..4f99875e7
+--- /dev/null
++++ b/support/valdiag/tests/bug-4319.c
+@@ -0,0 +1,41 @@
++/* bug-4319.c
++
++   ckd_mul() gave warning 244 (pointer types incompatible) for each result
++   type other than unsigned long. Its association for two unsigned long
++   operands passed the pointer to a function for an unsigned long result,
++   and sdcc checks that call also when the operands have other types.
++ */
++
++#ifdef __SDCC
++#pragma std_c23
++#include <stdckdint.h>
++#endif
++
++typedef int nonempty_translation_unit;
++
++#ifdef TEST1
++#ifdef __SDCC
++_Bool f (unsigned char *r, unsigned char a, unsigned char b)
++{
++  return ckd_mul (r, a, b);
++}
++#endif
++#endif
++
++#ifdef TEST2
++#ifdef __SDCC
++_Bool g (int *r, int a, unsigned long b)
++{
++  return ckd_mul (r, a, b);
++}
++#endif
++#endif
++
++#ifdef TEST3
++#ifdef __SDCC
++_Bool h (long *r, unsigned long a, unsigned long b)
++{
++  return ckd_mul (r, a, b);
++}
++#endif
++#endif
