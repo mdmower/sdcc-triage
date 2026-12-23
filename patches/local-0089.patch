@@ -1,0 +1,287 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 23 Dec 2026 01:05:35 -0800
+Subject: [PATCH] [local #0089] Give a wide loop counter a 16-bit type only
+ when its bound is known to fit
+
+optimizeOpWidth() gives a loop counter that is wider than 16 bits an
+unsigned 16-bit type when an array access in the loop has the counter as
+its index, and it converts the bound of the loop to the new type. The
+bound did not have a check, and the conversion kept only its low 16
+bits. The array access does not limit the bound.
+
+- An access through a pointer can reach the last byte of the address
+  space. A loop over xdata from 0xfff0 to 0xffff has the bound 65536.
+  The converted bound was 0, and sdcc removed the loop.
+- An offset in the index can wrap, as in buf[i + offset] for a counter
+  from 65530 to 65539.
+- The loop body can change a variable that is the bound.
+
+The counter gets the new type only if the bound is a constant below
+65536, or a temporary with one definition that assigns such a constant
+or a value that is converted from an unsigned type of at most 16 bits.
+Where the block chooses an 8-bit counter, the limits are 256 and 8 bits.
+A loop with a 32-bit variable as its bound keeps its wide counter.
+
+The other definition of the counter also has to be the increment in the
+loop body. With a first value and a bound that fit, the counter is below
+the bound in the loop body, and the increment gives at most the bound.
+For a loop that does not have an increment, an increment after the loop
+was done in 16 bits too, and a counter of 65535 became 0.
+
+The test loop-counter-bound.c has a constant and a 32-bit parameter
+above 65535 as the bound with an index that wraps, a bound that the loop
+body changes, an increment after the loop, and a bound that is converted
+from an unsigned 16-bit type. For mcs51 it also reads the last 16 bytes
+of xdata.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCopt.c                                 |  36 +++-
+ support/regression/tests/loop-counter-bound.c | 173 ++++++++++++++++++
+ 2 files changed, 206 insertions(+), 3 deletions(-)
+ create mode 100644 support/regression/tests/loop-counter-bound.c
+
+diff --git a/src/SDCCopt.c b/src/SDCCopt.c
+index cd2eecfa6..1e2031421 100644
+--- a/src/SDCCopt.c
++++ b/src/SDCCopt.c
+@@ -2569,6 +2569,21 @@ defFitsUnsigned (const iCode *ic, unsigned int bits)
+   return false;
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* operandFitsUnsigned - check if op is known to be below 2^bits   */
++/*-----------------------------------------------------------------*/
++static bool
++operandFitsUnsigned (operand *op, unsigned int bits)
++{
++  if (IS_OP_LITERAL (op))
++    return operandLitValueUll (op) < (1ull << bits);
++
++  if (!IS_ITEMP (op) || bitVectnBitsOn (OP_DEFS (op)) != 1)
++    return false;
++
++  return defFitsUnsigned (hTabItemWithKey (iCodehTab, bitVectFirstBit (OP_DEFS (op))), bits);
++}
++
+ /*-----------------------------------------------------------------*/
+ /* optimizeOpWidth - reduce operation width.                       */
+ /* Wide arithmetic operations where the result is cast to narrow   */
+@@ -2738,19 +2753,34 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
+              known to fit the new type. */
+           const bitVect *defs;
+           bool fits = true;
++          bool incinbody = false;
+ 
+           defs = bitVectCopy (OP_DEFS (IC_LEFT (ic)));
+           for (bit = bitVectFirstBit (defs); fits && bitVectnBitsOn (defs); bitVectUnSetBit (defs, bit), bit = bitVectFirstBit (defs))
+             {
+               const iCode *dic = hTabItemWithKey (iCodehTab, bit);
+ 
+-              if (dic && (dic == inc || dic->op == '=' && !POINTER_SET (dic) && isOperandEqual (IC_RIGHT (dic), IC_RESULT (inc))))
+-                continue;
++              /* The increment has to be in the loop body, where the comparison has limited the counter before it.
++                 An increment at another place adds 1 to a value that can be the largest value of the new type. */
++              if (dic && (dic == inc || dic->op == '=' && !POINTER_SET (dic) && isOperandEqual (IC_RIGHT (dic), IC_RESULT (inc))) &&
++                  isInLoopBody (inc, ebbs[i + 1], label) && isInLoopBody (dic, ebbs[i + 1], label))
++                {
++                  incinbody = true;
++                  continue;
++                }
+ 
+               fits = dic && defFitsUnsigned (dic, mul ? 8 : 16);
+             }
+ 
+-          if (!fits)
++          if (!fits || !incinbody)
++            continue;
++
++          /* The comparison gets the new type too, and its result is the same only if the bound fits the new type.
++             The array access does not limit the bound. An access through a pointer can reach the last byte of the
++             address space, where the bound is 65536, an offset in the index can wrap, and the loop body can change
++             a variable that is the bound. With a first value and a bound that fit, the counter stays below the bound
++             in the loop body, and the increment gives at most the bound. */
++          if (!operandFitsUnsigned (IC_RIGHT (ic), mul ? 8 : 16))
+             continue;
+ 
+           newcountertype = mul ? newCharLink () : newIntLink ();
+diff --git a/support/regression/tests/loop-counter-bound.c b/support/regression/tests/loop-counter-bound.c
+new file mode 100644
+index 000000000..cbe054e19
+--- /dev/null
++++ b/support/regression/tests/loop-counter-bound.c
+@@ -0,0 +1,173 @@
++/* loop-counter-bound.c
++   A loop counter that is wider than 16 bits gets a 16-bit type only when
++   the loop limits the counter to 16 bits. The bound has to be known to be
++   below 65536, and the increment has to be in the loop body.
++ */
++
++#include <testfwk.h>
++
++#include <stdint.h>
++
++#define UNCHANGED 0xa5
++
++static uint8_t buf[10];
++static uint32_t offset;
++static uint32_t bound;
++static uint32_t last;
++
++static void
++fill (void)
++{
++    for (uint8_t k = 0; k < 10; k++)
++        buf[k] = UNCHANGED;
++}
++
++/* The bound is a constant above 65535. The sum of the counter and the
++   offset wraps, and it is an index from 0 to 9. */
++static void
++constantBound (uint8_t *p)
++{
++    for (uint32_t i = 65530UL; i < 65540UL; i++)
++        p[i + offset] = 1;
++}
++
++/* The bound is a 32-bit parameter, and the first value is converted from
++   an unsigned 16-bit type. */
++static void
++variableBound (uint8_t *p, uint16_t first, uint32_t n)
++{
++    for (uint32_t i = first; i < n; i++)
++        p[i + offset] = 2;
++}
++
++/* The loop body changes the variable that is the bound. */
++static void
++boundChanges (void)
++{
++    for (uint32_t i = 0; i < bound; i++)
++    {
++        buf[i] = 3;
++        bound = 3;
++    }
++}
++
++/* The loop does not have an increment, and the increment of the counter
++   is after the loop. The call does not execute the loop. */
++static void
++incrementAfterLoop (uint16_t first)
++{
++    uint32_t i;
++
++    for (i = first; i < 4; )
++        buf[i] = 4;
++    i++;
++    last = i;
++}
++
++/* The bound is converted from an unsigned 16-bit type. Each value of this
++   type is below 65536. */
++static void
++narrowBound (uint16_t n)
++{
++    for (uint32_t i = 0; i < n; i++)
++        buf[i] = 5;
++}
++
++#ifdef __SDCC_mcs51
++static uint8_t sum;
++static uint32_t count;
++
++/* The loop reads the last 16 bytes of xdata, and the bound is the end of
++   the address space. */
++static void
++lastBytes (void)
++{
++    for (uint32_t a = 0xfff0UL; a < 0x10000UL; a++)
++    {
++        sum += *(const uint8_t __xdata *) a;
++        count++;
++    }
++}
++
++/* The loop reads the same bytes through a pointer to address 0, and the
++   bound is a 32-bit parameter. */
++static void
++lastBytesOf (const uint8_t __xdata *p, uint16_t first, uint32_t n)
++{
++    for (uint32_t i = first; i < n; i++)
++    {
++        sum += p[i];
++        count++;
++    }
++}
++#endif
++
++void
++testConstantBound (void)
++{
++    fill ();
++    offset = 0xffff0006UL;
++    constantBound (buf);
++    ASSERT (buf[0] == 1);
++    ASSERT (buf[9] == 1);
++}
++
++void
++testVariableBound (void)
++{
++    fill ();
++    offset = 0xffff0006UL;
++    variableBound (buf, 65530U, 65540UL);
++    ASSERT (buf[0] == 2);
++    ASSERT (buf[9] == 2);
++
++    fill ();
++    offset = 0;
++    variableBound (buf, 8, 9);
++    ASSERT (buf[7] == UNCHANGED);
++    ASSERT (buf[8] == 2);
++    ASSERT (buf[9] == UNCHANGED);
++}
++
++void
++testBoundChanges (void)
++{
++    fill ();
++    bound = 65536UL;
++    boundChanges ();
++    ASSERT (buf[0] == 3);
++    ASSERT (buf[2] == 3);
++    ASSERT (buf[3] == UNCHANGED);
++}
++
++void
++testIncrementAfterLoop (void)
++{
++    fill ();
++    incrementAfterLoop (65535U);
++    ASSERT (last == 65536UL);
++    ASSERT (buf[3] == UNCHANGED);
++}
++
++void
++testNarrowBound (void)
++{
++    fill ();
++    narrowBound (3);
++    ASSERT (buf[2] == 5);
++    ASSERT (buf[3] == UNCHANGED);
++}
++
++void
++testLastBytes (void)
++{
++#ifdef __SDCC_mcs51
++    count = 0;
++    lastBytes ();
++    ASSERT (count == 16);
++
++    count = 0;
++    lastBytesOf ((const uint8_t __xdata *) 0, 0xfff0U, 0x10000UL);
++    ASSERT (count == 16);
++#endif
++}

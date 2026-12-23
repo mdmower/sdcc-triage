@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 23 Dec 2026 01:05:35 -0800
+Subject: [PATCH] [local #0090] Insert the cast for a use of a narrowed loop
+ counter into the block of the use
+
+When optimizeOpWidth() gives a wide loop counter a 16-bit type, it
+inserts a cast to the old type before each other use of the counter. It
+gave prependCast() the block of the loop body for each use. For a use
+that is the first iCode of another block, addiCodeToeBBlock() made the
+cast the first iCode of the loop body. The loop body lost its own iCodes
+and continued with those of the other block. sdcc stopped with a
+segmentation fault when the use was after the loop, and it did not end
+when the use was before the loop.
+
+The cast goes to the block that starts with the use.
+
+The test loop-counter-use-after-loop.c has two functions with a sum of
+the counter and a constant as the first operation after an if statement
+behind the loop. The test does not have the form with the use before the
+loop, because a compiler with the fault does not end for it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCopt.c                                 | 10 ++-
+ .../tests/loop-counter-use-after-loop.c       | 63 +++++++++++++++++++
+ 2 files changed, 71 insertions(+), 2 deletions(-)
+ create mode 100644 support/regression/tests/loop-counter-use-after-loop.c
+
+diff --git a/src/SDCCopt.c b/src/SDCCopt.c
+index 1e2031421..28360fd36 100644
+--- a/src/SDCCopt.c
++++ b/src/SDCCopt.c
+@@ -2806,8 +2806,14 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
+                   continue;
+                 }
+ 
+-              // Need to insert cast.
+-              prependCast (uic, IC_LEFT (ic), oldcountertype, ebbs[i + 1]);
++              // Need to insert cast. A use outside of the loop body can be the first iCode of another block.
++              eBBlock *uebb = ebbs[i + 1];
++
++              for (int j = 0; j < count; j++)
++                if (ebbs[j]->sch == uic)
++                  uebb = ebbs[j];
++
++              prependCast (uic, IC_LEFT (ic), oldcountertype, uebb);
+             }
+ 
+           // Insert cast for comparison.
+diff --git a/support/regression/tests/loop-counter-use-after-loop.c b/support/regression/tests/loop-counter-use-after-loop.c
+new file mode 100644
+index 000000000..c0e9fbcca
+--- /dev/null
++++ b/support/regression/tests/loop-counter-use-after-loop.c
+@@ -0,0 +1,63 @@
++/* loop-counter-use-after-loop.c
++   A loop counter that is wider than 16 bits gets a 16-bit type, and each
++   other use of the counter gets a conversion to the wide type before it.
++   Such a use can be the first operation of a block after the loop.
++ */
++
++#include <testfwk.h>
++
++#include <stdint.h>
++
++static uint32_t buf[4];
++static uint32_t g;
++
++/* The sum with the counter is the first operation after the test of c. */
++static uint32_t
++sumAfterLoop (uint8_t first, uint8_t c)
++{
++    uint32_t i;
++
++    for (i = first; i < 4; i++)
++        buf[i] = 7;
++    if (c)
++        return i + 5;
++    return 0;
++}
++
++/* The sum is assigned to a variable. */
++static void
++storeAfterLoop (uint8_t first, uint8_t c)
++{
++    uint32_t i;
++
++    for (i = first; i < 4; i++)
++        buf[i] = 8;
++    if (c)
++        g = i + 5;
++}
++
++void
++testSumAfterLoop (void)
++{
++    buf[0] = 0;
++    buf[3] = 0;
++    ASSERT (sumAfterLoop (1, 1) == 9);
++    ASSERT (buf[0] == 0);
++    ASSERT (buf[3] == 7);
++    ASSERT (sumAfterLoop (5, 1) == 10);
++    ASSERT (sumAfterLoop (1, 0) == 0);
++}
++
++void
++testStoreAfterLoop (void)
++{
++    g = 0;
++    buf[1] = 0;
++    storeAfterLoop (2, 0);
++    ASSERT (g == 0);
++    ASSERT (buf[1] == 0);
++    ASSERT (buf[2] == 8);
++
++    storeAfterLoop (2, 1);
++    ASSERT (g == 9);
++}

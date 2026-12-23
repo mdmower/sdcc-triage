@@ -1,0 +1,333 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Tue, 22 Dec 2026 21:36:30 -0800
+Subject: [PATCH] [bugs #4365] Give &p[i] the pointer type of p for a generic,
+ near, or pdata pointer p
+
+For an index of a pointer, decorateType() copies the type of the
+pointer's target and sets the storage class of the copy from the
+pointer type. It did not set the output class. The copy has the output
+class of the pointer variable, and the type of a cast does not have
+one. The address-of operator takes the pointer type from the output
+class when the storage class is not code, xdata, idata, xstack, or
+eeprom. So for a generic, near, or pdata pointer p, &p[i] got a pointer
+type for the memory that holds the variable p, and a near pointer when
+p is a cast.
+
+For mcs51, the code for
+
+    void f (uint8_t *p)
+    {
+      *(uint8_t *)(&p[1]) = 0x11;
+    }
+
+stored to idata with the small model and to xdata with the large
+model. It did not read the byte of p that selects the memory, because
+decorateType() gives a cast to a generic pointer type the pointer type
+of its operand when the context does not need a generic pointer.
+sizeof (&p[1]) was 1 or 2. For a pointer r to an array, the cast
+(uint8_t *)r[1] got a pointer type for the memory that holds r. As a
+static initializer for a generic pointer, &((uint8_t *)0x1000)[4] got
+the selector byte of idata.
+
+The '[' case now calls setOClass(), as the cases for unary '*' and '->'
+do.
+
+For a generic pointer p, a conversion of &p[i] to a pointer type for
+one memory, such as a __xdata pointer, now needs a cast, as a
+conversion of p + i does. The compiler accepted it without a cast when
+the variable p was in that memory. tests/bug-3381.c assigns
+&foo.a[foo.b] to a __xdata pointer, where foo.a is a generic pointer in
+a struct in xdata, and the statement gets the cast.
+
+Adds tests/bug-4365.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCast.c                       |   3 +
+ support/regression/tests/bug-3381.c |   2 +-
+ support/regression/tests/bug-4365.c | 248 ++++++++++++++++++++++++++++
+ 3 files changed, 252 insertions(+), 1 deletion(-)
+ create mode 100644 support/regression/tests/bug-4365.c
+
+diff --git a/src/SDCCast.c b/src/SDCCast.c
+index 6bd60ad26..97cfba63e 100644
+--- a/src/SDCCast.c
++++ b/src/SDCCast.c
+@@ -4918,6 +4918,9 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+ 
+       if (IS_PTR (LTYPE (tree)) /* && !IS_LITERAL (TETYPE (tree)) caused bug #2850 */)
+         {
++          /* The copy has the output class of the pointer variable. The
++             element is in the memory that the pointer type names. */
++          setOClass (LTYPE (tree), TETYPE (tree));
+           SPEC_SCLS (TETYPE (tree)) = sclsFromPtr (LTYPE (tree));
+         }
+ 
+diff --git a/support/regression/tests/bug-3381.c b/support/regression/tests/bug-3381.c
+index 45d365261..495b05fe3 100644
+--- a/support/regression/tests/bug-3381.c
++++ b/support/regression/tests/bug-3381.c
+@@ -18,7 +18,7 @@ struct {
+ void test(void)
+ {
+     int len = ADDR&1;
+-    ptr = &foo.a[foo.b];
++    ptr = (__xdata char *)&foo.a[foo.b];
+     bar.c++;
+     if (foo.b) len -= foo.b;
+     foo.b += len;
+diff --git a/support/regression/tests/bug-4365.c b/support/regression/tests/bug-4365.c
+new file mode 100644
+index 000000000..e6f698d3a
+--- /dev/null
++++ b/support/regression/tests/bug-4365.c
+@@ -0,0 +1,248 @@
++/* bug-4365.c
++   The address of an element that a pointer indexes got a pointer type for the
++   memory that holds the pointer variable, or a near pointer for a base that
++   is a cast. It did not get the pointer type of the base. On mcs51, an access
++   through a cast of that address then used the wrong memory, and sizeof gave
++   the size of the wrong pointer type.
++ */
++
++#include <testfwk.h>
++
++#include <stdint.h>
++
++struct pair
++{
++  uint8_t a;
++  uint8_t b;
++};
++
++struct holder
++{
++  uint8_t pad;
++  uint8_t *ptr;
++};
++
++static __xdata uint8_t xbuf[8];
++static __idata uint8_t ibuf[8];
++static const __code uint8_t tab[4] = {0xc0, 0xc1, 0x5a, 0x5a};
++
++static uint8_t *gp;
++static __data uint8_t *dp;
++static __xdata struct holder xh;
++
++static void
++storeConst (uint8_t *p)
++{
++  *(uint8_t *)(&p[0]) = 0x88;
++  *(uint8_t *)(&p[1]) = 0x11;
++}
++
++static void
++storeGlobal (void)
++{
++  *(uint8_t *)(&gp[2]) = 0x22;
++}
++
++static void
++storeVar (uint8_t *p, uint8_t i)
++{
++  *(uint8_t *)(&p[i]) = 0x33;
++}
++
++static void
++storeChar (uint8_t *p)
++{
++  *(char *)(&p[4]) = 0x44;
++}
++
++static void
++storeVoid (void *p)
++{
++  *(uint8_t *)(&((uint8_t *)p)[5]) = 0xaa;
++}
++
++static void
++storeIndexed (uint8_t *p)
++{
++  ((uint8_t *)(&p[4]))[2] = 0xcc;
++}
++
++static void
++storeRow (uint8_t (*p)[4], uint8_t i)
++{
++  *(uint8_t *)(&p[1][i]) = 0x77;
++}
++
++static void
++storeWide (uint8_t *p)
++{
++  *(uint16_t *)(&p[2]) = 0x5555;
++}
++
++static void
++storeMember (struct pair *p, uint8_t i)
++{
++  *(uint8_t *)(&p[i].b) = 0x99;
++}
++
++static void
++storeRowCast (uint8_t (*p)[4])
++{
++  *((uint8_t *)p[1] + 1) = 0x66;
++}
++
++static void
++storeHeld (void)
++{
++  *(uint8_t *)(&xh.ptr[4]) = 0xe4;
++}
++
++static void
++storeNear (void)
++{
++  *(uint8_t *)(&dp[1]) = 0xd1;
++}
++
++static uint8_t
++loadConst (const uint8_t *p)
++{
++  return *(const uint8_t *)(&p[1]);
++}
++
++static uint8_t
++loadVar (const uint8_t *p, uint8_t i)
++{
++  return *(const uint8_t *)(&p[i]);
++}
++
++static uint16_t
++loadWide (const uint8_t *p)
++{
++  return *(const uint16_t *)(&p[2]);
++}
++
++static void
++clear (void)
++{
++  uint8_t i;
++
++  for (i = 0; i < 8; i++)
++    {
++      xbuf[i] = 0;
++      ibuf[i] = 0;
++    }
++}
++
++static void
++storeBytes (uint8_t *p)
++{
++  storeConst (p);
++  gp = p;
++  storeGlobal ();
++  storeVar (p, 3);
++  storeChar (p);
++  storeVoid (p);
++  storeIndexed (p);
++  storeRow ((uint8_t (*)[4])p, 3);
++}
++
++static uint8_t
++bytesWrong (const uint8_t *p)
++{
++  static const uint8_t expect[8] = {0x88, 0x11, 0x22, 0x33, 0x44, 0xaa, 0xcc, 0x77};
++  uint8_t i, bad = 0;
++
++  for (i = 0; i < 8; i++)
++    if (p[i] != expect[i])
++      bad++;
++  return bad;
++}
++
++void
++testXdata (void)
++{
++  clear ();
++  storeBytes (xbuf);
++  ASSERT (bytesWrong (xbuf) == 0);
++  ASSERT (bytesWrong (ibuf) == 8);
++
++  ASSERT (loadConst (xbuf) == 0x11);
++  ASSERT (loadVar (xbuf, 6) == 0xcc);
++
++  storeWide (xbuf);
++  ASSERT (xbuf[1] == 0x11);
++  ASSERT (xbuf[2] == 0x55);
++  ASSERT (xbuf[3] == 0x55);
++  ASSERT (xbuf[4] == 0x44);
++  ASSERT (loadWide (xbuf) == 0x5555);
++
++  storeMember ((struct pair *)xbuf, 3);
++  ASSERT (xbuf[6] == 0xcc);
++  ASSERT (xbuf[7] == 0x99);
++
++  storeRowCast ((uint8_t (*)[4])xbuf);
++  ASSERT (xbuf[5] == 0x66);
++
++  xh.ptr = xbuf;
++  storeHeld ();
++  ASSERT (xbuf[4] == 0xe4);
++}
++
++void
++testIdata (void)
++{
++  clear ();
++  storeBytes (ibuf);
++  ASSERT (bytesWrong (ibuf) == 0);
++  ASSERT (bytesWrong (xbuf) == 8);
++
++  ASSERT (loadConst (ibuf) == 0x11);
++  ASSERT (loadVar (ibuf, 6) == 0xcc);
++
++  storeWide (ibuf);
++  ASSERT (ibuf[1] == 0x11);
++  ASSERT (ibuf[2] == 0x55);
++  ASSERT (ibuf[3] == 0x55);
++  ASSERT (ibuf[4] == 0x44);
++  ASSERT (loadWide (ibuf) == 0x5555);
++
++  storeMember ((struct pair *)ibuf, 3);
++  ASSERT (ibuf[6] == 0xcc);
++  ASSERT (ibuf[7] == 0x99);
++
++  storeRowCast ((uint8_t (*)[4])ibuf);
++  ASSERT (ibuf[5] == 0x66);
++
++  xh.ptr = ibuf;
++  storeHeld ();
++  ASSERT (ibuf[4] == 0xe4);
++
++  dp = (__data uint8_t *)ibuf;
++  storeNear ();
++  ASSERT (ibuf[1] == 0xd1);
++}
++
++void
++testCode (void)
++{
++  ASSERT (loadConst (tab) == 0xc1);
++  ASSERT (loadVar (tab, 0) == 0xc0);
++  ASSERT (loadWide (tab) == 0x5a5a);
++}
++
++void
++testSizeof (void)
++{
++  uint8_t *p = xbuf;
++  void *v = xbuf;
++  struct pair *s = (struct pair *)xbuf;
++  uint8_t (*r)[4] = (uint8_t (*)[4])xbuf;
++
++  ASSERT (sizeof (&p[1]) == sizeof (uint8_t *));
++  ASSERT (sizeof (&gp[1]) == sizeof (uint8_t *));
++  ASSERT (sizeof (&((uint8_t *)v)[1]) == sizeof (uint8_t *));
++  ASSERT (sizeof (&s[1].b) == sizeof (uint8_t *));
++  ASSERT (sizeof (&r[1][2]) == sizeof (uint8_t *));
++  ASSERT (sizeof (&xh.ptr[1]) == sizeof (uint8_t *));
++  ASSERT (sizeof (&dp[1]) == sizeof (dp));
++}

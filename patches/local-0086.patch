@@ -1,0 +1,281 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 23 Dec 2026 07:35:33 -0800
+Subject: [PATCH] [local #0086] Give a compound literal in an initializer the
+ address space of its object
+
+With --model-large and without --stack-auto, the object of a compound
+literal in a function is in xdata. sdcc reported error 47 for the
+declarations
+
+    int __xdata (*p)[2] = &(int[]){17, v};
+    int __xdata *q = &(int){v};
+    int __xdata *r = (int[]){17, v};
+
+and it compiled the assignments of these expressions in statements. It
+accepted the declaration of a __data pointer with &(int){v} as its
+initializer, and such a pointer cannot hold the object's address.
+sizeof (&(int){v}) was 1 in an initializer and 2 in a statement. The
+address of an element or a member of a literal had the fault, and so
+did a __pdata pointer with --model-medium. With --model-small, a __data
+pointer with an array literal as its initializer got error 47.
+
+gatherAutoInit() decorates a declaration's initializer before
+prepareInitTemporaries() allocates the objects of the compound literals
+in it, and lowerCompoundLiteral() does this for the initializer list of
+a literal. The type of such a literal in the syntax tree did not have a
+segment. For an operand without a segment, the '&' case of
+decorateType() makes a near pointer, and aggregateToPointer() makes the
+port's unqualified pointer, which is a generic pointer for mcs51.
+
+decorateType() now gives the type of an automatic literal without a
+segment the segment that allocLocal() chooses for automatic objects.
+The new function defaultAutoLocalOClass() in SDCCmem.c returns it, and
+allocLocal() calls it. The function and its calls in allocLocal() are
+from the patch in comment 14 of bug #4349, which sets the pointer kind
+in the '&' case for an operand that is the literal.
+
+The type stays without a segment for a literal with static, and where
+the parser decorates the literal, as in the operand of typeof.
+
+Adds tests/compound-literal-address-space.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCast.c                                 |  11 ++
+ src/SDCCmem.c                                 |  19 ++-
+ src/SDCCmem.h                                 |   1 +
+ .../tests/compound-literal-address-space.c    | 135 ++++++++++++++++++
+ 4 files changed, 162 insertions(+), 4 deletions(-)
+ create mode 100644 support/regression/tests/compound-literal-address-space.c
+
+diff --git a/src/SDCCast.c b/src/SDCCast.c
+index 814491779..38c96bc5b 100644
+--- a/src/SDCCast.c
++++ b/src/SDCCast.c
+@@ -4728,6 +4728,17 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+               /* copy the type from the value into the ast */
+               COPYTYPE (TTYPE (tree), TETYPE (tree), tree->opval.val->type);
+ 
++              /* A declaration's initializer is decorated before the objects of
++                 the compound literals in it are allocated. The pointer kind of
++                 a literal's address, of the address of an element or a member,
++                 and of an array literal as a pointer comes from the object's
++                 segment. The parser decorates the operand of typeof before
++                 currFunc and reentrant are set. */
++              if (AST_SYMBOL (tree)->iscomplit && currFunc && IS_AUTO (AST_SYMBOL (tree)) &&
++                  !SPEC_OCLS (TETYPE (tree)) &&
++                  (SPEC_SCLS (TETYPE (tree)) == S_FIXED || SPEC_SCLS (TETYPE (tree)) == S_AUTO))
++                SPEC_OCLS (TETYPE (tree)) = defaultAutoLocalOClass ();
++
+               /* and mark the symbol as referenced */
+               tree->opval.val->sym->isref = 1;
+             }
+diff --git a/src/SDCCmem.c b/src/SDCCmem.c
+index abcd9a4fd..321cff2aa 100644
+--- a/src/SDCCmem.c
++++ b/src/SDCCmem.c
+@@ -893,6 +893,18 @@ deallocParms (value *val)
+   return;
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* defaultAutoLocalOClass - select the default space for an         */
++/* automatic object without allocating it.                         */
++/*-----------------------------------------------------------------*/
++memmap *
++defaultAutoLocalOClass (void)
++{
++  if (options.stackAuto || reentrant)
++    return options.useXstack ? xstack : istack;
++  return port->mem.default_local_map;
++}
++
+ /*-----------------------------------------------------------------*/
+ /* allocLocal - allocate local variables                           */
+ /*-----------------------------------------------------------------*/
+@@ -940,16 +952,15 @@ allocLocal (symbol *sym)
+   if (options.stackAuto || reentrant)
+     {
+       sym->onStack = 1;
++      SPEC_OCLS (sym->etype) = defaultAutoLocalOClass ();
+       if (options.useXstack)
+         {
+           /* PENDING: stack direction for xstack */
+-          SPEC_OCLS (sym->etype) = xstack;
+           SPEC_STAK (sym->etype) = sym->stack = (xstackPtr + 1);
+           xstackPtr += getSize (sym->type);
+         }
+       else
+         {
+-          SPEC_OCLS (sym->etype) = istack;
+           if (port->stack.direction > 0)
+             {
+               SPEC_STAK (sym->etype) = sym->stack = (stackPtr + 1);
+@@ -1003,11 +1014,11 @@ allocLocal (symbol *sym)
+     !(FUNC_ISINLINE (sym->localof->type) && !IS_EXTERN (getSpec (sym->localof->type)) && !IS_STATIC (getSpec (sym->localof->type))))
+     {
+       SPEC_OCLS (sym->etype) =
+-        (options.noOverlay ? port->mem.default_local_map : overlay);
++        (options.noOverlay ? defaultAutoLocalOClass () : overlay);
+     }
+   else
+     {
+-      SPEC_OCLS (sym->etype) = port->mem.default_local_map;
++      SPEC_OCLS (sym->etype) = defaultAutoLocalOClass ();
+     }
+   allocIntoSeg (sym);
+ }
+diff --git a/src/SDCCmem.h b/src/SDCCmem.h
+index f2fdcb8dc..dc11f57d6 100644
+--- a/src/SDCCmem.h
++++ b/src/SDCCmem.h
+@@ -117,6 +117,7 @@ void initMem (void);
+ bool defaultOClass (struct symbol *);
+ bool clearedAtStartup (struct symbol *);
+ void allocGlobal (struct symbol *);
++memmap *defaultAutoLocalOClass (void);
+ void allocLocal (struct symbol *);
+ void allocParms (struct value *, struct sym_link *ftype);
+ void deallocParms (struct value *);
+diff --git a/support/regression/tests/compound-literal-address-space.c b/support/regression/tests/compound-literal-address-space.c
+new file mode 100644
+index 000000000..67cff3d74
+--- /dev/null
++++ b/support/regression/tests/compound-literal-address-space.c
+@@ -0,0 +1,135 @@
++/* compound-literal-address-space.c
++   The address space of a compound literal in the initializer of a
++   declaration. For mcs51 without --stack-auto, the literal's object is in
++   the memory of the model. A pointer with the keyword of that memory takes
++   the address of the literal, the address of an element or a member, and an
++   array literal. sizeof gives the same size for such an address in an
++   initializer and in a statement.
++ */
++
++#include <testfwk.h>
++
++/* the memory of the automatic objects of a function */
++#if defined (__SDCC_mcs51) && !defined (__SDCC_STACK_AUTO)
++# if defined (__SDCC_MODEL_LARGE) || defined (__SDCC_MODEL_HUGE)
++#  define AUTO_MEM __xdata
++# elif defined (__SDCC_MODEL_MEDIUM)
++#  define AUTO_MEM __pdata
++# else
++#  define AUTO_MEM __data
++# endif
++#else
++# define AUTO_MEM
++#endif
++
++struct pair
++{
++  unsigned char a;
++  unsigned char b;
++};
++
++struct holder
++{
++  unsigned char AUTO_MEM *q;
++};
++
++static unsigned char value = 5;
++
++static unsigned char
++deref (unsigned char AUTO_MEM *p)
++{
++  return *p;
++}
++
++void
++testAddress (void)
++{
++  unsigned char AUTO_MEM (*pa)[2] = &(unsigned char []) {17, value};
++  unsigned char AUTO_MEM *ps = &(unsigned char) {value};
++  struct pair AUTO_MEM *pp = &(struct pair) {17, value};
++
++  ASSERT ((*pa)[0] == 17 && (*pa)[1] == 5);
++  ASSERT (*ps == 5);
++  ASSERT (pp->a == 17 && pp->b == 5);
++}
++
++void
++testSubobject (void)
++{
++  unsigned char AUTO_MEM *pe = &(unsigned char []) {17, value}[1];
++  unsigned char AUTO_MEM *pm = &(struct pair) {17, value}.b;
++  unsigned char AUTO_MEM (*pr)[2] = &(unsigned char [2][2]) {{1, 2}, {17, value}}[1];
++
++  ASSERT (*pe == 5);
++  ASSERT (*pm == 5);
++  ASSERT ((*pr)[0] == 17 && (*pr)[1] == 5);
++}
++
++void
++testArray (void)
++{
++  unsigned char AUTO_MEM *p = (unsigned char []) {17, value};
++  unsigned char AUTO_MEM *q = (unsigned char []) {17, value} + 1;
++
++  ASSERT (p[0] == 17 && p[1] == 5);
++  ASSERT (*q == 5);
++}
++
++void
++testPlaces (void)
++{
++  struct holder h = {&(unsigned char) {value}};
++  struct holder *ph = &(struct holder) {&(unsigned char) {value}};
++  unsigned char AUTO_MEM *ap[1] = {&(unsigned char) {value}};
++  unsigned char AUTO_MEM *pc = value ? &(unsigned char) {value} : &(unsigned char) {17};
++  unsigned char r = deref (&(unsigned char) {value});
++  unsigned char n = 0;
++
++  ASSERT (*h.q == 5);
++  ASSERT (*ph->q == 5);
++  ASSERT (*ap[0] == 5);
++  ASSERT (*pc == 5);
++  ASSERT (r == 5);
++
++  for (unsigned char AUTO_MEM *p = &(unsigned char) {value}; n < 1; n++)
++    ASSERT (*p == 5);
++  ASSERT (n == 1);
++
++  /* the initializer list of a literal in a statement */
++  ph = &(struct holder) {&(unsigned char) {value}};
++  ASSERT (*ph->q == 5);
++}
++
++static inline unsigned char
++inlineDeclaration (void)
++{
++  unsigned char AUTO_MEM *p = &(unsigned char) {value};
++
++  return *p;
++}
++
++/* The initializer calls an inline function with such a declaration */
++void
++testInline (void)
++{
++  unsigned char d = inlineDeclaration ();
++
++  ASSERT (d == 5);
++}
++
++void
++testSizeof (void)
++{
++  unsigned char a = sizeof (&(unsigned char []) {17, value});
++  unsigned char e = sizeof (&(unsigned char []) {17, value}[1]);
++  unsigned char m = sizeof (&(struct pair) {17, value}.b);
++  unsigned char s;
++
++  s = sizeof (&(unsigned char []) {17, value});
++  ASSERT (a == s);
++  ASSERT (e == s);
++  ASSERT (m == s);
++#if defined (__SDCC_mcs51) && !defined (__SDCC_STACK_AUTO)
++  ASSERT (s == sizeof (unsigned char AUTO_MEM *));
++#endif
++}

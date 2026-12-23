@@ -1,0 +1,452 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 23 Dec 2026 08:09:53 -0800
+Subject: [PATCH] [local #0101] Give the address of an automatic object its
+ address space in typeof and auto
+
+With --model-large and without --stack-auto, the automatic objects of a
+function are in xdata. sdcc reported error 47 for the declarations
+
+    int x;
+    auto p = &x;
+    typeof (&x) q = &x;
+
+and, since the commit for local #0086, for these declarations with
+&(int){v} in place of &x. Before that commit it compiled the two with a
+compound literal, and p and q were __data pointers of 1 byte, which
+cannot hold the object's address. The address of an element or a member
+had the fault, and so did --model-medium and a function with
+--stack-auto and --xstack. sizeof (&x) as an array size was 1.
+
+The parser decorates the operand of typeof and the initializer of a
+declaration with auto when it reads the declaration. allocLocal() gives
+the function's objects their segments later, in createFunction(). For
+an operand without a segment, the '&' case of decorateType() makes a
+near pointer.
+
+While the parser reads a function's body, the '&' case now takes the
+pointer kind from the segment that defaultAutoLocalOClass() returns,
+for an automatic object that is not a parameter and for an element or
+a member of one. The parser keeps the function in the new variable
+funcInParse for that time. defaultAutoLocalOClass() reads from it
+whether the function is reentrant, because createFunction() sets
+reentrant after the parser has read the body. The object's type stays
+without a segment until allocLocal() sets it.
+
+Each caller of an inline function allocates the function's objects,
+and a reentrant caller has them on the stack. Where a pointer to the
+stack and a pointer to the model's default space are of different
+kinds, defaultAutoLocalOClass() returns NULL for an inline function in
+the parser, and the '&' case makes the port's unqualified pointer,
+which is a generic pointer for mcs51. A function with __reentrant can
+then call an inline function that has one of these declarations, and
+so can a function without it.
+
+The types are as before for a parameter, for an object with static,
+for an object with an explicit address space, and for an array as a
+pointer.
+
+Adds tests/typeof-automatic-address.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCC.y                                    |   5 +
+ src/SDCCast.c                                 |  34 ++-
+ src/SDCCglobl.h                               |   1 +
+ src/SDCCmem.c                                 |  13 +-
+ .../tests/typeof-automatic-address.c          | 241 ++++++++++++++++++
+ 5 files changed, 289 insertions(+), 5 deletions(-)
+ create mode 100644 support/regression/tests/typeof-automatic-address.c
+
+diff --git a/src/SDCC.y b/src/SDCC.y
+index c93bcbcb6..dc78aeab8 100644
+--- a/src/SDCC.y
++++ b/src/SDCC.y
+@@ -53,6 +53,7 @@ int blockNo   = 0;      /* sequential block number  */
+ int currBlockno=0;
+ int inCriticalFunction = 0;
+ int inCriticalBlock = 0;
++symbol *funcInParse = NULL; /* function whose body is in parse */
+ int seqPointNo= 1;      /* sequence point number */
+ int ignoreTypedefType=0;
+ extern int yylex();
+@@ -2735,6 +2736,7 @@ function_definition
+                 {
+                     if (FUNC_ISCRITICAL ($1->type))
+                         inCriticalFunction = 1;
++                    funcInParse = $1;
+                     strncpyz (function_name, $1->name, sizeof (function_name) - 3);
+                     memset (function_name + sizeof (function_name) - 4, 0x00, 4);
+                 }
+@@ -2746,6 +2748,7 @@ function_definition
+             // discard auxiliary node and keep compound_statement as function_body
+             $3 = $3->right;
+ 
++            funcInParse = NULL;
+             $$ = createFunction($1, $3);
+             if ($1 && FUNC_ISCRITICAL ($1->type))
+                 inCriticalFunction = 0;
+@@ -2762,6 +2765,7 @@ function_definition
+                         werror (W__SDCC_EXTERNAL_STARTUP_DEF);
+                     if (FUNC_ISCRITICAL ($2->type))
+                         inCriticalFunction = 1;
++                    funcInParse = $2;
+                     // warn for loss of calling convention for inlined functions.
+                     if (FUNC_ISINLINE ($2->type) &&
+                         ( FUNC_ISZ88DK_CALLEE ($2->type) || FUNC_ISZ88DK_FASTCALL ($2->type) ||
+@@ -2779,6 +2783,7 @@ function_definition
+             // discard auxiliary node and keep compound_statement as function_body
+             $4 = $4->right;
+ 
++            funcInParse = NULL;
+             $$ = createFunction($2, $4);
+             if ($2 && FUNC_ISCRITICAL ($2->type))
+                 inCriticalFunction = 0;
+diff --git a/src/SDCCast.c b/src/SDCCast.c
+index 38c96bc5b..77b662231 100644
+--- a/src/SDCCast.c
++++ b/src/SDCCast.c
+@@ -4648,6 +4648,23 @@ checkCompLitInit (ast *tree, bool init)
+   checkCompLitInit (tree->right, init);
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* isAutoObjectInParse - true if tree is an automatic object of    */
++/*   the function in parse, or an element or a member of one       */
++/*-----------------------------------------------------------------*/
++static bool
++isAutoObjectInParse (ast *tree)
++{
++  while (IS_AST_OP (tree))
++    if (tree->opval.op == COMPLIT_EVAL)
++      tree = tree->right;
++    else if (tree->opval.op == '.' || (tree->opval.op == '[' && IS_ARRAY (LTYPE (tree))))
++      tree = tree->left;
++    else
++      return false;
++  return funcInParse && IS_AST_SYM_VALUE (tree) && IS_AUTO (AST_SYMBOL (tree)) && !AST_SYMBOL (tree)->_isparm;
++}
++
+ /*--------------------------------------------------------------------*/
+ /* decorateType - compute type for this tree, also does type checking.*/
+ /* This is done bottom up, since type has to flow upwards.            */
+@@ -5218,6 +5235,19 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+         }
+       else
+         {
++          memmap *oclass = SPEC_OCLS (LETYPE (tree));
++          bool inParse = isAutoObjectInParse (tree->left) &&
++            (SPEC_SCLS (LETYPE (tree)) == S_FIXED || SPEC_SCLS (LETYPE (tree)) == S_AUTO);
++
++          /* The parser decorates the operand of typeof and the initializer of
++             a declaration with auto before allocLocal() gives the function's
++             objects their segments. A segment that an automatic object has
++             there came with a type from typeof. Without one segment for all
++             callers of an inline function, the pointer is the port's
++             unqualified pointer. */
++          if (inParse)
++            oclass = defaultAutoLocalOClass ();
++
+           DCL_TYPE_IMPLICITINTRINSIC (p) = SPEC_SCLS_IMPLICITINTRINSIC (LETYPE (tree));
+           if (SPEC_SCLS (LETYPE (tree)) == S_CODE)
+             DCL_TYPE (p) = CPOINTER;
+@@ -5229,9 +5259,9 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+             DCL_TYPE (p) = IPOINTER;
+           else if (SPEC_SCLS (LETYPE (tree)) == S_EEPROM)
+             DCL_TYPE (p) = EEPPOINTER;
+-          else if (SPEC_OCLS (LETYPE (tree)))
++          else if (oclass || inParse)
+             {
+-              DCL_TYPE (p) = PTR_TYPE (SPEC_OCLS (LETYPE (tree)));
++              DCL_TYPE (p) = PTR_TYPE (oclass);
+               DCL_TYPE_IMPLICITINTRINSIC (p) = true;
+             }
+           else
+diff --git a/src/SDCCglobl.h b/src/SDCCglobl.h
+index 17f653bb9..8bd753146 100644
+--- a/src/SDCCglobl.h
++++ b/src/SDCCglobl.h
+@@ -371,6 +371,7 @@ extern int currRegBank;         /* register bank being used  SDCCgens.c */
+ extern int RegBankUsed[4];      /* JCF: register banks used  SDCCmain.c */
+ extern int BitBankUsed;         /* MB: overlayable bit bank  SDCCmain.c */
+ extern struct symbol *currFunc; /* current function    SDCCgens.c */
++extern struct symbol *funcInParse; /* function whose body is in parse  SDCC.y */
+ extern long cNestLevel;         /* block nest level  SDCCval.c */
+ extern int blockNo;             /* maximum sequential block number */
+ extern int currBlockno;         /* sequential block number */
+diff --git a/src/SDCCmem.c b/src/SDCCmem.c
+index 321cff2aa..967776931 100644
+--- a/src/SDCCmem.c
++++ b/src/SDCCmem.c
+@@ -895,14 +895,21 @@ deallocParms (value *val)
+ 
+ /*-----------------------------------------------------------------*/
+ /* defaultAutoLocalOClass - select the default space for an         */
+-/* automatic object without allocating it.                         */
++/* automatic object without allocating it. The parser asks for the */
++/* function in parse before createFunction() sets reentrant. An    */
++/* inline function's objects are in the space of each caller. The  */
++/* result is NULL when the callers' spaces need different pointers.*/
+ /*-----------------------------------------------------------------*/
+ memmap *
+ defaultAutoLocalOClass (void)
+ {
++  memmap *stack = options.useXstack ? xstack : istack;
++
+   if (options.stackAuto || reentrant)
+-    return options.useXstack ? xstack : istack;
+-  return port->mem.default_local_map;
++    return stack;
++  if (funcInParse && FUNC_ISINLINE (funcInParse->type) && PTR_TYPE (stack) != PTR_TYPE (port->mem.default_local_map))
++    return NULL;
++  return funcInParse && IFFUNC_ISREENT (funcInParse->type) ? stack : port->mem.default_local_map;
+ }
+ 
+ /*-----------------------------------------------------------------*/
+diff --git a/support/regression/tests/typeof-automatic-address.c b/support/regression/tests/typeof-automatic-address.c
+new file mode 100644
+index 000000000..c4dd50dd9
+--- /dev/null
++++ b/support/regression/tests/typeof-automatic-address.c
+@@ -0,0 +1,241 @@
++/* typeof-automatic-address.c
++   typeof and auto (C23) with the address of an automatic object. The parser
++   gives the pointer its type before the function's objects are allocated.
++   The pointer needs the address space of the object. For mcs51 that is the
++   memory of the model, or the stack in a reentrant function.
++ */
++
++#include <testfwk.h>
++
++#ifdef __SDCC
++#pragma std_c23
++#elif __STDC_VERSION__ < 202311L
++/* GCC and clang infer a type with __auto_type before C23 */
++#define auto __auto_type
++#endif
++
++struct pair
++{
++  unsigned char a;
++  int b;
++};
++
++static int value = 5;
++static int zero = 0; /* a pointer plus zero is not a constant for the optimizer */
++static int global;
++
++static int
++get (int *q)
++{
++  return *q;
++}
++
++static void
++set (int *q, int n)
++{
++  *q = n;
++}
++
++void
++testVariable (void)
++{
++  int x = value;
++  auto p = &x;
++  typeof (&x) q = &x;
++  typeof (&x) r;
++  char size[sizeof (&x)];
++
++  r = &x;
++  p += zero;
++  q += zero;
++  r += zero;
++  ASSERT (sizeof (p) == sizeof (&x));
++  ASSERT (sizeof (q) == sizeof (&x));
++  ASSERT (sizeof (r) == sizeof (&x));
++  ASSERT (sizeof (size) == sizeof (&x));
++  ASSERT (*p == 5 && get (q) == 5);
++  set (p, 7);
++  ASSERT (x == 7 && *q == 7);
++  *q = 9;
++  ASSERT (x == 9 && get (p) == 9 && *r == 9);
++}
++
++void
++testSubobject (void)
++{
++  int a[2] = {17, value};
++  struct pair s = {17, value};
++  auto pa = a;
++  auto pe = &a[1];
++  typeof (&s.b) pm = &s.b;
++
++  pa += zero;
++  pe += zero;
++  pm += zero;
++  ASSERT (sizeof (pe) == sizeof (&a[1]));
++  ASSERT (sizeof (pm) == sizeof (&s.b));
++  ASSERT (pa[0] == 17 && *pe == 5 && get (pm) == 5);
++  pa[0] = 9;
++  set (pe, 7);
++  *pm = 8;
++  ASSERT (a[0] == 9 && a[1] == 7 && s.b == 8);
++}
++
++void
++testBlock (void)
++{
++  int x = value;
++  auto y = value;
++
++  {
++    auto p = &x;        /* an object of the outer block */
++    typeof (&y) q = &y; /* an object that auto declares */
++
++    p += zero;
++    q += zero;
++    ASSERT (sizeof (p) == sizeof (&x));
++    ASSERT (sizeof (q) == sizeof (&y));
++    set (p, 7);
++    *q = 8;
++  }
++  ASSERT (x == 7 && y == 8);
++}
++
++void
++testLiteral (void)
++{
++  auto p = &(int) {value};
++  typeof (&(int) {value}) q = &(int) {value};
++  auto pa = (int []) {17, value};
++
++  p += zero;
++  q += zero;
++  pa += zero;
++  ASSERT (sizeof (p) == sizeof (&(int) {value}));
++  ASSERT (sizeof (q) == sizeof (&(int) {value}));
++  ASSERT (*p == 5 && get (q) == 5 && pa[0] == 17 && pa[1] == 5);
++  set (p, 7);
++  *q = 8;
++  pa[1] = 9;
++  ASSERT (get (p) == 7 && get (q) == 8 && get (pa + 1) == 9);
++}
++
++/* The automatic objects of a reentrant function are on the stack. */
++static int
++reentrant (int n) __reentrant
++{
++  int x = n;
++  auto p = &x;
++  typeof (&x) q = &x;
++  auto l = &(int) {n};
++
++  p += zero;
++  q += zero;
++  l += zero;
++  if (sizeof (p) != sizeof (&x) || sizeof (q) != sizeof (&x) || sizeof (l) != sizeof (&x))
++    return -1;
++  set (p, *p + 1);
++  *q += *l;
++  return x;
++}
++
++/* A function with a variable argument list is reentrant. */
++static int
++variable (int n, ...)
++{
++  int x = n;
++  auto p = &x;
++
++  p += zero;
++  if (sizeof (p) != sizeof (&x))
++    return -1;
++  set (p, *p + 1);
++  return x;
++}
++
++/* With --xstack, a parameter is on the external stack, and the type of its
++   address in typeof and auto is still a near pointer, so sdcc reports error
++   47 for the two declarations. */
++#ifndef __SDCC_USE_XSTACK
++static int
++parameter (char c, int x)
++{
++  auto p = &x;
++  typeof (&x) q = &x;
++
++  p += zero;
++  q += zero;
++  if (sizeof (p) != sizeof (&x) || sizeof (q) != sizeof (&x))
++    return -1;
++  set (p, *p + c);
++  *q += 1;
++  return x;
++}
++#endif
++
++void
++testFunction (void)
++{
++  ASSERT (reentrant (5) == 11);
++  ASSERT (variable (5) == 6);
++#ifndef __SDCC_USE_XSTACK
++  ASSERT (parameter (1, 5) == 7);
++#endif
++}
++
++/* Each caller of an inline function allocates the function's objects. */
++static inline int
++inlined (int n)
++{
++  int x = n;
++  auto p = &x;
++  typeof (&(int) {n}) l = &(int) {n};
++
++  p += zero;
++  l += zero;
++  set (p, *p + 1);
++  *l += *p;
++  return x + get (l);
++}
++
++static int
++reentrantCaller (int n) __reentrant
++{
++  return inlined (n);
++}
++
++void
++testInline (void)
++{
++  ASSERT (inlined (5) == 17);
++  ASSERT (reentrantCaller (5) == 17);
++}
++
++/* typeof gives a type and not the place of its operand. */
++void
++testTypeof (void)
++{
++  register int r = value;
++  typeof (r) x = r;
++  typeof (global) y = value;
++  auto p = &x;
++  auto q = &y;
++#ifndef __SDCC_STACK_AUTO
++  __data typeof (x) d = value;
++  auto pd = &d;
++
++  pd += zero;
++  ASSERT (sizeof (pd) == sizeof (&d));
++  ASSERT (get (pd) == 5);
++  *pd = 6;
++  ASSERT (d == 6);
++#endif
++
++  p += zero;
++  q += zero;
++  ASSERT (sizeof (p) == sizeof (&x));
++  ASSERT (sizeof (q) == sizeof (&y));
++  set (p, 7);
++  *q = 8;
++  ASSERT (x == 7 && y == 8 && get (p) == 7 && get (q) == 8);
++}

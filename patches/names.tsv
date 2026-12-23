@@ -83,6 +83,7 @@ bugs-4332.patch	b09ac597ab998fa3989e121d185d11b29d1e4028	r17600	[bugs #4332] Com
 bugs-4332-2.patch	1b7bbf92bb413c46e95700254eeb283a5e87e84d	series	[bugs #4332] Test quotients and remainders of constants with long long, _BitInt, long, int, and char types
 bugs-4352.patch	ce801b9b3c18e920e8ea65c9112fb96494d15cb1	series	[bugs #4352] Accept &* on an array that is reached through a pointer to an _Optional type
 bugs-4356.patch	f11be5ee1555478e7417d2f111dc1184717323a5	series	[bugs #4356] Accept initializer lists that leave out the braces of a nested struct, union, or array
+bugs-4365.patch	62419278cfda28bbddbf2f0238f056e15db66f7b	series	[bugs #4365] Give &p[i] the pointer type of p for a generic, near, or pdata pointer p
 bugs-4368.patch	2315ab53d8053b277baa8deee0fbe9593837af7f	series	[bugs #4368] Evaluate the first operand of a conditional expression with equal second and third operands
 bugs-4369.patch	d49a1543d8f7afba7dd736c748942a3d74d899a6	series	[bugs #4369] Give a char or _Bool operand and a narrower _BitInt operand the common type int
 bugs-4370.patch	129ce498f3113898d9d1871a8b688c4fcab37e93	series	[bugs #4370] Give a conditional expression the known array length of either pointer operand
@@ -92,6 +93,7 @@ bugs-4373.patch	d8c88c2dc156f5dcb0f108f212085bcbfbda0dbd	series	[bugs #4373] Giv
 bugs-4382.patch	85facbb85977e0e09f6f06cb4c7935caa9708510	series	[bugs #4382] Emit a string literal once for a pointer initialized with a cast or an element of it
 bugs-4383-1.patch	4e467243ece495f301de9e5d7a0abdf3cf1307ad	series	[bugs #4383] Compare case values by their whole values
 bugs-4383-2.patch	defd4095884902fdb47cf47b25dff27555fb36b4	series	[bugs #4383] Make a jump table only when its range check is exact for the type of the condition
+bugs-4385.patch	2560308c3b3d4da23a56bf44be2b983c2057825b	series	[bugs #4385] mcs51: read a bit in memory and keep a bit in carry for &, |, and ^ with a _Bool in a byte
 feature-requests-342.patch	be02f219f6752dc7b21407bf9590c96fba6a4667	series	[feature-requests #342] mcs51: do not emit initial data or code for all-zero initializers
 feature-requests-1038.patch	25ae121f43b7c33a20b0049b2fbaf6dcf6165606	series	[feature-requests #1038] Compile a case range as one case with two bounds
 local-0001.patch	256675902bcbbe678e41f6be33e1570b469b2f67	series	[local #0001] Initialize a pointer of any type with the label of a string literal
@@ -160,7 +162,15 @@ local-0081.patch	d9db42eae3ce8294ca337fefaf3b9b3438ac6fc2	series	[local #0081] D
 local-0082.patch	05d34767c2a0833414708089a5693bc9c87727b7	series	[local #0082] Compute the logical negation of _BitInt literals from their values
 local-0083.patch	e1d3a63d0d06db3bd2736b2268d4a8c75e21b421	series	[local #0083] Allocate all static objects of an inline function that another function inlines
 local-0085.patch	9244aab5140bcc596e406d9150f524f3f2f1f359	series	[local #0085] Give a wide loop counter a 16-bit type only for an array access in the loop
+local-0086.patch	3912e0d0e5b71cea858a9dacdceacd7e1c15fa2c	series	[local #0086] Give a compound literal in an initializer the address space of its object
 local-0087.patch	9f0caf11e5f350e5fc8f69abf8c9861ede4b31ff	series	[local #0087] Give a wide loop counter a 16-bit type only when its first value is known to fit
+local-0088.patch	4425b0d6c6756d6080d4e4d1ffe9b77702ffc2d8	series	[local #0088] Promote an unsigned bit-field of int width to unsigned int in operations with a second bit-field
+local-0089.patch	e46be94dc9895c70aa88d94dc35a37c8f0e42f41	series	[local #0089] Give a wide loop counter a 16-bit type only when its bound is known to fit
+local-0090.patch	40acbb9baad3be8ba4febdfd86bf8bd1ef13cd37	series	[local #0090] Insert the cast for a use of a narrowed loop counter into the block of the use
 local-0091.patch	58339736c80b5abeae770b2b4c2284413c554a98	series	[local #0091] End the scope of the enumeration constants of a block at the end of the block
 local-0092.patch	cb849536fc5c23ba294995cda55db02755132106	series	[local #0092] Give the enumeration constants of a parameter list the scope of the function body
+local-0093.patch	268d464d8fdba60f32536830a8106ea40247864b	series	[local #0093] Emit the string literals that const objects at absolute addresses name
 local-0094.patch	da9a33a9b05bb48e5cdc39848b5707218382cd0a	series	[local #0094] Compare the condition with the first value of a case range after an unsigned case value
+local-0098.patch	957b2e3ed60e52454c6bbdd011748e3e1054a6f8	series	[local #0098] Promote the bit-field operand of unary minus and ~
+local-0099.patch	1ff910f7d43d53be9f42aad1ecfc1e3d6e80590c	series	[local #0099] Compute operations of a narrow bit-field as the promotion to int requires
+local-0101.patch	f8ea220fe055a12b49a788071ed28ed0193e55ad	series	[local #0101] Give the address of an automatic object its address space in typeof and auto

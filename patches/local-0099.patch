@@ -1,0 +1,316 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Mower <mdmower@cmphys.com>
+Date: Wed, 23 Dec 2026 08:32:07 -0800
+Subject: [PATCH] [local #0099] Compute operations of a narrow bit-field as the
+ promotion to int requires
+
+C promotes a bit-field that is narrower than int to int, as it does a
+char. computeType() gave two kinds of pairs a type with another result.
+
+    volatile struct { unsigned w15 : 15; unsigned b8 : 8; unsigned a5 : 5; signed s4 : 4; } bf = {12000, 200, 21, -3};
+    volatile unsigned char u7 = 7;
+    volatile signed char sc = -7;
+    long l = (bf.w15 % u7) - 30000;     /* 35538, and -29998 is correct */
+    bf.a5 > bf.s4                       /* 0, and 1 is correct */
+    bf.b8 > sc                          /* 0, and 1 is correct */
+    int i = bf.b8 % sc;                 /* 200, and 4 is correct */
+
+An unsigned bit-field of 9 to 15 bits and an unsigned char got the type
+unsigned int. The condition from the fix for bug #3410, which keeps
+operations on small unsigned bit-fields unsigned, also held for a result
+of int width. Such a result is a signed int now, so a division or a
+remainder of such a pair is the signed operation. The operands of a
+comparison keep the type unsigned int, because the comparison has the
+same result with both types, and the unsigned one is cheaper.
+
+A comparison, a remainder, or a condition with '^' of a bit-field and a
+char, or of two bit-fields, was computed in the narrow type of one
+operand. That type does not hold both operands when one can be below 0
+and an unsigned operand has the width of the type, so -3 was compared as
+29 and 200 as -56. computeType() now gives such a pair a signed char
+when it holds both operands, and an int otherwise. A pair whose narrow
+type holds both operands keeps that type. So do '&' and '|', whose truth
+value does not depend on the promotion.
+
+Adds regression test bitfield-promotion.c.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/SDCCsymt.c                                |  66 ++++++-
+ support/regression/tests/bitfield-promotion.c | 176 ++++++++++++++++++
+ 2 files changed, 241 insertions(+), 1 deletion(-)
+ create mode 100644 support/regression/tests/bitfield-promotion.c
+
+diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
+index 151a23506..b6acb6bfa 100644
+--- a/src/SDCCsymt.c
++++ b/src/SDCCsymt.c
+@@ -3059,6 +3059,49 @@ promotesToUnsignedInt (sym_link *type)
+   return SPEC_NOUN (type) == V_BITFIELD && SPEC_USIGN (type) && SPEC_BLEN (type) == INTSIZE * 8;
+ }
+ 
++/*------------------------------------------------------------------*/
++/* promotesToInt - test whether C promotes an operand of this type  */
++/* to int                                                           */
++/*------------------------------------------------------------------*/
++static bool
++promotesToInt (sym_link *type)
++{
++  return IS_CHAR (type) || IS_BOOLEAN (type) ||
++         (SPEC_NOUN (type) == V_BITFIELD && SPEC_BLEN (type) < INTSIZE * 8);
++}
++
++/*------------------------------------------------------------------*/
++/* exceedsSignedType - test whether one operand can be below 0 and  */
++/* an operand can be above the maximum of a signed type of the      */
++/* given width. Then that type does not hold both operands, and an  */
++/* unsigned type of that width does not hold them either.           */
++/*------------------------------------------------------------------*/
++static bool
++exceedsSignedType (sym_link *etype1, sym_link *etype2, unsigned int bits)
++{
++  sym_link *etypes[2] = {etype1, etype2};
++  bool neg = false;             /* an operand can be below 0 */
++  bool big = false;             /* an operand can be above the maximum */
++
++  for (int i = 0; i < 2; i++)
++    {
++      if (IS_LITERAL (etypes[i]))
++        {
++          double litval = floatFromVal (valFromType (etypes[i]));
++
++          neg |= litval < 0;
++          big |= litval >= (double) (1UL << (bits - 1));
++        }
++      else if (IS_BOOLEAN (etypes[i]))
++        big |= bits <= 1;
++      else if (SPEC_USIGN (etypes[i]))
++        big |= bitsForType (etypes[i]) >= bits;
++      else
++        neg = true;
++    }
++  return neg && big;
++}
++
+ /*------------------------------------------------------------------*/
+ /* computeMixedBitIntType - common type for a _BitInt and a standard */
+ /* integer operand in cases handled here; NULL for the other cases  */
+@@ -3396,6 +3439,24 @@ computeType (sym_link * type1, sym_link * type2, RESULT_TYPE resultType, int op)
+       break;
+     }
+ 
++  /* C promotes a bit-field that is narrower than int to int, as it does
++     a char. A type that is narrower than int gives the result of C only
++     when it holds the values of both operands. The truth value of '&'
++     and of '|' does not depend on the promotion. */
++  if (IS_SPEC (rType) && IS_INTEGRAL (reType) && bitsForType (reType) < INTSIZE * 8 &&
++      resultType != RESULT_TYPE_CHAR &&
++      (SPEC_NOUN (etype1) == V_BITFIELD || SPEC_NOUN (etype2) == V_BITFIELD) &&
++      promotesToInt (etype1) && promotesToInt (etype2) &&
++      op != LEFT_OP && op != RIGHT_OP && op != ROT && op != '&' && op != BITWISEAND && op != '|' &&
++      exceedsSignedType (etype1, etype2, bitsForType (reType)))
++    {
++      /* a signed char when it holds both operands */
++      SPEC_NOUN (reType) = exceedsSignedType (etype1, etype2, 8) ? V_INT : V_CHAR;
++      SPEC_SCLS (reType) = 0;
++      SPEC_USIGN (reType) = 0;
++      return rType;
++    }
++
+   /* SDCC's sign promotion:
+      - if one or both operands are unsigned, the resultant type will be unsigned
+      (except char, see below)
+@@ -3442,7 +3503,10 @@ computeType (sym_link * type1, sym_link * type2, RESULT_TYPE resultType, int op)
+                              ((SPEC_USIGN (etype1) && IS_CHAR (etype1) || IS_BOOLEAN (etype1))
+                               && (SPEC_USIGN (etype2) && IS_CHAR (etype2) || IS_BOOLEAN (etype2) || op == LEFT_OP || op == RIGHT_OP || op == ROT) && IS_CHAR (reType))) ||
+                              SPEC_USIGN (etype1) && SPEC_USIGN (etype2) && IS_BITINT (rType) ||  // unsigned _BitInt stays unsigned.
+-                             SPEC_USIGN (etype1) && SPEC_USIGN (etype2) && bitsForType (etype1) <= bitsForType (reType) && bitsForType (etype2) < bitsForType (reType)) // keep operations on small unsigned bit-fields unsigned.
++                             /* keep operations on small unsigned bit-fields unsigned. An int result is signed.
++                                A comparison has the same result with both, and the unsigned one is cheaper. */
++                             SPEC_USIGN (etype1) && SPEC_USIGN (etype2) && bitsForType (etype1) <= bitsForType (reType) && bitsForType (etype2) < bitsForType (reType) &&
++                             (bitsForType (reType) < INTSIZE * 8 || op == '<' || op == '>' || op == LE_OP || op == GE_OP || op == EQ_OP || op == NE_OP))
+     SPEC_USIGN (reType) = 1;
+   else
+     SPEC_USIGN (reType) = 0;
+diff --git a/support/regression/tests/bitfield-promotion.c b/support/regression/tests/bitfield-promotion.c
+new file mode 100644
+index 000000000..133d2d279
+--- /dev/null
++++ b/support/regression/tests/bitfield-promotion.c
+@@ -0,0 +1,176 @@
++/* bitfield-promotion.c
++   The integer promotions of a bit-field that is narrower than int in an
++   operation with a char or with a second bit-field. C promotes both
++   operands to int, so the result is an int, and an operand below 0 keeps
++   its value in an operation with an unsigned operand.
++ */
++
++#include <testfwk.h>
++
++volatile struct
++{
++  unsigned int w15 : 15;
++  unsigned int w9 : 9;
++  unsigned int b8 : 8;
++  unsigned int a5 : 5;
++  unsigned int n4 : 4;
++  unsigned int a : 3;
++  signed int s4 : 4;
++  signed int s8 : 8;
++  signed int s9 : 9;
++} bf = {12000, 300, 200, 21, 15, 5, -3, -56, -200};
++
++volatile unsigned char u = 200;
++volatile unsigned char u7 = 7;
++volatile signed char sc = -7;
++volatile signed char sc56 = -56;
++volatile unsigned char c1 = 1;
++
++/* An unsigned bit-field of 9 to 15 bits and an unsigned char */
++void
++testUnsignedChar (void)
++{
++  long l;
++
++  ASSERT ((bf.w15 % u7) - 30000 < 0);
++  ASSERT ((bf.w15 / u7) - 30000 < 0);
++  ASSERT ((bf.w15 | u7) - 30000 < 0);
++  ASSERT ((bf.w15 ^ u7) - 30000 < 0);
++  ASSERT ((bf.w15 & u7) - 30000 < 0);
++  ASSERT ((c1 ? bf.w15 : u7) - 30000 < 0);
++  ASSERT ((bf.w9 * u7) - 30000 < 0);
++  ASSERT (-(bf.w15 % u7) < 0);
++
++  ASSERT ((u7 % bf.w15) - 30000 < 0);
++  ASSERT ((u7 / bf.w15) - 30000 < 0);
++  ASSERT ((u7 | bf.w15) - 30000 < 0);
++  ASSERT ((u7 & bf.w15) - 30000 < 0);
++  ASSERT ((c1 ? u7 : bf.w15) - 30000 < 0);
++
++  l = (bf.w15 % u7) - 30000;
++  ASSERT (l == -29998L);
++  l = (bf.w15 / u7) - 30000;
++  ASSERT (l == -28286L);
++  l = (bf.w9 ^ u7) - 30000;
++  ASSERT (l == -29701L);
++  ASSERT (((bf.w15 & u7) - 1) / 2 == 0);
++
++  /* the values */
++  ASSERT (bf.w15 % u7 == 2);
++  ASSERT (bf.w15 / u7 == 1714);
++  ASSERT ((bf.w15 | u7) == 12007);
++  ASSERT (bf.w9 * u7 == 2100);
++  ASSERT (bf.w15 > u);
++  ASSERT (u < bf.w9);
++}
++
++/* A comparison of an unsigned operand with a signed operand that is
++   below 0 */
++void
++testCompare (void)
++{
++  /* two bit-fields */
++  ASSERT (bf.a5 > bf.s4);
++  ASSERT (bf.s4 < bf.a5);
++  ASSERT (bf.n4 > bf.s4);
++  ASSERT (!(bf.n4 <= bf.s4));
++  ASSERT (bf.b8 > bf.s4);
++  ASSERT (bf.b8 > bf.s8);
++  ASSERT (bf.s8 < bf.b8);
++  ASSERT (bf.w15 > bf.s4);
++  ASSERT (bf.s4 < bf.w15);
++  ASSERT (bf.w15 > bf.s9);
++  ASSERT (bf.w9 > bf.s9);
++  ASSERT (bf.s9 <= bf.w9);
++
++  /* a bit-field and a char */
++  ASSERT (bf.b8 > sc);
++  ASSERT (sc < bf.b8);
++  ASSERT (bf.s4 < u);
++  ASSERT (u > bf.s4);
++  ASSERT (bf.s8 < u);
++  ASSERT (u >= bf.s8);
++
++  /* 200 and -56 have the same low 8 bits */
++  ASSERT (bf.b8 != bf.s8);
++  ASSERT (!(bf.b8 == bf.s8));
++  ASSERT (bf.s8 != u);
++  ASSERT (!(bf.b8 == sc56));
++
++  /* a constant */
++  ASSERT (bf.b8 > -1);
++  ASSERT (!(bf.b8 == -56));
++
++  /* the type of the signed operand holds the unsigned operand */
++  ASSERT (bf.a > bf.s4);
++  ASSERT (bf.s9 < bf.a);
++  ASSERT (bf.b8 > bf.s9);
++  ASSERT (bf.a > sc);
++  ASSERT (bf.s4 < 3);
++}
++
++/* The remainder */
++void
++testRemainder (void)
++{
++  int i;
++
++  i = bf.b8 % sc;
++  ASSERT (i == 4);
++  i = sc % bf.b8;
++  ASSERT (i == -7);
++  i = u % bf.s4;
++  ASSERT (i == 2);
++  i = bf.s8 % u;
++  ASSERT (i == -56);
++  i = bf.b8 % -7;
++  ASSERT (i == 4);
++
++  ASSERT (bf.b8 % sc == 4);
++  ASSERT (sc % bf.b8 < 0);
++  ASSERT ((bf.b8 % sc) - 10 == -6);
++}
++
++/* The result as a condition */
++void
++testCondition (void)
++{
++  unsigned char c;
++
++  /* 200 ^ -56 is not 0 for an int */
++  c = 0;
++  if (bf.b8 ^ bf.s8)
++    c = 1;
++  ASSERT (c == 1);
++  c = (bf.b8 ^ sc56) ? 1 : 0;
++  ASSERT (c == 1);
++
++  bf.b8 = 203;
++  c = 1;
++  if (bf.b8 % sc)
++    c = 0;
++  ASSERT (c == 1);
++  bf.b8 = 200;
++
++  /* the truth value of '&' and '|' */
++  ASSERT (bf.b8 & sc);
++  ASSERT (bf.s4 | u);
++  ASSERT (!(bf.a & bf.s8));
++}
++
++void
++testTypes (void)
++{
++#if defined (__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
++  ASSERT (_Generic (bf.w15 % u7, int: 1, default: 0));
++  ASSERT (_Generic (bf.w15 / u7, int: 1, default: 0));
++  ASSERT (_Generic (bf.w15 | u7, int: 1, default: 0));
++  ASSERT (_Generic (bf.w15 ^ u7, int: 1, default: 0));
++  ASSERT (_Generic (bf.w15 & u7, int: 1, default: 0));
++  ASSERT (_Generic (bf.w9 * u7, int: 1, default: 0));
++  ASSERT (_Generic (c1 ? bf.w15 : u7, int: 1, default: 0));
++  ASSERT (_Generic (u7 % bf.w15, int: 1, default: 0));
++  ASSERT (_Generic (bf.b8 % sc, int: 1, default: 0));
++  ASSERT (_Generic (bf.s4 % u, int: 1, default: 0));
++#endif
++}
