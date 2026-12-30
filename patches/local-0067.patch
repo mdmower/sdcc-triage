@@ -1,65 +1,85 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Mon, 21 Dec 2026 21:36:37 -0800
-Subject: [PATCH] [local #0067] Read identifiers after a typeof specifier as
- declarator names
+Subject: [PATCH] [local #0067] Fix typedef-name lexing after typeof and K&R
+ declarations
 
-The lexer returns TYPE_NAME for an identifier that names a visible
-typedef unless ignoreTypedefType is set. The actions for the other type
-specifiers set the flag, so the identifier after them is a declarator
-name. The lexer clears the flag at the '(' of typeof and typeof_unqual,
-and the action for typeof_specifier did not set it again. mergeSpec()
-then reported error 141 (two or more data types in declaration) for
+check_type() in src/SDCC.lex returns TYPE_NAME for an identifier that
+matches a visible typedef unless ignoreTypedefType is set, in which case
+every identifier is returned as IDENTIFIER. Grammar actions in
+src/SDCC.y set ignoreTypedefType after a type specifier so the
+declarator name is not lexed as a type, while other actions and the
+lexer's handling of '(' and '{' clear the flag where a type name can
+appear again.
+
+The lexer clears ignoreTypedefType at the '(' after typeof or
+typeof_unqual, and the typeof_specifier action in
+type_specifier_without_struct_or_union leaves the flag clear. If the
+identifier after ')' matches a visible typedef, the lexer returns
+TYPE_NAME and the declaration receives two type specifiers. mergeSpec()
+in src/SDCCsymt.c then reports error 141 ("two or more data types in
+declaration") for repeated typedefs of the same type allowed since C11,
+such as
 
     typedef int T;
     typedef typeof (int) T;
 
-which C11 allows, and for the declaration of an object, a parameter, or
-a member whose type is a typeof specifier and whose name is that of a
-visible typedef. mergeDeclSpec() reported a syntax error for
+and for block-scope objects, parameters, or struct members declared with
+a typeof specifier and the name of a visible typedef. When both the
+typeof specifier and the visible typedef have a function, pointer, or
+array type, mergeDeclSpec() reports a syntax error instead, as in
 
     typedef int F (void);
     typedef typeof (int (void)) F;
 
-The action for typeof_specifier in
-type_specifier_without_struct_or_union now sets ignoreTypedefType. The
-parser runs it before the lexer reads the token after the ')'.
+A related bug affects K&R-style function definitions: kr_declaration
+does not clear ignoreTypedefType at the end of a parameter declaration,
+and kr_declaration_list clears the flag only after a typedef. After "int
+a;", ignoreTypedefType remains set, so a subsequent parameter
+declaration that starts with a typedef name fails with a syntax error:
 
-The action of kr_declaration now clears the flag. The actions of
-kr_declaration_list cleared it only after a typedef, so in a K&R-style
-function definition a parameter declaration that begins with a typedef
-name got a syntax error when it follows another parameter declaration,
-as `T b;` does in
-
+    typedef int T;
     int f (a, b) int a; T b; { return a + b; }
 
-The form `__typeof (int) a; T b;` was accepted, because the flag was
-clear after the ')'. It stays accepted because kr_declaration clears
-the flag.
+Without clearing ignoreTypedefType in kr_declaration, setting the flag
+in typeof_specifier would also break "__typeof (int) a; T b;", which
+currently compiles only because the flag stays clear after ')'.
 
-Two diagnostics change. For a second typedef that gives the name a
-different type, the compiler reports error 0 (Duplicate symbol) and
-error 51 where it reported error 141. For `typeof (int) T x;` in the
-scope of a typedef named T, it reports a syntax error where it reported
-error 141.
+Set ignoreTypedefType to 1 in the typeof_specifier action of
+type_specifier_without_struct_or_union in src/SDCC.y. Because the parser
+reduces typeof_specifier without a lookahead token, that action runs
+before the lexer scans the identifier after ')'. Clear ignoreTypedefType
+to 0 in kr_declaration in src/SDCC.y so subsequent K&R parameter
+declarations can start with a typedef name.
 
-Adds support/regression/tests/typeof-typedef-name.c and
-support/valdiag/tests/typeof-typedef-name.c.
+Several invalid declarations remain errors with different diagnostics:
+redeclaring a typedef with a different type reports error 0 (Duplicate
+symbol) and error 51 instead of error 141, or error 91 and error 51
+instead of a syntax error for a function type; redeclaring a typedef
+with __typeof under --std-sdcc99 reports error 51 instead of error 141;
+and "typeof (int) T x;" with a typedef T in scope reports a syntax error
+instead of error 141.
+
+Add regression tests in support/regression/tests/typeof-typedef-name.c
+for repeated typedefs and declarations of objects, parameters, and
+struct members that reuse typedef names, and add diagnostic tests in
+support/valdiag/tests/typeof-typedef-name.c for valid and invalid typeof
+declarations and K&R parameter declarations.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCC.y                                    |   2 +
- .../regression/tests/typeof-typedef-name.c    | 116 ++++++++++++++++++
- support/valdiag/tests/typeof-typedef-name.c   |  62 ++++++++++
- 3 files changed, 180 insertions(+)
+ .../regression/tests/typeof-typedef-name.c    | 114 ++++++++++++++++++
+ support/valdiag/tests/typeof-typedef-name.c   |  60 +++++++++
+ 3 files changed, 176 insertions(+)
  create mode 100644 support/regression/tests/typeof-typedef-name.c
  create mode 100644 support/valdiag/tests/typeof-typedef-name.c
 
 diff --git a/src/SDCC.y b/src/SDCC.y
-index d465219c8..888b6b076 100644
+index a0c53fc5e..0694040fa 100644
 --- a/src/SDCC.y
 +++ b/src/SDCC.y
-@@ -807,6 +807,7 @@ type_specifier_without_struct_or_union
+@@ -806,6 +806,7 @@ type_specifier_without_struct_or_union
     | typeof_specifier
       {
         $$ = $1;
@@ -67,7 +87,7 @@ index d465219c8..888b6b076 100644
       }          
     | FIXED16X16 {
                    $$=newLink(SPECIFIER);
-@@ -3291,6 +3292,7 @@ kr_declaration
+@@ -3287,6 +3288,7 @@ kr_declaration
           /* add the specifier list to the id */
           symbol *sym1 = prepareDeclarationSymbol (NULL, $1, $2);
           uselessDecl = true;
@@ -77,16 +97,15 @@ index d465219c8..888b6b076 100644
     ;
 diff --git a/support/regression/tests/typeof-typedef-name.c b/support/regression/tests/typeof-typedef-name.c
 new file mode 100644
-index 000000000..622159a57
+index 000000000..30dafe636
 --- /dev/null
 +++ b/support/regression/tests/typeof-typedef-name.c
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,114 @@
 +/* typeof-typedef-name.c
-+   The identifier after a typeof or typeof_unqual specifier is the name that
-+   the declaration declares, also when a typedef of that name is visible.
-+   C11 allows a typedef that repeats an earlier typedef when it denotes the
-+   same type, and an object, a parameter, or a member can have the name of a
-+   typedef of an enclosing scope.
++   Test that an identifier after a typeof or typeof_unqual specifier is
++   parsed as the declared name even when a typedef with that name is in
++   scope, covering repeated typedefs as well as objects, parameters, and
++   struct members that reuse typedef names.
 + */
 +
 +#include <testfwk.h>
@@ -119,7 +138,7 @@ index 000000000..622159a57
 +typedef typeof (int (void)) F;
 +typedef typeof_unqual (int (void)) F;
 +
-+/* Members with the names of typedefs, followed by members of those types. */
++/* Reuse typedef names as member names, then use those typedefs as types. */
 +struct s
 +{
 +  typeof (unsigned char) T;
@@ -143,8 +162,7 @@ index 000000000..622159a57
 +  return 7;
 +}
 +
-+/* Parameters with the names of typedefs, followed by a parameter whose type
-+   is a typedef name. */
++/* Name the first two parameters after typedefs, then use typedef C. */
 +static int
 +parameter (typeof (ga[0]) T, typeof (int) P, C x)
 +{
@@ -199,16 +217,15 @@ index 000000000..622159a57
 +}
 diff --git a/support/valdiag/tests/typeof-typedef-name.c b/support/valdiag/tests/typeof-typedef-name.c
 new file mode 100644
-index 000000000..27c0cc7f0
+index 000000000..180b80105
 --- /dev/null
 +++ b/support/valdiag/tests/typeof-typedef-name.c
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,60 @@
 +/* typeof-typedef-name.c
 +
-+   The identifier after a typeof or typeof_unqual specifier is the name that
-+   the declaration declares, also when a typedef of that name is visible.
-+   C11 allows a typedef that repeats an earlier typedef when it denotes the
-+   same type.
++   Check diagnostics for typedef names following typeof or typeof_unqual
++   specifiers, and for typedef names starting a subsequent K&R parameter
++   declaration.
 + */
 +
 +#ifdef TEST1
@@ -243,13 +260,13 @@ index 000000000..27c0cc7f0
 +typedef typeof (int (int)) F;	/* ERROR */
 +#endif
 +
-+/* Standards before C11 do not allow a second typedef of a name. */
++/* Redeclaring a typedef is not allowed before C11. */
 +#ifdef TEST3_C99
 +typedef int T;			/* IGNORE */
 +typedef __typeof (int) T;	/* ERROR(SDCC) */ /* IGNORE(GCC) */
 +#endif
 +
-+/* A typedef name after the specifier is a second type specifier. */
++/* A declaration cannot specify both typeof and a typedef name as types. */
 +#ifdef TEST4
 +#ifdef __SDCC
 +_Pragma("std_c23")
@@ -258,8 +275,7 @@ index 000000000..27c0cc7f0
 +typeof (int) T x;		/* ERROR */
 +#endif
 +
-+/* In a K&R-style function definition, a parameter declaration that follows
-+   another one can begin with a typedef name. */
++/* A subsequent K&R parameter declaration may start with a typedef name. */
 +#ifdef TEST5_C99
 +typedef int T;
 +int f (a, b) int a; T b; { return a + b; }

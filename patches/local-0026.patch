@@ -1,56 +1,82 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 25 Nov 2026 14:39:41 -0800
-Subject: [PATCH] [local #0026] Accept a typedef name as an enum tag and as a
- declarator name after the tag
+Subject: [PATCH] [local #0026] Allow typedef names as enum tags and following
+ declarators
 
-Tags and typedef names are in different name spaces, so
+In C, tags and typedef names occupy separate name spaces. In SDCC,
+check_type() in src/SDCC.lex returns TYPE_NAME for any identifier
+matching an in-scope typedef unless ignoreTypedefType is set. Unlike
+struct_or_union in src/SDCC.y, the rules for enum_specifier and
+simple_typed_enum_decl begin directly with the ENUM token and never set
+ignoreTypedefType. Two failures follow.
+
+First, when an enum tag shares a name with an in-scope typedef, the
+lexer returns TYPE_NAME after ENUM, and the parser rejects the tag with
+a syntax error:
 
     typedef enum foo { A, B } foo;
     enum foo g;
 
-is valid C. The lexer returned TYPE_NAME for the foo of `enum foo g;`,
-which the rules of enum_specifier do not accept after ENUM, and the
-parser reported a syntax error. The lexer also returned TYPE_NAME for an
-identifier after the tag when a typedef of that name was visible, and
-mergeSpec() reported error 141 (two or more data types in declaration)
-for
+Second, when an identifier after an enum tag matches an in-scope
+typedef, the lexer returns TYPE_NAME as a second type specifier, and
+mergeSpec() in src/SDCCsymt.c emits error 141 ("two or more data types
+in declaration"). As a result, SDCC rejects valid C11 repeated typedefs,
 
     typedef enum e { A, B } e_t;
     typedef enum e e_t;
 
-which C11 allows, and for `enum e t;` in the scope of a typedef named t.
+as well as declarations, struct members, and local typedefs that shadow
+a typedef name, such as "enum e t;" when t is a typedef in scope.
 
-The rules of enum_specifier and simple_typed_enum_decl now begin with
-the nonterminal enum_keyword. Its action sets ignoreTypedefType, as the
-action of struct_or_union does for struct and union, and the parser
-runs it before the lexer reads the token after enum. The lexer clears
-the flag at the '{' of an enumerator list. A mid-rule action of
-enum_type_specifier clears it after the ':', because the specifiers of
-the underlying type can be typedef names. The rule `enum_keyword
-identifier` has the precedence of ENUM through %prec, so bison resolves
-its conflicts with '{' and ':' as it did for `ENUM identifier`.
+Introduce an enum_keyword nonterminal in src/SDCC.y for ENUM whose
+action sets ignoreTypedefType to 1, and replace ENUM with enum_keyword
+in all rules of enum_specifier and simple_typed_enum_decl. Because bison
+performs a default reduction after ENUM, the action runs right before
+the lexer scans the token following enum. Setting ignoreTypedefType in
+the grammar rather than in the lexer prevents an intervening reduction
+from clearing ignoreTypedefType when the parser reads enum as lookahead,
+such as before completing an if statement without an else. Clear
+ignoreTypedefType in a mid-rule action after ':' in enum_type_specifier
+so C23 underlying type specifiers can use typedef names; the lexer in
+src/SDCC.lex already clears ignoreTypedefType on '{' for enumerator
+lists. Add %prec ENUM to the "enum_keyword identifier" rule so the rule
+retains the precedence of ENUM from "%right ENUM '{' ':'" and continues
+to shift '{' and ':' after an enum tag without changing the four
+expected shift/reduce conflicts.
 
-Two diagnostics change. For a second typedef that gives the name a
-different type, the compiler reports error 0 (Duplicate symbol) and
-error 51 where it reported error 141. For `enum e t x;` in the scope of
-a typedef named t, it reports a syntax error where it reported error
-141.
+Three diagnostics for invalid code change. Redeclaring a typedef with a
+different enum type ("typedef enum e e_t; typedef enum r e_t;") compiles
+without a diagnostic; before this change, the second typedef triggered
+error 141 only because e_t was lexed as TYPE_NAME, and this commit does
+not add a check to distinguish different enum types in a repeated
+typedef. As in the commit for bug #4159, "typedef unsigned long e_t;
+typedef enum e e_t;" reports error 0 (Duplicate symbol) and error 51
+(typedef name duplicate) instead of error 141, and "enum e t x;" when t
+is a typedef reports a syntax error instead of error 141 because t is
+parsed as the declarator name.
 
-Adds support/regression/tests/enum-tag-typedef.c and
-support/valdiag/tests/enum-tag-typedef.c.
+Add regression tests in support/regression/tests/enum-tag-typedef.c
+covering enum tags matching typedef names, C11 repeated enum typedefs,
+declarations shadowing typedef names (including struct members and local
+typedefs), an enum declaration after an if statement without an else,
+typedef names in enumerator constant expressions, and C23 enum type
+specifiers using a typedef name. Add diagnostic tests in
+support/valdiag/tests/enum-tag-typedef.c covering valid C11 enum
+typedefs and C23 enum type specifiers, conflicting typedefs, pre-C11
+rejection under --std-sdcc99, and invalid trailing identifiers.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCC.y                                  |  34 ++++--
- support/regression/tests/enum-tag-typedef.c | 129 ++++++++++++++++++++
- support/valdiag/tests/enum-tag-typedef.c    |  54 ++++++++
- 3 files changed, 209 insertions(+), 8 deletions(-)
+ src/SDCC.y                                  |  32 +++--
+ support/regression/tests/enum-tag-typedef.c | 128 ++++++++++++++++++++
+ support/valdiag/tests/enum-tag-typedef.c    |  53 ++++++++
+ 3 files changed, 205 insertions(+), 8 deletions(-)
  create mode 100644 support/regression/tests/enum-tag-typedef.c
  create mode 100644 support/valdiag/tests/enum-tag-typedef.c
 
 diff --git a/src/SDCC.y b/src/SDCC.y
-index b179b26c1..799b59d8c 100644
+index 326751086..dfbc74080 100644
 --- a/src/SDCC.y
 +++ b/src/SDCC.y
 @@ -1123,17 +1123,17 @@ member_declarator
@@ -83,18 +109,17 @@ index b179b26c1..799b59d8c 100644
          {
            symbol *csym;
            sym_link *enumtype;
-@@ -1189,7 +1189,9 @@ enum_specifier
+@@ -1189,7 +1189,8 @@ enum_specifier
                addSym (enumTab, $2, $2->name, $2->level, $2->block, false);
            $$ = copyLinkChain(enumtype);
          }
 -   | ENUM identifier
-+   /* The rule has the precedence of ENUM, so that the parser shifts a '{'
-+      or ':' that follows the tag. */
++   /* Use ENUM precedence so the parser shifts a following '{' or ':'. */
 +   | enum_keyword identifier %prec ENUM
          {
            symbol *csym;
  
-@@ -1209,7 +1211,7 @@ enum_specifier
+@@ -1209,7 +1210,7 @@ enum_specifier
   * may not appear except in a declaration of the form "enum identifier enum-type-specifier ;"
   */
  simple_typed_enum_decl
@@ -103,17 +128,16 @@ index b179b26c1..799b59d8c 100644
          {
            symbol *csym;
  
-@@ -1232,6 +1234,17 @@ simple_typed_enum_decl
+@@ -1232,6 +1233,16 @@ simple_typed_enum_decl
          }
     ;
  
 +enum_keyword
 +   : ENUM
 +        {
-+          /* The identifier that follows is the tag, and identifiers that
-+             follow the tag are declarator names, even when typedefs of
-+             those names are visible. The lexer clears the flag at '{', and
-+             the action of enum_type_specifier clears it at ':'. */
++          /* Treat the enum tag and a following declarator name as identifiers
++             even if a typedef shares the name. The lexer clears ignoreTypedefType
++             on '{', and enum_type_specifier clears it on ':'. */
 +          ignoreTypedefType = 1;
 +        }
 +   ;
@@ -121,14 +145,14 @@ index b179b26c1..799b59d8c 100644
  enum_comma_opt
     : 
       {
-@@ -1282,11 +1295,16 @@ enumerator
+@@ -1282,11 +1293,16 @@ enumerator
     ;
  
  enum_type_specifier
 -   : ':' type_specifier_list_without_struct_or_union
 +   : ':'
 +        {
-+          /* The specifiers of the underlying type can be typedef names. */
++          /* Underlying type specifiers may include typedef names. */
 +          ignoreTypedefType = 0;
 +        }
 +     type_specifier_list_without_struct_or_union
@@ -142,28 +166,28 @@ index b179b26c1..799b59d8c 100644
  
 diff --git a/support/regression/tests/enum-tag-typedef.c b/support/regression/tests/enum-tag-typedef.c
 new file mode 100644
-index 000000000..2ca1c6306
+index 000000000..413517963
 --- /dev/null
 +++ b/support/regression/tests/enum-tag-typedef.c
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,128 @@
 +/* enum-tag-typedef.c
-+   Tags and typedef names are in different name spaces. An enum tag can be
-+   the name of a visible typedef, and so can an identifier that follows an
-+   enum tag.
++   Test enum tags and following declarators that share names with typedefs,
++   C11 repeated enum typedefs, and typedef names in enumerators and C23
++   underlying type specifiers.
 + */
 +
 +#include <testfwk.h>
 +
 +typedef unsigned char t;
 +
-+/* The typedef name is the tag. */
++/* Define an enum whose tag matches its typedef name. */
 +typedef enum foo { FOO_A, FOO_B, FOO_C } foo;
 +
-+/* The tag is declared before the typedef of that name. */
++/* Declare the enum tag first, then add a typedef with the same name. */
 +enum bar { BAR_A, BAR_B };
 +typedef enum bar bar;
 +
-+/* A typedef name in the constant expression of an enumerator. */
++/* Use a typedef name inside enumerator constant expressions. */
 +typedef enum e { E_A = sizeof (t), E_B = (t)3 } e_t;
 +
 +#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -182,7 +206,7 @@ index 000000000..2ca1c6306
 +e_t ge = E_B;
 +ce_t *pc = &ge;
 +
-+/* Members named like typedefs, followed by members of those types. */
++/* Declare enum members shadowing typedefs, then members using typedefs. */
 +struct o { enum foo m; enum e t; enum bar e_t; t x; foo n; };
 +struct o go;
 +
@@ -244,8 +268,7 @@ index 000000000..2ca1c6306
 +  ASSERT (go.m + go.t + go.e_t + go.x + go.n == 10);
 +}
 +
-+/* The parser reads the token after the if statement before it completes the
-+   statement. */
++/* Follow an if without an else so the parser reads enum as lookahead. */
 +void
 +testAfterStatement (void)
 +{
@@ -260,7 +283,7 @@ index 000000000..2ca1c6306
 +#ifdef __SDCC
 +_Pragma("std_c23")
 +
-+/* A typedef name as the enum type specifier. */
++/* Use a typedef name as a C23 enum type specifier. */
 +typedef enum baz : t { BAZ_A = sizeof (t), BAZ_B } baz;
 +enum baz : t;
 +
@@ -277,16 +300,15 @@ index 000000000..2ca1c6306
 +}
 diff --git a/support/valdiag/tests/enum-tag-typedef.c b/support/valdiag/tests/enum-tag-typedef.c
 new file mode 100644
-index 000000000..1f0e772a9
+index 000000000..5c0626096
 --- /dev/null
 +++ b/support/valdiag/tests/enum-tag-typedef.c
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,53 @@
 +/* enum-tag-typedef.c
 +
-+   Tags and typedef names are in different name spaces. An enum tag can be
-+   the name of a visible typedef, and so can an identifier that follows an
-+   enum tag. C11 allows a typedef that repeats an earlier typedef when it
-+   denotes the same type.
++   Check diagnostics for enum tags and following declarators that share
++   names with typedefs, C11 repeated enum typedefs, pre-C11 rejection of
++   repeated typedefs, and C23 enum type specifiers using typedef names.
 + */
 +
 +#ifdef TEST1
@@ -310,21 +332,21 @@ index 000000000..1f0e772a9
 +typedef enum e e_t;		/* ERROR */
 +#endif
 +
-+/* Standards before C11 do not allow a second typedef of a name. */
++/* Repeated typedefs are invalid before C11. */
 +#ifdef TEST3_C99
 +typedef enum e { A, B } e_t;	/* IGNORE */
 +typedef enum e e_t;		/* ERROR(SDCC) */ /* IGNORE(GCC) */
 +#endif
 +
-+/* A typedef name after the tag is a second type specifier. */
++/* An enum tag followed by a typedef name and another identifier is invalid. */
 +#ifdef TEST4
 +typedef unsigned char t;
 +enum e { A, B };
 +enum e t x;			/* ERROR */
 +#endif
 +
-+/* A typedef name as the enum type specifier. GCC warns about an enum type
-+   specifier when the standard is older than C23. */
++/* Use a typedef name in C23 enum type specifiers. GCC warns under older
++   standards when run with -pedantic. */
 +#ifdef TEST5
 +#ifdef __SDCC
 +_Pragma("std_c23")

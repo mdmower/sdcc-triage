@@ -1,42 +1,80 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 16 Dec 2026 00:12:01 -0800
-Subject: [PATCH] [local #0022] Emit a union's data for a member behind an
- unnamed bit-field and for a bool bit-field
+Subject: [PATCH] [local #0022] Fix union data emission with unnamed or _Bool
+ bit-fields
 
-printIvalStruct() writes the initial data of objects at file scope and of const objects. In a union, it skipped unnamed bit-fields only for the lists that checkInitialiserDesignators() resolves, which are the lists for types with an anonymous struct or union. For the other lists it advanced one member for each hole. A list does not have an entry for an unnamed bit-field, so behind one the function wrote the value with the type of the member ahead of the one that the list initializes. The object
+In src/SDCCglue.c, printIvalStruct() emits the initial data image of a
+struct or union in static storage (for mcs51, const objects and, with
+--model-large, non-const objects at file scope). The union branch of
+printIvalStruct() has two faults when emitting the first member that has
+an initializer.
 
-    const union { unsigned char : 4; unsigned char a; unsigned int b; } c = {.b = 0x1234};
+First, the loop that skips past INIT_HOLE entries skips unnamed
+bit-fields (where fieldHasIval() returns false) only when
+checkInitialiserDesignators() has resolved the initializer list, which
+for static data occurs only for types containing an anonymous struct or
+union. For an unresolved union initializer list, the loop advances one
+member per INIT_HOLE without skipping unnamed bit-fields. Because an
+initializer list has no entry for an unnamed bit-field, an unnamed
+bit-field preceding the initialized member causes the loop to stop one
+member too early. For example, on mcs51 with --model-large:
 
-got the bytes 34 00. The function now skips unnamed bit-fields for each list.
+    union lu { unsigned char : 4; unsigned char a; unsigned int b; };
+    const union lu c1 = {.b = 0x1234};
+    const union lu c2 = {.a = 0x12};
 
-A bit-field that is a union alternative by itself was written by printIval(), which does not convert the value to bool, so
+SDCC writes c1 using the type of a (bytes 34 00) and writes c2 using the
+4-bit unnamed bit-field's type (bytes 02 00), emitting warning 158 for
+both. Positional initialization ("{0x12}") fails in the same way as c2.
 
-    const union { unsigned char raw; _Bool b : 1; } d = {.b = 2};
+Second, the union branch calls printIval() directly for the selected
+member. When that member is a _Bool bit-field declared directly in the
+union, printIval() writes the constant as an integer without converting
+nonzero values to 1:
 
-got the byte 02. printIvalStruct() now passes such a member to printIvalBitFields().
+    union db { unsigned char raw; _Bool b : 1; };
+    const union db c4 = {.b = 2};
 
-Adds tests/union-bitfield-init.c.
+On mcs51 with --model-large, SDCC emits the byte 02 for c4 with no
+diagnostic. (Since r17435, bit-fields inside an anonymous struct
+alternative are emitted as a struct through printIvalBitFields() and are
+unaffected.)
+
+Skip unnamed bit-fields in the union loop regardless of whether the
+initializer list is resolved, advancing iloop only when fieldHasIval()
+is true. When the selected union member satisfies IS_BITFIELD, emit that
+member with printIvalBitFields() instead of printIval();
+printIvalBitFields() already converts _Bool bit-fields to 0 or 1 (since
+r17411). Because every bit-field member of a union starts at bit 0,
+printIvalBitFields() stops after emitting that single member. Leave the
+similar loop in src/pic14/glue.c unchanged.
+
+Add support/regression/tests/union-bitfield-init.c to test both fixes
+along with bit-fields in anonymous struct alternatives, multi-byte and
+wide bit-fields, unnamed and zero-width bit-fields, and anonymous unions
+inside structs across const, non-const file-scope, and static const
+objects.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCglue.c                                |  20 +-
- .../regression/tests/union-bitfield-init.c    | 212 ++++++++++++++++++
- 2 files changed, 228 insertions(+), 4 deletions(-)
+ .../regression/tests/union-bitfield-init.c    | 210 ++++++++++++++++++
+ 2 files changed, 226 insertions(+), 4 deletions(-)
  create mode 100644 support/regression/tests/union-bitfield-init.c
 
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index 0f2ff49ad..31c112ff6 100644
+index 22bc5a496..a2a58b30f 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
-@@ -1356,10 +1356,11 @@ printIvalStruct (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oB
+@@ -1357,10 +1357,11 @@ printIvalStruct (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oB
    if (SPEC_STRUCT (type)->type == UNION)
      {
        int size;
 -      /* skip past holes, print value */
 -      while (sflds && (resolved && !fieldHasIval (sflds) || iloop && iloop->type == INIT_HOLE))
-+      /* skip past the holes of the list and past unnamed bit-fields, which
-+         do not have an entry in it, print value */
++      /* Skip INIT_HOLE entries and unnamed bit-fields (which have no entry in
++         the initializer list) to find the member to emit. */
 +      while (sflds && (!fieldHasIval (sflds) || iloop && iloop->type == INIT_HOLE))
          {
 -          if (!resolved || fieldHasIval (sflds))
@@ -44,16 +82,16 @@ index 0f2ff49ad..31c112ff6 100644
              iloop = iloop->next;
            sflds = sflds->next;
          }
-@@ -1371,7 +1372,18 @@ printIvalStruct (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oB
+@@ -1372,7 +1373,18 @@ printIvalStruct (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oB
          {
            printIvalPad (oBuf);
          }
 -      printIval (sym, sflds->type, iloop, oBuf, 1);
 +      if (IS_BITFIELD (sflds->type))
 +        {
-+          /* printIvalBitFields() converts the value to the bit-field's
-+             type. Each bit-field of a union starts at bit 0, so the call
-+             writes this member alone. */
++          /* Use printIvalBitFields() to handle bit-field conversion (including
++             _Bool). Because every union bit-field starts at bit 0, the call
++             emits only this member. */
 +          symbol *field = sflds;
 +          initList *entry = iloop;
 +
@@ -66,25 +104,23 @@ index 0f2ff49ad..31c112ff6 100644
        for ( ; size > 0 ; size-- )
 diff --git a/support/regression/tests/union-bitfield-init.c b/support/regression/tests/union-bitfield-init.c
 new file mode 100644
-index 000000000..c8dd57143
+index 000000000..0d67ba176
 --- /dev/null
 +++ b/support/regression/tests/union-bitfield-init.c
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,210 @@
 +/* union-bitfield-init.c
-+   Designated initializers for bit-fields in a union alternative other
-+   than the first one, in objects that are emitted as data.
++   Initialization of unions containing bit-fields, including direct
++   bit-field and _Bool bit-field members, members following an unnamed
++   bit-field, and bit-fields inside anonymous struct alternatives.
 +
-+   A bit-field shares its bytes with other bit-fields, so the bytes have
-+   the values of all of them. An unnamed bit-field does not take an
-+   initializer.
-+
-+   The constant objects are emitted as data, and the others by code or
-+   as data, depending on the memory model.
++   The const objects are emitted as static data, and the non-const
++   file-scope objects are emitted as data or initialized by code
++   depending on the port and memory model.
 + */
 +
 +#include <testfwk.h>
 +
-+/* the bit-fields are in an anonymous struct, the second alternative */
++/* An anonymous struct of three bit-fields is the second union member. */
 +union k
 +{
 +  unsigned char raw;
@@ -96,7 +132,7 @@ index 000000000..c8dd57143
 +  };
 +};
 +
-+/* the bit-fields use two bytes */
++/* Nine one-bit fields span two bytes inside an anonymous struct. */
 +union kc
 +{
 +  unsigned int raw;
@@ -114,7 +150,7 @@ index 000000000..c8dd57143
 +  };
 +};
 +
-+/* a bit-field wider than a byte */
++/* Bit-field lo is 12 bits wide, spanning more than one byte. */
 +union wd
 +{
 +  unsigned int raw;
@@ -125,21 +161,21 @@ index 000000000..c8dd57143
 +  };
 +};
 +
-+/* a bit-field is an alternative */
++/* Bit-field f is declared directly as a union member. */
 +union d
 +{
 +  unsigned char raw;
 +  unsigned char f : 3;
 +};
 +
-+/* a bool bit-field is an alternative */
++/* A _Bool bit-field is declared directly as a union member. */
 +union db
 +{
 +  unsigned char raw;
 +  _Bool b : 1;
 +};
 +
-+/* an anonymous union in a struct, with a member after it */
++/* An anonymous union sits between struct members p and q. */
 +struct w
 +{
 +  unsigned char p;
@@ -155,7 +191,7 @@ index 000000000..c8dd57143
 +  unsigned char q;
 +};
 +
-+/* the first alternative is an anonymous struct */
++/* Both union members are anonymous structs, with bit-fields in the second. */
 +union fs
 +{
 +  struct
@@ -170,7 +206,7 @@ index 000000000..c8dd57143
 +  };
 +};
 +
-+/* an unnamed bit-field ahead of the designated member */
++/* An unnamed bit-field precedes member b in an anonymous struct. */
 +union v
 +{
 +  unsigned long raw;
@@ -183,7 +219,7 @@ index 000000000..c8dd57143
 +  };
 +};
 +
-+/* a bit-field of width 0 ahead of the designated member */
++/* A zero-width bit-field precedes bit-field b in an anonymous struct. */
 +union z
 +{
 +  unsigned int raw;
@@ -195,7 +231,7 @@ index 000000000..c8dd57143
 +  };
 +};
 +
-+/* an unnamed bit-field is the first member of the union */
++/* Direct union members a and b follow an unnamed bit-field. */
 +union lu
 +{
 +  unsigned char : 4;
@@ -211,7 +247,7 @@ index 000000000..c8dd57143
 +const union wd cd1 = {.hi = 5};
 +const union wd cd2 = {.lo = 0xabc, .hi = 5};
 +const union d ce1 = {.f = 5};
-+/* a value other than 0 is 1 in a bool bit-field */
++/* A nonzero initializer must convert to 1 in a _Bool bit-field. */
 +const union db cb1 = {.b = 2};
 +const struct w cw1 = {.b1 = 3};
 +const struct w cw2 = {1, .b0 = 1, .b1 = 5, 9};

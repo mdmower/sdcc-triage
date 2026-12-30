@@ -1,47 +1,66 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 10 Nov 2026 08:19:27 -0800
-Subject: [PATCH] [bugs #3849] Return the struct value of a comma expression
- from its right operand
+Subject: [PATCH] [bugs #3849] Unwrap comma expressions when returning structs
+ or unions
 
-Functions did not return the struct or union value of a comma expression.
-An assignment and a call of an inline function are comma expressions too
-when iCode is generated, because rewriteStructAssignment() rewrites
-"a = b" to "memcpy (&a, &b, sizeof (a)), a" and expandInlineFuncs()
-rewrites the call to "{body}, retsym". The operand of the RETURN iCode
-was the address of the value, which the code generators cannot return
-from. For mcs51 the caller's object was not written, and for stm8 and z80
-the code generator stopped with an internal error.
+SDCC's code generators return a struct or union from an object, so the
+front end must supply that object as the operand of the RETURN iCode. In
+src/SDCCicode.c, ast2iCode() handles struct or union returns for calls
+(r17410, bug #3847) and for '.', '->', '[]', and '*' expressions
+(r17501, bug #4250), but has no case for comma expressions. Without one,
+the RETURN iCode receives the address of the value, and the code
+generators cannot return a struct or union from an address. On mcs51,
+compilation succeeds without a diagnostic and the generated code leaves
+the caller's object unwritten; on stm8 and z80, sdcc stops with an
+internal error and SIGSEGV on "return (cnt++, gs);".
 
-For such a return statement, ast2iCode() now evaluates the left operand
-and takes the right operand as the expression of the return statement.
-A variable is returned from its object. The other forms are handled by
-the code that trunk has for them. r17501 (bug #4250) copies the values of
-".", "->", "[]", and "*" to a temporary object, and r17410 (bug #3847)
-returns the result object of a call.
+Besides explicit comma expressions like "return (cnt++, gs);", two other
+constructs reach iCode generation as comma expressions: struct or union
+assignments such as "return x = *p;", which rewriteStructAssignment() in
+src/SDCCast.c rewrites from "a = b" to "memcpy (&a, &b, sizeof (a)), a",
+and inlined function calls, which expandInlineFuncs() rewrites into a
+comma expression pairing the inlined body with the symbol that holds the
+result.
 
-Adds tests/bug-3849.c, which has each of these forms.
+Handle RETURN nodes whose expression is a struct or union comma
+expression in ast2iCode(): generate iCode for the comma's left operand,
+temporarily set the RETURN expression to the comma's right operand, and
+recurse into ast2iCode() on the RETURN node. The existing return paths
+then handle the right operand without adding an object allocation or a
+copy: plain variables return from their own object, calls from their
+result object (r17410), '.', '->', '[]', and '*' expressions from the
+temporary introduced in r17501, and conditional expressions from the
+object allocated by geniCodeConditional() (r17387). Restore the comma
+expression on the RETURN node afterwards so createFunction() can still
+walk the left operand to deallocate variables of inlined function
+blocks.
+
+Add support/regression/tests/bug-3849.c testing struct and union returns
+from comma expressions (including dereference, call, and conditional
+right operands), assignments, inlined calls, indirect and member
+expressions, multiple return forms in one function, and a call returning
+into the object its argument points to.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCicode.c                     |  17 +++
- support/regression/tests/bug-3849.c | 216 ++++++++++++++++++++++++++++
- 2 files changed, 233 insertions(+)
+ support/regression/tests/bug-3849.c | 215 ++++++++++++++++++++++++++++
+ 2 files changed, 232 insertions(+)
  create mode 100644 support/regression/tests/bug-3849.c
 
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index c296b5748..b50dab283 100644
+index c296b5748..879ce1d19 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
 @@ -4717,6 +4717,23 @@ ast2iCode (ast * tree, int lvl)
        return NULL;
      }
  
-+  /* The struct or union value of a comma expression is the value of its right operand.
-+     Evaluate the left operand, and take the right operand as the expression of the return
-+     statement, so that the checks below apply to it. expandInlineFuncs() and
-+     rewriteStructAssignment() make comma expressions of calls of inline functions and of
-+     struct assignments. */
++  /* Re-dispatch a struct or union comma return on its right operand so the
++     struct-return paths below apply. Inlined calls (expandInlineFuncs()) and
++     struct assignments (rewriteStructAssignment()) also arrive as comma
++     expressions. */
 +  if (tree->opval.op == RETURN && IS_AST_OP (tree->right) && tree->right->opval.op == ',' && IS_STRUCT (tree->right->ftype))
 +    {
 +      ast *comma = tree->right;
@@ -49,7 +68,8 @@ index c296b5748..b50dab283 100644
 +      ast2iCode (comma->left, lvl + 1);
 +      tree->right = comma->right;
 +      ast2iCode (tree, lvl);
-+      /* createFunction() deallocates the variables of the blocks in the left operand later */
++      /* Restore the comma node so createFunction() can deallocate variables
++         from blocks in its left operand. */
 +      tree->right = comma;
 +      return NULL;
 +    }
@@ -59,15 +79,14 @@ index c296b5748..b50dab283 100644
      {
 diff --git a/support/regression/tests/bug-3849.c b/support/regression/tests/bug-3849.c
 new file mode 100644
-index 000000000..3b2fb0b52
+index 000000000..f9108d963
 --- /dev/null
 +++ b/support/regression/tests/bug-3849.c
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,215 @@
 +/* bug-3849.c
-+   A function could return a struct or union only from a variable. Returning
-+   any other value, such as *p, a[i] or s.m, gave a segfault or an internal
-+   error in the code generator (sm83, z80) or silently left the caller's
-+   object unwritten (mcs51).
++   Test returning structs and unions from non-variable expressions, including
++   comma expressions, assignments, inlined calls, dereferences, array elements,
++   and member accesses.
 + */
 +
 +#include <testfwk.h>
@@ -238,7 +257,7 @@ index 000000000..3b2fb0b52
 +  ASSERT (r.b == 0x2121);
 +
 +#if !(defined(__SDCC_mcs51) && defined(__SDCC_MODEL_SMALL) && !defined(__SDCC_STACK_AUTO)) // Lack of memory
-+  /* the right operand of the comma operator is not a variable */
++  /* Test comma expressions with non-variable right operands. */
 +  r = commaderef (&ga[2]);
 +  ASSERT (r.a == 0x22);
 +  ASSERT (r.b == 0x2222);
@@ -263,7 +282,7 @@ index 000000000..3b2fb0b52
 +      ASSERT (r.b == expect[c] * 0x101);
 +    }
 +
-+  /* the returned object is the one the argument points to */
++  /* Test returning into the same object that the argument points to. */
 +  r.a = 0x45;
 +  r.b = 0x4545;
 +  r = deref (&r);

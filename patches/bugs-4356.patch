@@ -1,48 +1,87 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Mon, 21 Dec 2026 22:25:41 -0800
-Subject: [PATCH] [bugs #4356] Accept initializer lists that leave out the
- braces of a nested struct, union, or array
+Subject: [PATCH] [bugs #4356] Resolve initializer lists with elided subobject
+ braces
 
-createIvalStruct(), createIvalArray(), printIvalStruct(), and printIvalArray() take each entry of a brace list for one member or element. C lets a list leave out the braces of a member or an element that is a struct, a union, or an array, and its entries are then for the subobjects of that member or element (C11 6.7.9p20). These functions got such a list as it was written, so
+C allows an initializer list to omit the braces around a nested struct,
+union, or array, applying successive entries to that subobject's members
+or elements before resuming in the enclosing object (C11 6.7.9p20).
+Likewise, after a designator for a member of a nested struct, the next
+entry initializes the following member of that nested struct (C11
+6.7.9p17). SDCC's initializer emitters (createIvalStruct() and
+createIvalArray() in src/SDCCast.c, and printIvalStruct() and
+printIvalArray() in src/SDCCglue.c) assume each entry in a brace list
+matches one direct member or element. Because
+checkInitialiserDesignators() in src/SDCCval.c only rewrites lists for
+types containing an anonymous struct or union or for automatic objects
+with partial overrides, lists with elided braces reach the emitters
+unmodified.
+
+As a result, SDCC rejects valid initializers or emits wrong code. On
+mcs51, for example, the compound literal in
 
     struct T { struct { int i; } h; };
     int f (void) { return ((struct T){42}).h.i; }
 
-got errors 47 and 35, and "int m[2][2] = {1, 2, 3};" got error 69. The list {0} for a struct whose first member is a struct was rejected too. In
+triggers errors 47 and 35 (as does "{0}" for a struct whose first member
+is a struct), and "int m[2][2] = {1, 2, 3};" triggers error 69. In
 
     struct { struct { char x, y; } pair; char z; } s = {.pair.x = 4, 5};
 
-z got the 5 in place of pair.y, without a diagnostic.
+SDCC compiles the declaration without a diagnostic and initializes z to
+5 instead of pair.y. In addition, addSymChain() in src/SDCCsymt.c sizes
+an array with omitted length by counting top-level entries, giving "char
+m[][2] = {1, 2, 3};" three elements instead of two.
 
-checkInitialiserObject() already finds the subobject for each entry. It now reports a list that leaves out braces, and checkInitialiserDesignators() then gives the emitters the resolved list, as it does for a type with an anonymous struct or union. An entry behind the last subobject gets warning 147.
+Add an elided output flag to checkInitialiserObject() in src/SDCCval.c,
+set whenever an entry initializes a subobject without the subobject's
+braces (ignoring empty "{}" initializers, whose placeholder 0 the
+emitters do not inspect). In checkInitialiserDesignators(), when the
+initial walk sets elided with no new errors and neither
+useDeclaredFields nor hasBaseInitialiser applies, run a second walk with
+warnDuplicates enabled to build a resolved initList with explicit
+subobject braces and hand that list to the emitters. Leave lists with
+errors untouched so diagnostics are not repeated, and keep fully braced
+lists unchanged. During the second walk, excess entries emit warning 147
+and are omitted from the resolved list, while designators overriding an
+already initialized subobject emit warning 203.
 
-An array without a length takes its length from the list. addSymChain() counted the entries, so "char m[][2] = {1, 2, 3};" got three elements. It now resolves a list that leaves out braces before it counts.
+In addSymChain() in src/SDCCsymt.c, resolve the initializer of an
+unsized array of structs, unions, or arrays before determining its
+length whenever any top-level entry is unbraced or uses a multi-step
+designator. Insert the symbol into SymbolTab for the duration of that
+walk so an entry referencing the array itself can be typed. In
+checkNullIval() in src/SDCCast.c, locate the placeholder 0 of an empty
+"{}" list with list2expr(), because resolution can nest that node inside
+subobject braces.
 
-checkNullIval() takes the 0 of {} with list2expr(), because a resolved list has it in the braces of a subobject.
-
-Adds tests/bug-4356.c to the regression tests and to the valdiag tests.
+Add regression tests covering static, automatic, compound-literal,
+unsized-array, designated, union, bit-field, and "{0}" initializers in
+support/regression/tests/bug-4356.c, and add diagnostic tests for valid
+elided-brace lists, excess entries, and duplicate designated
+initializers in support/valdiag/tests/bug-4356.c.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCast.c                       |   3 +-
- src/SDCCsymt.c                      |  21 ++++
- src/SDCCval.c                       |  40 +++++--
- support/regression/tests/bug-4356.c | 164 ++++++++++++++++++++++++++++
- support/valdiag/tests/bug-4356.c    |  62 +++++++++++
- 5 files changed, 281 insertions(+), 9 deletions(-)
+ src/SDCCsymt.c                      |  20 ++++
+ src/SDCCval.c                       |  39 +++++--
+ support/regression/tests/bug-4356.c | 159 ++++++++++++++++++++++++++++
+ support/valdiag/tests/bug-4356.c    |  61 +++++++++++
+ 5 files changed, 273 insertions(+), 9 deletions(-)
  create mode 100644 support/regression/tests/bug-4356.c
  create mode 100644 support/valdiag/tests/bug-4356.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 0e98105a5..443ed4467 100644
+index 92d1ee4ca..13ee52cc8 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
 @@ -4409,8 +4409,9 @@ checkNullIval (sym_link *type, initList *ilist)
  {
    if (!ilist || ilist->type == INIT_HOLE || ilist->isempty)
      {
-+      /* the 0 of {} is in the braces of a subobject when the list is resolved */
++      /* A resolved list can nest the 0 of {} inside subobject braces. */
        if (ilist && ilist->isempty)
 -        ilist->init.deep->init.node->nullToNonoptionalChecked = true;
 +        list2expr (ilist)->nullToNonoptionalChecked = true;
@@ -50,18 +89,17 @@ index 0e98105a5..443ed4467 100644
      }
    if (IS_PTR (type))
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index e6a0ae73f..b8a63d9e4 100644
+index f94c25608..3538a10fa 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -1634,6 +1634,27 @@ addSymChain (symbol **symHead)
+@@ -1634,6 +1634,26 @@ addSymChain (symbol **symHead)
              continue;
          }
  
-+      /* The initializer gives the length of the array. An entry that is not in
-+         the braces of an element can be for a part of one, and
-+         int a[][2] = { 1, 2, 3 } has three entries for two elements. Such a list
-+         is resolved before its entries are counted. An entry can have the address
-+         of the array, so the symbol is in the table while the list is walked. */
++      /* Resolve elided braces and nested designators before sizing an unsized
++         array, since unbraced entries can fill part of an element (e.g.
++         int a[][2] = { 1, 2, 3 } has three entries for two elements). Add the
++         symbol temporarily so self-referential entries can be typed. */
 +      if (IS_ARRAY (sym->type) && !DCL_ELEM (sym->type) && IS_AGGREGATE (sym->type->next) &&
 +          sym->ival && sym->ival->type == INIT_DEEP)
 +        {
@@ -82,16 +120,15 @@ index e6a0ae73f..b8a63d9e4 100644
          elemsFromIval = checkDecl (sym, 0);
        else
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index 3e8037472..c488ea25f 100644
+index cd6c91430..e6b33dd3e 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
-@@ -596,10 +596,13 @@ usesDeclaredInitialiserFields (sym_link *type)
- /* The emitters get the resolved list of sym in place of the        */
- /* original when warnDuplicates is set, so an entry behind the last */
- /* subobject is diagnosed here and is not in the resolved list.     */
-+/* Set *elided for an entry that initializes a subobject of a       */
-+/* member or an element without the braces of that member or        */
-+/* element, as 1 and 2 do in { 1, 2 } and 2 in { .pair.x = 1, 2 }.  */
+@@ -596,10 +596,12 @@ usesDeclaredInitialiserFields (sym_link *type)
+ /* When warnDuplicates is set, the emitters receive the resolved    */
+ /* list for sym instead of the original, so entries past the last   */
+ /* subobject are diagnosed here and omitted from resolved.          */
++/* Set *elided if an entry initializes a subobject without the      */
++/* subobject's braces, e.g. { 1, 2 } or 2 in { .pair.x = 1, 2 }.    */
  /*------------------------------------------------------------------*/
  static void
  checkInitialiserObject (const symbol *sym, sym_link *type, initList *ilist, initList *resolved, bool *complete,
@@ -100,7 +137,7 @@ index 3e8037472..c488ea25f 100644
  {
    if (!ilist || ilist->type != INIT_DEEP)
      return;
-@@ -610,7 +613,7 @@ checkInitialiserObject (const symbol *sym, sym_link *type, initList *ilist, init
+@@ -610,7 +612,7 @@ checkInitialiserObject (const symbol *sym, sym_link *type, initList *ilist, init
          {
            if (entry->designation)
              werrorfl (entry->filename, entry->lineno, E_SCALAR_DESIGNATOR);
@@ -109,28 +146,28 @@ index 3e8037472..c488ea25f 100644
          }
        return;
      }
-@@ -635,6 +638,8 @@ checkInitialiserObject (const symbol *sym, sym_link *type, initList *ilist, init
-             *complete = false;  /* Excess entries are checked elsewhere. */
+@@ -635,6 +637,8 @@ checkInitialiserObject (const symbol *sym, sym_link *type, initList *ilist, init
+             *complete = false;  /* Let the fallback path check excess entries. */
            continue;
          }
-+      /* The 2 of { 1, 2 } and of { .pair.x = 1, 2 } continues in pair. */
++      /* True if an undesignated entry continues inside a nested subobject. */
 +      bool inner = !entry->designation && object->parent != &root;
        /* For a structure whose first member is pair, { 1, 2 } descends
           into pair before storing 1. With { { 1, 2 } } or { initial },
           the first entry already initialises all of pair. */
-@@ -644,7 +649,11 @@ checkInitialiserObject (const symbol *sym, sym_link *type, initList *ilist, init
+@@ -644,7 +648,11 @@ checkInitialiserObject (const symbol *sym, sym_link *type, initList *ilist, init
            if (!child)
              break;
            object = child;
 +          inner = true;
          }
-+      /* The emitters do not read the list of {}. */
++      /* Emitters handle {} via isempty directly and need no resolution. */
 +      if (inner && !ilist->isempty)
 +        *elided = true;
        if (resolved && *complete)
          {
            unsigned ordinal;
-@@ -663,14 +672,14 @@ checkInitialiserObject (const symbol *sym, sym_link *type, initList *ilist, init
+@@ -663,14 +671,14 @@ checkInitialiserObject (const symbol *sym, sym_link *type, initList *ilist, init
                  {
                    slot->init.deep = NULL;
                    slot->designatorsChecked = INITIALISER_RESOLVED;
@@ -148,17 +185,17 @@ index 3e8037472..c488ea25f 100644
        object = nextInitialiserObject (object);
      }
    releaseInitialiserCursor (object);
-@@ -695,7 +704,8 @@ hasNestedInitialiserOverride (const initList *ilist)
+@@ -695,7 +703,8 @@ hasNestedInitialiserOverride (const initList *ilist)
  /*----------------------------------------------------------------------*/
  /* checkInitialiserDesignators                                          */
  /* Check a declaration's designators once. Keep a resolved list when    */
 -/* the emitter needs declared members or an earlier whole-object value. */
 +/* the emitter needs declared members or an earlier whole-object value, */
-+/* or when the list leaves out the braces of a member or an element.    */
++/* or when the list elides braces around a nested subobject.            */
  /*----------------------------------------------------------------------*/
  void
  checkInitialiserDesignators (symbol *sym)
-@@ -713,12 +723,26 @@ checkInitialiserDesignators (symbol *sym)
+@@ -713,12 +722,26 @@ checkInitialiserDesignators (symbol *sym)
                         .designatorsChecked = INITIALISER_RESOLVED};
    bool complete = true;
    bool hasBaseInitialiser = false;
@@ -167,10 +204,10 @@ index 3e8037472..c488ea25f 100644
    checkInitialiserObject (sym, type, ilist, resolve ? &resolved : NULL, &complete,
 -                          useDeclaredFields, automatic ? &hasBaseInitialiser : NULL);
 +                          useDeclaredFields, automatic ? &hasBaseInitialiser : NULL, &elided);
-+  /* The emitters take each entry of a brace list for one member or
-+     element. For struct { struct { int x, y; } pair; } s = { 1, 2 }
-+     (C11 6.7.9p20), give them the resolved list { { 1, 2 } }. A list
-+     with an error is not walked again, which would repeat the error. */
++  /* Emitters expect one brace-list entry per direct member or element,
++     so rewrite brace-elided lists (C11 6.7.9p20, e.g. { 1, 2 } to
++     { { 1, 2 } }) in a second pass. Skip the second pass after an
++     error to avoid repeating diagnostics. */
 +  bool resolveElided = elided && !useDeclaredFields && !hasBaseInitialiser && errors == fatalError;
 +  if (resolveElided)
 +    {
@@ -189,21 +226,16 @@ index 3e8037472..c488ea25f 100644
        ilist->designatorsChecked = INITIALISER_RESOLVED;
 diff --git a/support/regression/tests/bug-4356.c b/support/regression/tests/bug-4356.c
 new file mode 100644
-index 000000000..2f0a56f00
+index 000000000..d2cfc5dc7
 --- /dev/null
 +++ b/support/regression/tests/bug-4356.c
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,159 @@
 +/* bug-4356.c
-+   Initializer lists that leave out the braces of a nested struct, union,
-+   or array. The initializers of such a list are for the members or
-+   elements of the nested object in their order, and the list continues
-+   with the member or element behind the nested object (C11 6.7.9p20). The
-+   list {0} for a struct whose first member is a struct is one of them.
-+
-+   Behind a designator for a member of a nested struct, the list continues
-+   with the next member of that struct. An array without a length gets as
-+   many elements as the list initializes, which can be fewer than the list
-+   has entries.
++   Tests initializer lists with elided braces around nested structs,
++   unions, and arrays (C11 6.7.9p20), including {0} initializers,
++   entries continuing inside a nested struct after a designator
++   (C11 6.7.9p17), and unsized arrays whose length comes from the
++   resolved subobject initializers.
 + */
 +
 +#include <testfwk.h>
@@ -329,8 +361,8 @@ index 000000000..2f0a56f00
 +  ASSERT (z[0][0] == 5 && z[0][1] == 0 && z[1][0] == 0 && z[1][1] == 0);
 +}
 +
-+/* With --xstack, mcs51 functions that return a struct store it through a
-+   wrong pointer. */
++/* Skip under --xstack because mcs51 functions returning a struct read the
++   result pointer from the wrong place on the external stack. */
 +#ifndef __SDCC_USE_XSTACK
 +static struct pair
 +makePair (void)
@@ -359,17 +391,16 @@ index 000000000..2f0a56f00
 +}
 diff --git a/support/valdiag/tests/bug-4356.c b/support/valdiag/tests/bug-4356.c
 new file mode 100644
-index 000000000..a44db4b7d
+index 000000000..e3877121b
 --- /dev/null
 +++ b/support/valdiag/tests/bug-4356.c
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,61 @@
 +/* bug-4356.c
 +
-+   An initializer list that leaves out the braces of a nested struct or
-+   array does not get a diagnostic. An initializer behind the last member
-+   or element is in excess, and the compiler gives a warning for it. A
-+   designator for a member that has an initializer replaces that
-+   initializer, and the compiler gives a warning for it too.
++   Diagnostic checks for initializer lists with elided subobject braces.
++   Valid static and automatic lists should compile cleanly, excess entries
++   should draw a warning, and a designator replacing an earlier unbraced
++   initializer should draw a warning.
 + */
 +
 +struct in
@@ -383,7 +414,7 @@ index 000000000..a44db4b7d
 +  unsigned char q;
 +};
 +
-+/* objects with static storage */
++/* Static-storage initializers with elided braces compile cleanly. */
 +#ifdef TEST1
 +struct t a = {1, 2, 3}; /* IGNORE(GCC) */
 +const struct t b[] = {1, 2, 3, 4}; /* IGNORE(GCC) */
@@ -391,7 +422,7 @@ index 000000000..a44db4b7d
 +struct t d = {.n.x = 1, 2, 3};
 +#endif
 +
-+/* automatic objects */
++/* Automatic initializers with elided braces compile cleanly. */
 +#ifdef TEST2
 +void f (void)
 +{
@@ -404,7 +435,7 @@ index 000000000..a44db4b7d
 +}
 +#endif
 +
-+/* an initializer in excess */
++/* Excess entries in brace-elided initializers trigger a warning. */
 +#ifdef TEST3
 +struct t a = {1, 2, 3, 4}; /* WARNING */
 +#endif
@@ -421,7 +452,7 @@ index 000000000..a44db4b7d
 +}
 +#endif
 +
-+/* a designator for a member that has an initializer */
++/* A designator overriding an earlier unbraced entry triggers a warning. */
 +#ifdef TEST6
 +struct t a = {1, 2, .n.x = 3}; /* WARNING(SDCC) */ /* IGNORE(GCC) */
 +#endif

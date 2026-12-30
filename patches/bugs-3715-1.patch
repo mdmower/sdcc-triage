@@ -1,41 +1,59 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 10 Nov 2026 11:54:21 -0800
-Subject: [PATCH] [bugs #3715] sdcpp: answer __has_attribute and
- __has_c_attribute without identifier trees
+Subject: [PATCH] [bugs #3715] sdcpp: return 0 for __has_attribute and
+ __has_c_attribute
 
-__has_attribute, __has_cpp_attribute, and __has_c_attribute stopped the
-preprocessor with an internal compiler error ("unreachable dummy in
-cc1get_identifier"). c_common_has_attribute() turned the attribute name
-into an identifier tree, and get_identifier() and build_tree_list() are
-dummies in sdcpp.
+Evaluating __has_attribute, __has_cpp_attribute, or __has_c_attribute
+in an #if directive causes sdcpp to fail with an internal compiler
+error ("unreachable dummy in cc1get_identifier") for any attribute
+name. In support/cpp/gcc/c-family/c-lex.cc, all three macros invoke
+c_common_has_attribute(), which builds an identifier tree with
+get_identifier() and, for scoped names such as gnu::unused, calls
+build_tree_list(). Because sdcpp is built from GCC 13's preprocessor
+without the compiler proper, both functions resolve to stubs in
+support/cpp/gcc/cc1_dummies.cc that trigger an internal compiler error.
+Meanwhile, lookup_attribute_spec() and the rest of the attribute lookup
+that would consume those trees are already compiled out under
+#if 0 // sdcpp. The same error on __has_attribute is reported in
+bug #3844.
 
-The lookup that would use the tree was already disabled, so the name is
-no longer converted. The syntax is still checked and the result is 0 for
-every name. That is right for sdcc, which has no __attribute__ and
-ignores the standard attributes it parses (warning 284) or rejects them
-in front of a declaration. Two leftover debug messages on stderr are
-gone as well. Bugs #3844 is the same failure.
+Guard the identifier-tree construction in c_common_has_attribute() with
+#if 0 // sdcpp as well, and remove the two debug fprintf() calls to
+stderr. All three macros then validate their argument syntax and
+evaluate to 0 for every attribute name, including standard C23
+attributes. Returning 0 matches SDCC's behavior: SDCC does not support
+__attribute__, emits warning 284 ("unknown attribute ignored") whenever
+it parses a standard attribute, and reports a syntax error for an
+attribute before a declaration such as "[[nodiscard]] int f (void);".
+With a result of 0, headers that test for attribute support before
+using an attribute compile.
+
+Add support/regression/tests/bug-3715.c to exercise __has_attribute,
+__has_cpp_attribute, and __has_c_attribute in #if directives, covering
+the fallback pattern from bug #3844, sequential attribute checks, a
+standard C23 attribute query, unknown names, and a scoped name under
+C23.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  support/cpp/gcc/c-family/c-lex.cc   |  16 +++--
- support/regression/tests/bug-3715.c | 103 ++++++++++++++++++++++++++++
- 2 files changed, 113 insertions(+), 6 deletions(-)
+ support/regression/tests/bug-3715.c | 101 ++++++++++++++++++++++++++++
+ 2 files changed, 111 insertions(+), 6 deletions(-)
  create mode 100644 support/regression/tests/bug-3715.c
 
 diff --git a/support/cpp/gcc/c-family/c-lex.cc b/support/cpp/gcc/c-family/c-lex.cc
-index 8a44df2d3..fbd559ef7 100644
+index 8a44df2d3..c1117209f 100644
 --- a/support/cpp/gcc/c-family/c-lex.cc
 +++ b/support/cpp/gcc/c-family/c-lex.cc
 @@ -332,9 +332,15 @@ c_common_has_attribute (cpp_reader *pfile, bool std_syntax)
    token = get_token_no_padding (pfile);
    if (token->type == CPP_NAME)
      {
-+      /* sdcpp: there are no identifier trees and no attribute tables here.
-+	 sdcc has no __attribute__ and ignores every standard attribute it
-+	 parses (warning 284), so the name is not looked up: the syntax is
-+	 checked and the result is 0.  */
++      /* sdcpp: Skip identifier trees and attribute lookup because sdcpp has
++         no cc1 tree support or attribute tables.  SDCC implements neither
++         __attribute__ nor standard attributes (emitting warning 284 for any
++         it parses), so validating syntax and returning 0 is intentional.  */
 +#if 0 // sdcpp
        attr_name = get_identifier ((const char *)
  				  cpp_token_as_text (pfile, token));
@@ -91,20 +109,18 @@ index 8a44df2d3..fbd559ef7 100644
  	  const struct attribute_spec *attr = lookup_attribute_spec (attr_name);
 diff --git a/support/regression/tests/bug-3715.c b/support/regression/tests/bug-3715.c
 new file mode 100644
-index 000000000..fafde374f
+index 000000000..44b817e17
 --- /dev/null
 +++ b/support/regression/tests/bug-3715.c
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,101 @@
 +/* bug-3715.c
-+   __has_attribute, __has_cpp_attribute and __has_c_attribute stopped the
-+   preprocessor with an internal compiler error. It asked the compiler proper
-+   for the identifier of the attribute, which is a dummy in sdcpp. Bug #3844
-+   is the same failure.
++   Check that __has_attribute, __has_cpp_attribute, and __has_c_attribute
++   evaluate in #if directives and return 0 for unknown attributes.
 + */
 +
 +#include <testfwk.h>
 +
-+/* Bug #3844, the fallback from the Clang documentation. */
++/* Exercise the #ifndef fallback idiom with an attribute query. */
 +#ifndef __has_attribute
 +#define __has_attribute(x) 0
 +#endif
@@ -115,7 +131,7 @@ index 000000000..fafde374f
 +#define ATTR_ALWAYS_INLINE
 +#endif
 +
-+/* Bug #3715, a header that asks for one attribute after the other. */
++/* Query multiple attributes in sequence under a single guard. */
 +#if defined(__has_attribute)
 +#  if __has_attribute(unused)
 +#    define ATTR_UNUSED __attribute__((unused))
@@ -125,7 +141,7 @@ index 000000000..fafde374f
 +#  endif
 +#endif
 +
-+/* The standard form. */
++/* Query a standard C attribute with __has_c_attribute. */
 +#if !defined(ATTR_NODISCARD) && defined(__has_c_attribute)
 +#  if __has_c_attribute(nodiscard)
 +#    define ATTR_NODISCARD [[nodiscard]]
@@ -139,7 +155,7 @@ index 000000000..fafde374f
 +#  define ATTR_NODISCARD
 +#endif
 +
-+/* An attribute that no compiler has. */
++/* Verify that an unknown attribute evaluates to 0 under all three macros. */
 +#if __has_attribute(sdcc_bug_3715) || __has_attribute (__sdcc_bug_3715__)
 +#  define UNKNOWN_GNU 1
 +#else
@@ -159,7 +175,7 @@ index 000000000..fafde374f
 +#  if __has_c_attribute(sdcc_bug_3715) || __has_c_attribute ( sdcc_bug_3715 )
 +#    define UNKNOWN_STD 1
 +#  endif
-+/* An attribute prefix needs the scope token of C23. */
++/* Scoped attribute names require C23 for the :: token. */
 +#  if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
 +#    if __has_c_attribute(sdcc_bug_3715::unknown)
 +#      define UNKNOWN_STD 1

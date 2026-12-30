@@ -1,48 +1,66 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 17 Nov 2026 20:25:20 -0800
-Subject: [PATCH] [bugs #4253] mcs51: keep the result of a call in A and B
- while registers are restored from the external stack
+Subject: [PATCH] [bugs #4253] mcs51: save call results in A and B across
+ --xstack restores
 
-With --xstack, genCall() assigns the result of a call and then restores
-the registers that were in use at the call from the external stack.
-unsaveRegisters() reads each register through A. With --opt-code-size
-and two or more registers it calls sdcc_xpop_regs, which takes a count
-and a register mask in A and B. When the result of the call is in A, or
-in A and B, for the operation after the call, genCall() has to push
-those registers first.
+In the mcs51 port under --xstack, genCall() in src/mcs51/gen.c assigns
+the call result before calling unsaveRegisters() to restore registers
+that are live across the call. When the next operation consumes the
+result immediately, such as the condition in "if (f (i))", the register
+allocator can leave a char result in A or an int result in A and B.
+Because unsaveRegisters() reads each saved register from the external
+stack through A, genCall() must push A before the restore and pop A
+afterward. Under --opt-code-size (or #pragma opt_code_size) with two or
+more registers to restore, unsaveRegisters() instead calls
+sdcc_xpop_regs, passing the register count and the upper bits of a
+register mask in A and the low 8 bits of the mask in B; that call
+overwrites B as well.
 
-genCall() pushed A when aop->regs[A_IDX] of the result was greater than
-0. regs[] has the index of the byte that is in each register, and -1 for
-a register without a byte of the operand, so the value is 0 for a char
-result in A, and A was not pushed. r14433 introduced that test. Since
-then, `if (f (i))` tested the value of the register that was restored
-last in place of the result of f() when a register was in use at the
-call. genCall() did not push B. With --opt-code-size, the register mask
-replaced the high byte of an int result. Bugs #4254 reports both faults
-for an int result.
+Two bugs cause genCall() to lose the call result when at least one
+register is restored from the external stack:
 
-genCall() now pushes A when regs[A_IDX] is 0 or more. It also pushes B
-when the result has a byte in B and --opt-code-size is in effect.
+- Since r14433, genCall() tests IC_RESULT (ic)->aop->regs[A_IDX] > 0 to
+  set accuse. For each register, aop->regs[] holds the operand byte
+  index stored in that register, or -1 when the register is not part of
+  the operand. Byte 0 of a char or int result in A has index 0, so
+  accuse stays false and genCall() does not push A. A conditional jump
+  after the call then tests whichever register value unsaveRegisters()
+  restores last.
 
-Adds tests/bug-4253.c and tests/bug-4254.c. The faults occur only with
---xstack, which only the mcs51-xstack-auto variant of the regression
-suite passes.
+- Even before r14433, genCall() never saves B around unsaveRegisters().
+  When --opt-code-size selects sdcc_xpop_regs, loading the low mask byte
+  into B clobbers the high byte of an int result. Both faults appear
+  together in bug #4254, which tests an int result for zero.
+
+Change the accuse check to IC_RESULT (ic)->aop->regs[A_IDX] >= 0 so
+genCall() saves A as intended. Track B the same way in a new buse flag
+(regs[B_IDX] >= 0), and emit "push b" before unsaveRegisters() and
+"pop b" afterward whenever buse, options.useXstack, and
+optimize.codeSize are all set. Because genCall() does not know how many
+registers unsaveRegisters() will restore, the new guard also emits
+"push b" and "pop b" (4 unneeded bytes) under --opt-code-size when only
+one register is restored inline without calling sdcc_xpop_regs.
+
+Add regression tests in support/regression/tests/bug-4253.c and
+support/regression/tests/bug-4254.c covering char and int call results
+tested across saved registers, with and without #pragma opt_code_size.
+Of the regression variants, only mcs51-xstack-auto passes --xstack.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/mcs51/gen.c                     | 13 ++++-
  support/regression/tests/bug-4253.c | 81 +++++++++++++++++++++++++++++
- support/regression/tests/bug-4254.c | 66 +++++++++++++++++++++++
- 3 files changed, 159 insertions(+), 1 deletion(-)
+ support/regression/tests/bug-4254.c | 65 +++++++++++++++++++++++
+ 3 files changed, 158 insertions(+), 1 deletion(-)
  create mode 100644 support/regression/tests/bug-4253.c
  create mode 100644 support/regression/tests/bug-4254.c
 
 diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
-index 56b699a18..f0d7a3b28 100644
+index 93ac84d7f..5230de7ea 100644
 --- a/src/mcs51/gen.c
 +++ b/src/mcs51/gen.c
-@@ -4118,6 +4118,8 @@ genCall (iCode * ic)
+@@ -4117,6 +4117,8 @@ genCall (iCode * ic)
    bool swapBanks = false;
    bool accuse = false;
    bool accPushed = false;
@@ -51,7 +69,7 @@ index 56b699a18..f0d7a3b28 100644
    bool resultInF0 = false;
    bool assignResultGenerated = false;
  
-@@ -4248,7 +4250,8 @@ genCall (iCode * ic)
+@@ -4247,7 +4249,8 @@ genCall (iCode * ic)
        _G.accInUse--;
  
        assignResultValue (IC_RESULT (ic), IC_LEFT (ic));
@@ -61,20 +79,20 @@ index 56b699a18..f0d7a3b28 100644
        assignResultGenerated = true;
  
        freeAsmop (IC_RESULT (ic), NULL, ic, true);
-@@ -4307,6 +4310,12 @@ genCall (iCode * ic)
+@@ -4306,6 +4309,12 @@ genCall (iCode * ic)
            emitpush ("acc");
            accPushed = true;
          }
 +      if (buse && options.useXstack && optimize.codeSize)
 +        {
-+          /* sdcc_xpop_regs takes a part of its register mask in b */
++          /* Calling sdcc_xpop_regs clobbers b with the low byte of the mask. */
 +          emitpush ("b");
 +          bPushed = true;
 +        }
        unsaveRegisters (ic);
      }
  
-@@ -4320,6 +4329,8 @@ genCall (iCode * ic)
+@@ -4319,6 +4328,8 @@ genCall (iCode * ic)
        freeAsmop (IC_RESULT (ic), NULL, ic, true);
      }
  
@@ -85,15 +103,15 @@ index 56b699a18..f0d7a3b28 100644
  }
 diff --git a/support/regression/tests/bug-4253.c b/support/regression/tests/bug-4253.c
 new file mode 100644
-index 000000000..efb6137f6
+index 000000000..5d53a0e21
 --- /dev/null
 +++ b/support/regression/tests/bug-4253.c
 @@ -0,0 +1,81 @@
 +/* bug-4253.c
-+   A function tests the char result of a call while registers are in use
-+   at the call. With --xstack, the mcs51 port restores the registers from
-+   the external stack through A after the call, and the result of the call
-+   is in A for the conditional jump.
++   Test branching on a char return value while registers are live across
++   the call. On mcs51 under --xstack, restoring saved registers from the
++   external stack uses A and must not clobber a return value kept in A
++   for the branch.
 + */
 +
 +#include <testfwk.h>
@@ -106,7 +124,7 @@ index 000000000..efb6137f6
 +  return digits[k];
 +}
 +
-+/* One register is in use at the call. */
++/* Branch on a char return value with one register live across the call. */
 +static unsigned char
 +first (void)
 +{
@@ -121,7 +139,7 @@ index 000000000..efb6137f6
 +  return i;
 +}
 +
-+/* The call is in the condition of the loop. */
++/* Test a negated char return value directly in the loop condition. */
 +static unsigned char
 +firstWhile (void)
 +{
@@ -132,7 +150,7 @@ index 000000000..efb6137f6
 +  return i;
 +}
 +
-+/* Several registers are in use at the call. */
++/* Branch on a char return value with multiple registers live across the call. */
 +static unsigned int
 +sumOfIndexes (unsigned char from, unsigned char to)
 +{
@@ -147,7 +165,7 @@ index 000000000..efb6137f6
 +
 +#pragma opt_code_size
 +
-+/* With --opt-code-size, a library function restores several registers. */
++/* Exercise the sdcc_xpop_regs restore path with multiple live registers. */
 +static unsigned int
 +sumOfIndexesSize (unsigned char from, unsigned char to)
 +{
@@ -172,16 +190,15 @@ index 000000000..efb6137f6
 +}
 diff --git a/support/regression/tests/bug-4254.c b/support/regression/tests/bug-4254.c
 new file mode 100644
-index 000000000..472d4124b
+index 000000000..621c9faec
 --- /dev/null
 +++ b/support/regression/tests/bug-4254.c
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,65 @@
 +/* bug-4254.c
-+   A function tests the int result of a call for zero while registers are
-+   in use at the call. The mcs51 port has the result in A and B for the
-+   test. With --xstack, it restores the registers from the external stack
-+   after the call, through A or with a library function that takes its
-+   arguments in A and B.
++   Test branching on an int return value for zero while registers are
++   live across the call. On mcs51, the zero test keeps the result in A
++   and B, and --xstack register restores overwrite A (inline) or both A
++   and B (via sdcc_xpop_regs under --opt-code-size).
 + */
 +
 +#include <testfwk.h>
@@ -202,7 +219,7 @@ index 000000000..472d4124b
 +  usedB = b;
 +}
 +
-+/* a is in registers at the call of get(). */
++/* Keep 16-bit parameter a live in two registers across the call to get(). */
 +static unsigned char
 +test (unsigned int a, unsigned int b, unsigned char k)
 +{
@@ -214,7 +231,7 @@ index 000000000..472d4124b
 +
 +#pragma opt_code_size
 +
-+/* With --opt-code-size, a library function restores the registers. */
++/* Exercise the sdcc_xpop_regs restore path, which clobbers both A and B. */
 +static unsigned char
 +testSize (unsigned int a, unsigned int b, unsigned char k)
 +{

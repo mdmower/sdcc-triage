@@ -1,29 +1,91 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 23 Dec 2026 02:26:01 -0800
-Subject: [PATCH] [bugs #4383] Compare case values by their whole values
+Subject: [PATCH] [bugs #4383] Preserve full width of switch case values
 
-createCase() and createCaseRange() read each case value as an int of the host. Two case values with equal low 32 bits, such as 0 and 0x100000000 in a switch statement on a long long, got error 56 for a duplicate label. A case range across 0x80000000 on an unsigned long got warning 300 for an empty range. A range above 32 bits matched the values of its low 32 bits. geniCodeSwitch() compared a constant condition with the case values as int too.
+In src/SDCCast.c, createCase() and createCaseRange() cast every case
+value to host int via "(int) ulFromVal (...)", discarding all bits above
+bit 31 and treating bit 31 as a sign bit. They sort swVals, check for
+duplicate and overlapping cases, build range-bound literals, and format
+case labels from that truncated int. In src/SDCCicode.c,
+geniCodeSwitch() likewise truncates case values and constant switch
+conditions to host int when naming labels, checking adjacent cases, and
+dispatching constant conditions, while geniCodeJumpTable() reads case
+values as host long, which is 32 bits on some hosts. As a result,
+distinct 64-bit cases sharing the same low 32 bits (such as "case
+0x100000000ULL:" and "case 0ULL:" on an unsigned long long) fail with
+error 56 for a duplicate case label; a range crossing 0x80000000 on an
+unsigned long (such as "case 0x7ffffff0 ... 0x80000010:") triggers
+warning 300 as an empty range and matches nothing; and a range above 32
+bits (such as "case 0x100000000ULL ... 0x100000003ULL:") compiles
+without diagnostic but matches 0 through 3 instead of 0x100000000
+through 0x100000003.
 
-The new function compareCaseVals() compares two constants by value, with the signedness of each type, and createCase() orders the switch values with it. caseLabelName() makes the name of a case label from the whole value. A bound of a case range that long does not have is an unsigned long, a long long, or an unsigned long long constant, the first of these types that has the value. geniCodeJumpTable() reads the case values as long long. It read them as long, which has 32 bits for some hosts.
+Compare, store, and label switch cases using their full 64-bit values
+and signedness. Add compareCaseVals() to order integer constants
+accurately across signed and unsigned types, and use it in createCase()
+and createCaseRange() to sort swVals and reject duplicates and overlaps.
+Add caseLabelName() to format case labels from the full signed or
+unsigned 64-bit value, and call it from createCase(), geniCodeSwitch(),
+and ast_print() (printing full 64-bit hex values in ast_print()). Add
+caseRangeVal() to build a range-bound constant whose type fits its value
+rather than mirroring the source literal's type: a signed type from
+valueFromLit() when the value fits in target long, otherwise the first
+of target unsigned long, long long, or unsigned long long that holds the
+value. In geniCodeJumpTable(), read case values as long long and decline
+to build a jump table when an unsigned maximum value is at least 2^63
+(and therefore negative as long long). In geniCodeSwitch(), check case
+adjacency with ullFromVal() and dispatch constant conditions by
+comparing the low 64 bits when the condition is wider than 32 bits and
+the low 32 bits otherwise.
 
-By the int reading, a bound from 0x80000000 to 0xffffffff was a value below 0, which is its conversion to a signed type of 32 bits. For a range with such a bound, createCaseRange() now takes the type of the condition from a copy of the condition. If the type has at most 32 bits, it converts both bounds to unsigned long for an unsigned type of 32 bits, and to long for another type, as the int reading did. case 0xfffffff0 ... 5 on a long stays the range from -16 to 5, and case 0x7ffffff0 ... 0x80000010 on a long stays empty. For a wider type the bounds keep their values, and case 0xfffffff0 ... 5 on a long long is empty and gets warning 300.
+Preserve the existing 32-bit behavior when a case range has a bound in
+0x80000000 through 0xffffffff, which wrapped to negative values under
+the old int cast. When either bound lies in that interval, determine the
+condition's type in createCaseRange() by calling typeofOp() on a copy of
+swStat->left via copyAst(), since the condition is not yet decorated
+during parsing. If the condition type is at most 32 bits wide, convert
+both bounds to target unsigned long for a 32-bit unsigned condition and
+to target long otherwise. On 32-bit long, "case 0xfffffff0 ... 5:" stays
+-16 through 5 and "case 0x7ffffff0 ... 0x80000010:" stays empty, while
+on 32-bit unsigned long, "case 0x7ffffff0 ... 0x80000010:" now matches
+its 33 values. On conditions wider than 32 bits, keep the bounds as
+written: on long long, "case 0xfffffff0 ... 5:" now warns as empty and
+"case -5 ... 0xfffffffe:" matches -5 through 4294967294, matching GCC.
 
-Two cases stay an error when the conversion to the type of the condition gives them a value in common, such as -1 and 0xffffffff for a long. createCase() does not look at the type of the condition. checkCaseClash() records that two cases have a value in common after a conversion to 64 bits or to 32 bits, and decorateType() reports error 56 when the type of the condition has at most that many bits. For a constant condition of more than 32 bits, geniCodeSwitch() compares the low 64 bits of the condition and of the case values. For a narrower one it compares their low 32 bits, as it did.
+Preserve error 56 when distinct case values collide after conversion to
+the condition's type, such as -1 and 0xffffffff on a 32-bit long.
+Because createCase() runs before the condition's type is known, add
+checkCaseClash() to record in new swClashBits, swClashFile, and
+swClashLine fields on the switch AST node (copied in copyAstValues())
+whether any cases or ranges overlap after truncation to 64 or 32 bits,
+and report error 56 in decorateType() when the condition's type is no
+wider than swClashBits. This clash check covers 64-bit and 32-bit
+conversions only; collisions specific to narrower types (such as -1 and
+0xffff, or 0 and 0x10000, on 16-bit unsigned int for mcs51) remain
+undiagnosed, and ranges whose bounds change value on conversion to the
+condition's type do not receive a diagnostic.
+
+Add support/regression/tests/bug-4383.c covering 64-bit cases sharing
+low 32 bits, 64-bit signed and unsigned ranges, 32-bit ranges with
+bounds in 0x80000000 through 0xffffffff, and constant conditions; and
+add support/valdiag/tests/bug-4383.c testing valid cases and ranges
+alongside duplicate, overlap, and empty-range diagnostics across 32-bit
+and 64-bit types.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCast.c                       | 170 +++++++++++--
+ src/SDCCast.c                       | 163 +++++++++++--
  src/SDCCast.h                       |   4 +
- src/SDCCicode.c                     |  51 ++--
- support/regression/tests/bug-4383.c | 365 ++++++++++++++++++++++++++++
- support/valdiag/tests/bug-4383.c    | 275 +++++++++++++++++++++
- 5 files changed, 816 insertions(+), 49 deletions(-)
+ src/SDCCicode.c                     |  50 ++--
+ support/regression/tests/bug-4383.c | 362 ++++++++++++++++++++++++++++
+ support/valdiag/tests/bug-4383.c    | 272 +++++++++++++++++++++
+ 5 files changed, 802 insertions(+), 49 deletions(-)
  create mode 100644 support/regression/tests/bug-4383.c
  create mode 100644 support/valdiag/tests/bug-4383.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 17bc7c58f..6bd60ad26 100644
+index 8ca52efc6..a0270e48c 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
 @@ -213,6 +213,9 @@ copyAstValues (ast *dest, ast *src, bool markInlineStatics)
@@ -36,26 +98,25 @@ index 17bc7c58f..6bd60ad26 100644
        break;
  
      case INLINEASM:
-@@ -7466,6 +7469,10 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -7457,6 +7460,10 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
            werrorfl (tree->filename, tree->lineno, E_SWITCH_NON_INTEGER);
            goto errorTreeReturn;
          }
-+      /* no two cases may have a value in common after the */
-+      /* conversion to the promoted type of the condition  */
++      /* Report cases that collide after conversion to the condition */
++      /* type, recorded during parsing before that type is known.    */
 +      if (tree->values.switchVals.swClashBits >= (int) bitsForType (LTYPE (tree)))
 +        werrorfl (tree->values.switchVals.swClashFile, tree->values.switchVals.swClashLine, E_DUPLICATE_LABEL, "case");
        LRVAL (tree) = 1;
        TTYPE (tree) = TETYPE (tree) = NULL;
        return tree;
-@@ -7831,13 +7838,90 @@ createLabel (symbol * label, ast * stmnt)
+@@ -7822,13 +7829,86 @@ createLabel (symbol * label, ast * stmnt)
    return rValue;
  }
  
 +/*-----------------------------------------------------------------*/
-+/* compareCaseVals - compares the values of two integer constants  */
-+/*                   of any types. The result is below 0, 0, or    */
-+/*                   above 0 for a first value below, equal to, or */
-+/*                   above the second.                             */
++/* compareCaseVals - compares two integer constants by full value  */
++/*                   and signedness, returning -1, 0, or 1 when a  */
++/*                   is less than, equal to, or greater than b.    */
 +/*-----------------------------------------------------------------*/
 +static int
 +compareCaseVals (const value * a, const value * b)
@@ -70,8 +131,8 @@ index 17bc7c58f..6bd60ad26 100644
 +}
 +
 +/*-----------------------------------------------------------------*/
-+/* caseLabelName - the name of the label of a case of a switch     */
-+/*                 statement, for the caller to free               */
++/* caseLabelName - formats a switch case label name; caller must   */
++/*                 free the returned string with dbuf_free().      */
 +/*-----------------------------------------------------------------*/
 +char *
 +caseLabelName (const ast * swStat, const value * caseVal)
@@ -90,13 +151,10 @@ index 17bc7c58f..6bd60ad26 100644
 +}
 +
 +/*-----------------------------------------------------------------*/
-+/* checkCaseClash - records in swStat that the case with the       */
-+/*                  values from low to high, which is at caseVal,  */
-+/*                  and another case have a value in common after  */
-+/*                  a conversion to a type of 64 bits or of 32     */
-+/*                  bits. The conversion keeps the low bits of a   */
-+/*                  value. The type of the condition is not known  */
-+/*                  yet.                                           */
++/* checkCaseClash - records in swStat whether [low, high] (at      */
++/*                  caseVal) overlaps an existing case after       */
++/*                  truncation to 64 or 32 bits; reporting waits   */
++/*                  until decorateType() knows the condition type. */
 +/*-----------------------------------------------------------------*/
 +static void
 +checkCaseClash (ast * swStat, const ast * caseVal, const value * low, const value * high)
@@ -139,7 +197,7 @@ index 17bc7c58f..6bd60ad26 100644
    ast *rexpr;
    value *val;
  
-@@ -7871,8 +7955,7 @@ createCase (ast * swStat, ast * caseVal, ast * stmnt)
+@@ -7862,8 +7942,7 @@ createCase (ast * swStat, ast * caseVal, ast * stmnt)
      {
        /* also order the cases according to value */
        value *pval = NULL;
@@ -149,23 +207,23 @@ index 17bc7c58f..6bd60ad26 100644
          {
            pval = val;
            val = val->next;
-@@ -7885,7 +7968,7 @@ createCase (ast * swStat, ast * caseVal, ast * stmnt)
+@@ -7875,7 +7954,7 @@ createCase (ast * swStat, ast * caseVal, ast * stmnt)
+           pval->next = caseVal->opval.val;
          }
-       /* the same value, or the end of a case */
-       /* range that has the current value     */
+       /* duplicate value, or val ends a range enclosing this case */
 -      else if ((int) ulFromVal (val) == cVal || val->caseRangeEnd)
 +      else if (!compareCaseVals (val, caseVal->opval.val) || val->caseRangeEnd)
          {
            werrorfl (caseVal->filename, caseVal->lineno, E_DUPLICATE_LABEL, "case");
            return NULL;
-@@ -7906,17 +7989,48 @@ createCase (ast * swStat, ast * caseVal, ast * stmnt)
+@@ -7896,17 +7975,46 @@ createCase (ast * swStat, ast * caseVal, ast * stmnt)
  
      }
  
 -  /* create the case label   */
 -  dbuf_init (&dbuf, 128);
 -  dbuf_printf (&dbuf, "_case_%d_%d", swStat->values.switchVals.swNum, (int) ulFromVal (caseVal->opval.val));
-+  /* another case can have the value after a conversion */
++  /* Record any 32-bit or 64-bit collision with existing cases. */
 +  checkCaseClash (swStat, caseVal, caseVal->opval.val, caseVal->opval.val);
  
 -  rexpr = createLabel (newSymbol (dbuf_c_str (&dbuf), 0), stmnt);
@@ -180,15 +238,13 @@ index 17bc7c58f..6bd60ad26 100644
  }
  
 +/*----------------------------------------------------------------------*/
-+/* caseRangeVal - a constant for a bound of a case range. It has the    */
-+/*                value of val, and its type does not depend on the     */
-+/*                type of val. The type is signed if long has the       */
-+/*                value. A value above that is unsigned long, so that   */
-+/*                the comparison with a condition of 32 bits has 32     */
-+/*                bits, and else long long or unsigned long long.       */
-+/*                With wrap below 0, a value that unsigned long has is  */
-+/*                converted to long first, and with wrap above 0, a     */
-+/*                value that long has is converted to unsigned long.    */
++/* caseRangeVal - builds a constant for a case range bound, choosing    */
++/*                its type by value: signed via valueFromLit() if it    */
++/*                fits in long, else unsigned long (keeping 32-bit      */
++/*                comparisons 32-bit), long long, or unsigned long      */
++/*                long. When wrap < 0, values fitting in unsigned long  */
++/*                are first cast to long; when wrap > 0, values fitting */
++/*                in long are first cast to unsigned long.              */
 +/*----------------------------------------------------------------------*/
 +static value *
 +caseRangeVal (const value * val, int wrap)
@@ -212,7 +268,7 @@ index 17bc7c58f..6bd60ad26 100644
  /*----------------------------------------------------------------------*/
  /* createCaseRange - generates the parsetree for a case range statement */
  /*----------------------------------------------------------------------*/
-@@ -7952,9 +8066,23 @@ createCaseRange (ast * swStat, ast * caseValLow, ast * caseValHigh, ast * stmnt)
+@@ -7942,9 +8050,22 @@ createCaseRange (ast * swStat, ast * caseValLow, ast * caseValHigh, ast * stmnt)
        return NULL;
      }
  
@@ -221,11 +277,10 @@ index 17bc7c58f..6bd60ad26 100644
 -  if (cValLow > cValHigh)
 +  lowVal = caseRangeVal (caseValLow->opval.val, 0);
 +  highVal = caseRangeVal (caseValHigh->opval.val, 0);
-+  /* A bound from 0x80000000 to 0xffffffff is below 0 after a conversion */
-+  /* to a signed type of 32 bits. If the type of the condition has at    */
-+  /* most 32 bits, both bounds are converted to unsigned long for an     */
-+  /* unsigned type of 32 bits, and to long for another type. For a wider */
-+  /* type they keep their values.                                        */
++  /* When a bound lies in 0x80000000..0xffffffff (negative as signed   */
++  /* 32-bit) and the condition is at most 32 bits wide, convert both   */
++  /* bounds to unsigned long for a 32-bit unsigned condition and to    */
++  /* long otherwise. Wider conditions leave both bounds unchanged.     */
 +  if (ullFromVal (lowVal) - 0x80000000ull < 0x80000000ull || ullFromVal (highVal) - 0x80000000ull < 0x80000000ull)
 +    {
 +      sym_link *ctype = swStat ? typeofOp (copyAst (swStat->left)) : NULL;
@@ -239,17 +294,17 @@ index 17bc7c58f..6bd60ad26 100644
      {
        werrorfl (caseValLow->filename, caseValLow->lineno, W_CASE_RANGE_EMPTY);
        return NULL;
-@@ -7962,22 +8090,21 @@ createCaseRange (ast * swStat, ast * caseValLow, ast * caseValHigh, ast * stmnt)
+@@ -7952,22 +8073,21 @@ createCaseRange (ast * swStat, ast * caseValLow, ast * caseValHigh, ast * stmnt)
  
-   /* the range is a case for its first value, which has the */
-   /* label, and its last value follows in the switch values */
+   /* store the range as one case for its lower bound, */
+   /* followed in swVals by its upper bound */
 -  lowVal = valueFromLit (cValLow);
    rexpr = createCase (swStat, newAst_VALUE (lowVal), stmnt);
 -  if (!rexpr || cValLow == cValHigh)
 +  if (!rexpr || !compareCaseVals (lowVal, highVal))
      return rexpr;
  
-   /* no other case may have a value of the range */
+   /* reject overlap with any existing case up to the upper bound */
 -  if (lowVal->next && (int) ulFromVal (lowVal->next) <= cValHigh)
 +  if (lowVal->next && compareCaseVals (lowVal->next, highVal) <= 0)
      {
@@ -265,7 +320,7 @@ index 17bc7c58f..6bd60ad26 100644
  
    return rexpr;
  }
-@@ -10096,18 +10223,17 @@ ast_print (ast * tree, FILE * outfile, int indent)
+@@ -10080,18 +10200,17 @@ ast_print (ast * tree, FILE * outfile, int indent)
          ast_print (tree->left, outfile, 0);
          for (val = tree->values.switchVals.swVals; val; val = val->next)
            {
@@ -290,16 +345,16 @@ index 17bc7c58f..6bd60ad26 100644
          ast_print (tree->right, outfile, indent);
        }
 diff --git a/src/SDCCast.h b/src/SDCCast.h
-index 8a55dc56b..ce1e7f9c5 100644
+index 263391909..2ff4797b6 100644
 --- a/src/SDCCast.h
 +++ b/src/SDCCast.h
 @@ -92,6 +92,9 @@ typedef struct ast
        int swDefault;            /* default if present       */
        int swNum;                /* switch number            */
        char *swSuffix;
-+      int swClashBits;          /* two cases have a value in common after */
-+      const char *swClashFile;  /* a conversion to a type of at most this */
-+      int swClashLine;          /* many bits, and the second case is here */
++      int swClashBits;          /* max clash width (0, 32, or 64 bits) */
++      const char *swClashFile;  /* source file of the clashing case    */
++      int swClashLine;          /* source line of the clashing case    */
      }
      switchVals;
      /* if for then for values */
@@ -312,13 +367,13 @@ index 8a55dc56b..ce1e7f9c5 100644
  ast *createCaseRange (ast *, ast *, ast *, ast *);
  ast *createDefault (ast *, ast *, ast *);
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index 28099a809..c7e1d00c2 100644
+index 6f7d30e49..d9ba33105 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
-@@ -4318,18 +4318,19 @@ geniCodeJumpTable (operand * cond, value * caseVals, ast * tree)
+@@ -4319,18 +4319,19 @@ geniCodeJumpTable (operand * cond, value * caseVals, ast * tree)
    /* and decides later whether it is worth it */
-   /* A case range has two values in the list, so that it counts */
-   /* as the two comparisons that it takes without a jump table. */
+   /* Each case range occupies two nodes in the list, matching */
+   /* the two comparisons emitted when no jump table is built. */
 -  min = (long) ullFromVal (vch = caseVals);
 +  min = (long long) ullFromVal (vch = caseVals);
  
@@ -333,12 +388,12 @@ index 28099a809..c7e1d00c2 100644
  
    // Can't really handle jump tables with huge boundaries.
 -  if (min < -(1 << 30) || max > (1 << 30))
-+  // A highest value that long long does not have is below 0 here.
++  // Unsigned case values >= 2^63 wrap negative when read as long long.
 +  if (min < -(1 << 30) || max > (1 << 30) || (max < 0 && SPEC_USIGN (maxVal->etype)))
      return 0;
  
    /* Exit if the range is too large to handle with a jump table. */
-@@ -4425,7 +4426,7 @@ geniCodeJumpTable (operand * cond, value * caseVals, ast * tree)
+@@ -4426,7 +4427,7 @@ geniCodeJumpTable (operand * cond, value * caseVals, ast * tree)
  
    /* Build the list of labels for the jump table. */
    vch = caseVals;
@@ -347,8 +402,8 @@ index 28099a809..c7e1d00c2 100644
    for (long long i = min; i <= max; i++)
      {
        if (vch && t == i)
-@@ -4441,12 +4442,12 @@ geniCodeJumpTable (operand * cond, value * caseVals, ast * tree)
-           /* A case range: the same label for its other values. */
+@@ -4442,12 +4443,12 @@ geniCodeJumpTable (operand * cond, value * caseVals, ast * tree)
+           /* Case range: reuse that label for the remaining values. */
            if (vch && vch->caseRangeEnd)
              {
 -              for (t = (long) ullFromVal (vch); i < t; i++)
@@ -362,7 +417,7 @@ index 28099a809..c7e1d00c2 100644
          }
        else
          {
-@@ -4543,33 +4544,31 @@ geniCodeSwitch (ast * tree, int lvl)
+@@ -4543,33 +4544,30 @@ geniCodeSwitch (ast * tree, int lvl)
    value *caseVals = tree->values.switchVals.swVals;
    symbol *trueLabel, *falseLabel;
    struct dbuf_s dbuf;
@@ -374,9 +429,8 @@ index 28099a809..c7e1d00c2 100644
    if (IS_LITERAL (getSpec (operandType (cond))))
      {
 -      int switchVal, caseVal, caseValHigh;
-+      /* A case has the value of the condition if a conversion to a  */
-+      /* type of 64 bits makes them equal, or a conversion to a type */
-+      /* of 32 bits if the condition has at most 32 bits.            */
++      /* Match using all 64 bits when the constant condition is wider */
++      /* than 32 bits, and the low 32 bits otherwise.                 */
 +      unsigned long long mask = bitsForType (operandType (cond)) > 32 ? ~0ull : 0xffffffffull;
 +      unsigned long long switchVal = ullFromVal (OP_VALUE (cond));
  
@@ -386,7 +440,7 @@ index 28099a809..c7e1d00c2 100644
 -          caseVal = caseValHigh = (int) ulFromVal (caseVals);
 +          value *caseVal = caseVals;
 +
-           /* a case range has the label of its first value */
+           /* Range labels are named after their lower bound. */
            if (caseVals->next && caseVals->next->caseRangeEnd)
 +            caseVals = caseVals->next;
 +          if (((switchVal - ullFromVal (caseVal)) & mask) <= ullFromVal (caseVals) - ullFromVal (caseVal))
@@ -409,7 +463,7 @@ index 28099a809..c7e1d00c2 100644
                geniCodeGoto (trueLabel);
                goto jumpTable;
              }
-@@ -4601,11 +4600,9 @@ geniCodeSwitch (ast * tree, int lvl)
+@@ -4601,11 +4599,9 @@ geniCodeSwitch (ast * tree, int lvl)
    /* for the cases defined do */
    while (caseVals)
      {
@@ -422,9 +476,9 @@ index 28099a809..c7e1d00c2 100644
 +      trueLabel = newiTempLabel (name);
 +      dbuf_free (name);
  
-       /* The condition cannot be below this case here if the case has */
-       /* the lowest value of the type, or if the cases before it have */
-@@ -4627,7 +4624,7 @@ geniCodeSwitch (ast * tree, int lvl)
+       /* Cases are tested in ascending order, so cond cannot be below */
+       /* this case once a case reaches the type's minimum and later   */
+@@ -4627,7 +4623,7 @@ geniCodeSwitch (ast * tree, int lvl)
            ADDTOCHAIN (ic);
          }
  
@@ -435,13 +489,13 @@ index 28099a809..c7e1d00c2 100644
      }
 diff --git a/support/regression/tests/bug-4383.c b/support/regression/tests/bug-4383.c
 new file mode 100644
-index 000000000..5f0f63942
+index 000000000..f0e2d6dd8
 --- /dev/null
 +++ b/support/regression/tests/bug-4383.c
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,362 @@
 +/** bug-4383.c
-+    Case values and case ranges whose values need more than 32 bits, or
-+    whose bounds are on both sides of 0x80000000.
++    Switch cases and case ranges wider than 32 bits, or with bounds
++    crossing 0x80000000.
 + */
 +
 +#include <testfwk.h>
@@ -463,7 +517,7 @@ index 000000000..5f0f63942
 +int32_t s32;
 +uint32_t u32;
 +
-+/* Two case values with equal low 32 bits */
++/* Distinct 64-bit case values that share the same low 32 bits. */
 +static unsigned char
 +low32 (void)
 +{
@@ -480,7 +534,7 @@ index 000000000..5f0f63942
 +    }
 +}
 +
-+/* A range above 32 bits, and a range across 0x8000000000000000 */
++/* Unsigned 64-bit ranges above 32 bits and across 0x8000000000000000. */
 +static unsigned char
 +range64 (void)
 +{
@@ -519,7 +573,7 @@ index 000000000..5f0f63942
 +    }
 +}
 +
-+/* A range across 0x80000000, and a range that ends at the highest value */
++/* Unsigned 32-bit ranges across 0x80000000 and up to 0xffffffff. */
 +static unsigned char
 +range32 (void)
 +{
@@ -534,8 +588,7 @@ index 000000000..5f0f63942
 +    }
 +}
 +
-+/* Bounds above the highest value of a signed condition of 32 bits. The
-+   conversion to the type of the condition makes them negative */
++/* Bounds in 0x80000000..0xffffffff wrapped to negative on int32_t. */
 +static unsigned char
 +unsignedBounds (void)
 +{
@@ -550,8 +603,7 @@ index 000000000..5f0f63942
 +    }
 +}
 +
-+/* One bound above the highest value of a signed condition of 32 bits, and
-+   the other bound is not converted */
++/* One bound in 0x80000000..0xffffffff and one in int32_t range. */
 +static unsigned char
 +signedBounds (void)
 +{
@@ -566,8 +618,7 @@ index 000000000..5f0f63942
 +    }
 +}
 +
-+/* One bound below 0 with an unsigned condition of 32 bits. The conversion
-+   to the type of the condition puts this bound above 0x7fffffff */
++/* Negative bounds wrapped above 0x7fffffff on uint32_t. */
 +static unsigned char
 +convertedBounds (void)
 +{
@@ -582,7 +633,7 @@ index 000000000..5f0f63942
 +    }
 +}
 +
-+/* The condition is a constant */
++/* Constant 64-bit controlling expression. */
 +static unsigned char
 +constant64 (void)
 +{
@@ -599,7 +650,7 @@ index 000000000..5f0f63942
 +    }
 +}
 +
-+/* The conversion to the type of the condition makes the values equal */
++/* Constant controlling expressions matching after type conversion. */
 +static unsigned char
 +constantConverted (void)
 +{
@@ -806,15 +857,14 @@ index 000000000..5f0f63942
 +#endif
 diff --git a/support/valdiag/tests/bug-4383.c b/support/valdiag/tests/bug-4383.c
 new file mode 100644
-index 000000000..c58da54ad
+index 000000000..7433db58c
 --- /dev/null
 +++ b/support/valdiag/tests/bug-4383.c
-@@ -0,0 +1,275 @@
+@@ -0,0 +1,272 @@
 +/* bug-4383.c
 +
-+   Case values are compared by their whole values. Values that differ above
-+   bit 31 are different cases for a condition of more than 32 bits, and a
-+   case range may have 0x7fffffff and 0x80000000.
++   Verify duplicate, overlap, and empty-range diagnostics for 32-bit and
++   64-bit switch cases and case ranges.
 + */
 +
 +long long x;
@@ -831,7 +881,7 @@ index 000000000..c58da54ad
 +#endif
 +
 +#ifdef TEST1
-+/* Case values with equal low 32 bits are valid. */
++/* Distinct 64-bit cases sharing low 32 bits compile cleanly. */
 +char foo (void)
 +{
 +  switch (x)
@@ -853,7 +903,7 @@ index 000000000..c58da54ad
 +#endif
 +
 +#ifdef TEST2
-+/* One value above 32 bits in two cases, with two types. */
++/* Duplicate 64-bit case values with different signedness. */
 +char foo (void)
 +{
 +  switch (x)
@@ -869,7 +919,7 @@ index 000000000..c58da54ad
 +#endif
 +
 +#ifdef TEST3
-+/* A case inside an earlier range above 32 bits. */
++/* Single case falling inside an earlier 64-bit range. */
 +char foo (void)
 +{
 +  switch (x)
@@ -885,7 +935,7 @@ index 000000000..c58da54ad
 +#endif
 +
 +#ifdef TEST4
-+/* A range that starts inside an earlier range above 32 bits. */
++/* Two 64-bit ranges overlapping at a shared endpoint. */
 +char foo (void)
 +{
 +  switch (u)
@@ -901,8 +951,8 @@ index 000000000..c58da54ad
 +#endif
 +
 +#ifdef TEST5
-+/* Ranges across 0x80000000 and across 0x8000000000000000 are valid, and so
-+   are cases with the low 32 bits of their values. */
++/* Valid ranges across 0x80000000 and 0x8000000000000000, alongside
++   32-bit cases matching only the low 32 bits of those ranges. */
 +char foo (void)
 +{
 +  switch (w)
@@ -933,7 +983,7 @@ index 000000000..c58da54ad
 +#endif
 +
 +#ifdef TEST6
-+/* A range whose first value is above its last value is empty. */
++/* Empty range with lower bound greater than upper bound. */
 +char foo (void)
 +{
 +  switch (w)
@@ -960,7 +1010,7 @@ index 000000000..c58da54ad
 +#endif
 +
 +#ifdef TEST8
-+/* The conversion to a type of at most 32 bits makes these values equal. */
++/* Values that collide once converted to at most 32 bits. */
 +char foo (void)
 +{
 +  switch (i)
@@ -976,7 +1026,7 @@ index 000000000..c58da54ad
 +#endif
 +
 +#ifdef TEST9
-+/* A value of a range after the conversion to a type of 32 bits. */
++/* Case colliding with a range after 32-bit conversion. */
 +char foo (void)
 +{
 +  switch (l)
@@ -992,7 +1042,7 @@ index 000000000..c58da54ad
 +#endif
 +
 +#ifdef TEST10
-+/* The conversion to a type of 64 bits makes these values equal. */
++/* Values that collide once converted to 64 bits. */
 +char foo (void)
 +{
 +  switch (x)
@@ -1008,8 +1058,7 @@ index 000000000..c58da54ad
 +#endif
 +
 +#ifdef TEST11
-+/* A range that has a value of an earlier range after the conversion to a
-+   type of 32 bits. */
++/* Overlapping ranges after conversion to 32 bits. */
 +char foo (void)
 +{
 +  switch (w)
@@ -1025,8 +1074,8 @@ index 000000000..c58da54ad
 +#endif
 +
 +#ifdef TEST12
-+/* One bound of the range is from 0x80000000 to 0xffffffff. The conversion
-+   to the type of the condition puts the first value above the last value. */
++/* Ranges that become empty once bounds in 0x80000000..0xffffffff are
++   converted to the 32-bit condition type. */
 +char foo (void)
 +{
 +  switch (l)
@@ -1051,8 +1100,8 @@ index 000000000..c58da54ad
 +#endif
 +
 +#ifdef TEST13
-+/* The conversion to a signed type of 32 bits puts the first value of each
-+   range below its last value, and 7 is not a value of the second range. */
++/* On signed 32-bit long, wrapped bounds keep both ranges non-empty and
++   leave 7 outside the second range. */
 +char foo (void)
 +{
 +  switch (l)
@@ -1070,8 +1119,7 @@ index 000000000..c58da54ad
 +#endif
 +
 +#ifdef TEST14
-+/* With a condition of 64 bits, the bounds keep their values, and 7 is a
-+   value of the range. */
++/* On 64-bit long long, bounds do not wrap, so 7 falls inside the range. */
 +char foo (void)
 +{
 +  switch (x)

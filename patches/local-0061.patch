@@ -1,62 +1,79 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 9 Dec 2026 13:31:53 -0800
-Subject: [PATCH] [local #0061] Report a pointer that initializes an integer
- once, at the line of the initializer
+Subject: [PATCH] [local #0061] Fix pointer cast warning location and duplicate
+ warning 322
 
-Since r17399, decorateType() inserts an implicit cast when a pointer is
-assigned to an integer, and checkPtrCast() reports warnings 155 and 322
-at the cast's location. The cast got the assignment's location. In a
-function, the assignments that createIvalType() makes for the members
-and elements of an aggregate do not have a line number when they are
-decorated, and the assignments that expandInlineFuncs() makes for an
-inline function's parameters never have one. For
+Since r17399 (the fix for bug #4317), the '=' case of decorateType() in
+src/SDCCast.c inserts an implicit CAST node when a pointer is assigned
+to a non-boolean integer type and then decorates that cast.
+checkPtrCast() emits warning 155 at the cast's location for every such
+conversion, plus warning 322 when the integer type is too narrow for the
+pointer. The implicit cast copies its file and line from the '=' node.
+While createFunction() runs, noLineno is set and new nodes get line 0,
+so two kinds of '=' nodes in a function are decorated with line 0:
+aggregate member and element assignments built by createIvalType() (for
+automatic objects, compound literals, and function-scope static objects)
+and parameter assignments built by expandInlineFuncs() for inline
+functions. For code inside a function such as
+
     struct s x = {.b = p};
     unsigned a[2] = {p, 0};
     r = sizeof ((struct s){.b = p});
     r = f (p);
-where f is an inline function with an integer parameter, sdcc reported
-both warnings with the location "-:0".
 
-The cast now gets the right operand's location when the assignment
-does not have a line number. The same case of decorateType() uses the
-right operand's line number in that way for the diagnostics about
-pointer target types.
+where f is an inline function taking an integer parameter and p is a
+pointer, sdcc reports warning 155 at -:0, along with warning 322 when
+the integer type is too narrow for the pointer.
 
-ast2iCode() ran checkPtrCast() a second time for each cast of the tree,
-through geniCodeCast(). vwerror() prints a message once for each file
-and line, so the second run printed its diagnostics only when the
-tree's line numbers changed after decorateType() had run.
-gatherAutoInit() gives the tree of an initializer the declaration's
-line number. For
-    struct s x = {
-      .b = p
-    };
-sdcc therefore reported warning 322 at the line of the initializer and
-again at the line of the declaration. It reported the diagnostics of an
-explicit cast in such a list at both lines too. ast2iCode() now
-generates the cast without the second check.
+A second issue produces duplicate warning 322 diagnostics. For each CAST
+node in the AST, ast2iCode() in src/SDCCicode.c calls geniCodeCast(),
+which invokes checkPtrCast() again even though decorateType() has
+already checked every CAST node that remains in the tree. Because
+ast2iCode() passes implicit as false, the second call can emit warning
+322 but not warning 155. vwerror() suppresses a repeated diagnostic only
+when its text, file, and line all match an earlier report, so the second
+warning 322 appears whenever the node's line number changes between
+decorateType() and ast2iCode(). The duplicate appears when the first
+report is at -:0, when an initializer is on a line after its declaration
+(because gatherAutoInit() gives the initializer tree the declaration's
+line), or on a multi-line compound literal (where the second report
+lands on the literal's last line). Explicit narrow casts on a later line
+of an initializer list also receive warning 322 at both the cast's line
+and the declaration's line.
 
-Adds the valdiag test pointer-initializes-integer.c.
+In decorateType(), take the implicit CAST node's file and line from the
+right operand when the '=' node has line 0, matching how the '=' case
+already supplies a line number to diagnoseDissimilarPtrTargetTypes().
+Extract the body of geniCodeCast() into geniCodeCastChecked() with a
+checked parameter that skips checkPtrCast() when true, keep
+geniCodeCast() as a wrapper passing false for its other callers, and
+call geniCodeCastChecked() with checked set to true from the CAST case
+of ast2iCode(). Leave file-scope initializers unchanged.
+
+Add the valdiag test support/valdiag/tests/pointer-initializes-integer.c
+covering function-scope aggregate initializers, compound literals,
+inline function arguments, statement assignments, explicit casts, and
+multi-line initializer lists.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCast.c                                 |   8 +-
- src/SDCCicode.c                               |  24 +-
- .../tests/pointer-initializes-integer.c       | 209 ++++++++++++++++++
- 3 files changed, 235 insertions(+), 6 deletions(-)
+ src/SDCCicode.c                               |  23 +-
+ .../tests/pointer-initializes-integer.c       | 211 ++++++++++++++++++
+ 3 files changed, 236 insertions(+), 6 deletions(-)
  create mode 100644 support/valdiag/tests/pointer-initializes-integer.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index ca5353d7c..7c3ad9d88 100644
+index fab64275b..82269c042 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -7148,10 +7148,14 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -7146,10 +7146,14 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
        if (IS_INTEGRAL (LTYPE (tree)) && !IS_BOOLEAN (LTYPE (tree)) &&
            IS_PTR (RTYPE (tree)))
          {
-+          /* In a function, assignments that initialize a member, an element,
-+             or a parameter of an inline function do not have a line number. */
++          /* Assignments synthesized for aggregate initializers and inline
++             function parameters inside a function carry line 0 here. */
 +          ast *loc = tree->lineno ? tree : tree->right;
 +
            tree->right = newNode (CAST, newAst_LINK (copyLinkChain (LTYPE (tree))), tree->right);
@@ -69,7 +86,7 @@ index ca5353d7c..7c3ad9d88 100644
          }
  
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index 3edf420f4..e9c403aa2 100644
+index b2334b4ca..a52f9626d 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
 @@ -2099,10 +2099,12 @@ geniCodeRValue (operand * op, bool force)
@@ -78,8 +95,8 @@ index 3edf420f4..e9c403aa2 100644
  /*-----------------------------------------------------------------*/
 -/* geniCodeCast - changes the value from one type to another       */
 +/* geniCodeCastChecked - changes the value from one type to        */
-+/*                       another. CHECKED is true when             */
-+/*                       checkPtrCast() has run for this cast      */
++/*                       another; skips checkPtrCast() when        */
++/*                       checked is true                           */
  /*-----------------------------------------------------------------*/
  static operand *
 -geniCodeCast (sym_link *type, operand *op, bool implicit)
@@ -113,31 +130,32 @@ index 3edf420f4..e9c403aa2 100644
  /*-----------------------------------------------------------------*/
  /* geniCodeLabel - will create a Label                             */
  /*-----------------------------------------------------------------*/
-@@ -5045,7 +5057,11 @@ ast2iCode (ast * tree, int lvl)
+@@ -5044,7 +5056,10 @@ ast2iCode (ast * tree, int lvl)
          operand *source = geniCodeRValue (right, false);
          if (tree->values.cast.semDeref)
            recordPointerCheck (source, NULL, POINTER_DEREFERENCE);
 -        return geniCodeCast (operandType (left), source, false);
-+        /* decorateType() has run checkPtrCast() for each cast of the tree.
-+           A second run would repeat the diagnostics of a cast in an
-+           initializer at the declaration's line, which the initializer's
-+           tree gets after decorateType(). */
++        /* decorateType() has already run checkPtrCast() on every CAST node;
++           rechecking here would repeat warnings whenever a node's line number
++           changes later, as in multi-line initializers or compound literals. */
 +        return geniCodeCastChecked (operandType (left), source, false, true);
        }
  #endif
  
 diff --git a/support/valdiag/tests/pointer-initializes-integer.c b/support/valdiag/tests/pointer-initializes-integer.c
 new file mode 100644
-index 000000000..fe1774888
+index 000000000..d8d5b4b5f
 --- /dev/null
 +++ b/support/valdiag/tests/pointer-initializes-integer.c
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,211 @@
 +/* pointer-initializes-integer.c
 +
-+   A pointer that initializes an integer member, element, or parameter of
-+   an inline function without a cast gets warning 155 at the line of the
-+   initializer. It gets warning 322 at that line as well when the integer
-+   type cannot represent all values of the pointer type.
++   Verify that initializing an integer aggregate member, array element, or
++   inline function parameter with a pointer inside a function reports
++   warning 155 (and warning 322 when the integer type is too narrow for
++   the pointer) on the initializer's line. Multi-line initializers and
++   compound literals, with or without an explicit cast, must not repeat
++   warning 322 on another line.
 + */
 +
 +struct s
@@ -156,7 +174,7 @@ index 000000000..fe1774888
 +char gc;
 +unsigned long r;
 +
-+/* Members and elements of automatic objects. */
++/* Initialize automatic struct members and array elements without a cast. */
 +#ifdef TEST1
 +void
 +a1 (void)
@@ -194,7 +212,7 @@ index 000000000..fe1774888
 +}
 +#endif
 +
-+/* Members and elements of compound literals. */
++/* Initialize compound literal members and elements, including in sizeof. */
 +#ifdef TEST2
 +void
 +c1 (void)
@@ -215,7 +233,7 @@ index 000000000..fe1774888
 +}
 +#endif
 +
-+/* A member of an object with static storage duration in a function. */
++/* Initialize a function-scope static struct member without a cast. */
 +#ifdef TEST3
 +struct i
 +{
@@ -232,7 +250,7 @@ index 000000000..fe1774888
 +}
 +#endif
 +
-+/* An integer type that cannot represent all values of the pointer type. */
++/* Initialize narrow integers that cannot represent all pointer values. */
 +#ifdef TEST4
 +void
 +n1 (void)
@@ -257,7 +275,7 @@ index 000000000..fe1774888
 +}
 +#endif
 +
-+/* A parameter of an inline function. */
++/* Pass a pointer to an integer parameter of an inline function. */
 +#ifdef TEST5
 +static inline unsigned long
 +same (unsigned long u) /* IGNORE(GCC) */
@@ -272,7 +290,7 @@ index 000000000..fe1774888
 +}
 +#endif
 +
-+/* An assignment in a statement. */
++/* Assign a pointer to an integer in a statement. */
 +#ifdef TEST6
 +void
 +e1 (void)
@@ -284,7 +302,7 @@ index 000000000..fe1774888
 +}
 +#endif
 +
-+/* A cast does not need a diagnostic. */
++/* Explicit casts to a wide enough integer type produce no diagnostic. */
 +#ifdef TEST7
 +void
 +k1 (void)
@@ -296,8 +314,8 @@ index 000000000..fe1774888
 +}
 +#endif
 +
-+/* Initializers on a line after the line of the declaration or of the
-+   compound literal. Each gets its diagnostics at its own line only. */
++/* Multi-line initializers and compound literals must report warnings
++   only on the initializer or cast line, without repeating warning 322. */
 +#ifdef TEST8
 +void
 +m1 (void)

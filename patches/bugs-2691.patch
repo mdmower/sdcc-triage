@@ -1,40 +1,49 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 11 Nov 2026 00:02:08 -0800
-Subject: [PATCH] [bugs #2691] The address of an element of a nested array of
- pointers is a pointer to the element
+Subject: [PATCH] [bugs #2691] Fix address-of type for nested object-pointer
+ array elements
 
-For an array that is an array element, a structure member, or the target
-of a pointer, geniCodeArray gives the operand for an element of object
-pointer type the type of the element and marks it with aggr2ptr.
-geniCodeAddressOf treats an lvalue iTemp of pointer type as already
-having the type of the address, which holds for the operands that
-geniCodeDerefPtr and geniCodeStruct make. It did so for these aggr2ptr
-operands as well, so '&a[i][j]' kept the type of 'a[i][j]'.
+When an array of object pointers is nested in another array or a
+struct, or is reached through a pointer, geniCodeArray() produces an
+lvalue iTemp with the element's own pointer type and sets both isaddr
+and aggr2ptr. geniCodeAddressOf() in src/SDCCicode.c begins with a
+shortcut for any iTemp of pointer type, clearing isaddr and returning
+the operand without changing its type. That shortcut assumes the
+operand already carries the address type, which holds for lvalue iTemps
+from geniCodeDerefPtr() and geniCodeStruct(), but not for aggr2ptr
+operands from geniCodeArray(). Taking the address of such an element,
+as in "&a[i][j]", therefore yields the element's pointer type rather
+than a pointer to the element.
 
-Arithmetic on such an address was scaled by the size of the object the
-element points to, and '(&a[i][j])[k]' accessed an object of that type.
-Where pointer types differ in representation, the address was also
-treated as a pointer of the element's kind. Depending on the use, the
-compiler generated wrong code or stopped with an internal error, as in
-the bug report.
+With one level of indirection missing, pointer arithmetic on the
+address scales by the size of the pointed-to object (for example,
+"&arr[1][0] + 1" on "long *arr[2][2]" steps by the size of a long), and
+subscripting such as "(&a[i][j])[k]" accesses a value of the pointed-to
+type instead of a pointer element. On ports with multiple pointer
+representations, such as mcs51, SDCC also handles the address with the
+element's pointer kind, triggering the internal error "need
+pointerCode" in src/mcs51/gen.c or converting the address to a generic
+pointer with the wrong address space.
 
-geniCodeAddressOf now returns the operand with its type unchanged only
-when aggr2ptr is not set. Otherwise the rest of the function gives it
-the pointer-to-element type, as it does for elements of arithmetic
-types.
+Exclude aggr2ptr operands from the shortcut in geniCodeAddressOf() by
+checking !op->aggr2ptr. Those operands then fall through to the rest of
+the function, which builds the pointer-to-element type as already
+happens for elements of arithmetic types.
 
-Adds tests/bug-2691.c.
+Add support/regression/tests/bug-2691.c covering the reduced loop from
+the bug report, conversions of these addresses to void *, pointer
+arithmetic, subscripting, and pointer subtraction.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCicode.c                     |  5 +-
- support/regression/tests/bug-2691.c | 98 +++++++++++++++++++++++++++++
- 2 files changed, 102 insertions(+), 1 deletion(-)
+ support/regression/tests/bug-2691.c | 97 +++++++++++++++++++++++++++++
+ 2 files changed, 101 insertions(+), 1 deletion(-)
  create mode 100644 support/regression/tests/bug-2691.c
 
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index b50dab283..ddaf28ee8 100644
+index 879ce1d19..e6a16edd0 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
 @@ -3041,7 +3041,10 @@ geniCodeAddressOf (operand *op)
@@ -42,26 +51,26 @@ index b50dab283..ddaf28ee8 100644
    sym_link *opetype = getSpec (optype);
  
 -  if (IS_ITEMP (op) && IS_PTR (optype))
-+  /* Lvalue iTemps of pointer type already have the type of the address,
-+     except those that geniCodeArray marks with aggr2ptr. Those are
-+     elements of arrays of pointers and have the type of the element. */
++  /* Most pointer-type lvalue iTemps already carry the address type.
++     Operands marked aggr2ptr by geniCodeArray() carry the element's
++     own pointer type instead and must fall through to add a pointer. */
 +  if (IS_ITEMP (op) && IS_PTR (optype) && !op->aggr2ptr)
      {
        op = operandFromOperand (op);
        op->isaddr = 0;
 diff --git a/support/regression/tests/bug-2691.c b/support/regression/tests/bug-2691.c
 new file mode 100644
-index 000000000..e1a045cd0
+index 000000000..24e7a9f1a
 --- /dev/null
 +++ b/support/regression/tests/bug-2691.c
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,97 @@
 +/* bug-2691.c
-+   The address of an element of an array of pointers had the type of the
-+   element when the array was itself an array element or a struct member.
-+   On every port, the compiler scaled arithmetic on such an address by the
-+   wrong size. For mcs51, it also stopped with the internal error "need
-+   pointerCode" or converted the address to a generic pointer into the
-+   wrong address space.
++   Test taking the address of an element of an array of object pointers
++   that is nested in another array or a struct. The resulting address
++   must have a pointer-to-element type so that pointer arithmetic,
++   subscripting, subtraction, and conversions to void * work properly
++   and do not trigger "need pointerCode" or a wrong generic-pointer
++   address space on mcs51.
 + */
 +
 +#include <testfwk.h>
@@ -82,8 +91,7 @@ index 000000000..e1a045cd0
 +struct s st;
 +unsigned char one = 1;
 +
-+/* The loop of the Csmith program in the bug report, with fewer iterations
-+   and a smaller array. */
++/* Reduced Csmith loop storing through &l_15[1][0]. */
 +static unsigned char
 +fromReport (void)
 +{
@@ -108,7 +116,7 @@ index 000000000..e1a045cd0
 +  *(void **)p = v;
 +}
 +
-+/* The address is converted to void * by assignment and as an argument. */
++/* Convert element addresses to void * by assignment and in calls. */
 +static void
 +toVoid (void)
 +{

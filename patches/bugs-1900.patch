@@ -1,76 +1,93 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 9 Dec 2026 08:19:06 -0800
-Subject: [PATCH] [bugs #1900] Generate the external definition of an inline
- function at a later declaration
+Subject: [PATCH] [bugs #1900] Emit inline function when later declared extern
+ or non-inline
 
-Inline functions without static got code only when a declaration with
-extern or without inline came before their definition. For such a
-declaration after the definition, sdcc did not generate code, and the
-linker reported the function as an undefined global. For extern inline,
-sdcc also printed the internal message "todo: implement emission of
-definition for inline function after extern declaration".
+Under C99 6.7.4, a non-static inline function definition becomes an
+external definition if any file-scope declaration of that function in
+the translation unit either includes extern or omits inline, even when
+the declaration appears after the definition. In src/SDCCast.c,
+createFunction() decides at the point of definition whether to emit
+code. For an inline definition without extern or static,
+createFunction() saves the AST body in funcTree for inlining and skips
+code generation. Because nothing revisits the function when a qualifying
+file-scope declaration follows, sdcc emits no code and the linker fails
+with an undefined global. For an extern inline declaration, main() in
+src/SDCCmain.c also prints an internal "todo: implement emission of
+definition for inline function after extern declaration." diagnostic.
 
-external_declaration now calls the new createExternalDefinition() after
-a file-scope declaration that has extern or does not have inline. For
-each function in the declaration that has a body in funcTree and did
-not get code, it copies the body, calls fixupInline() on the copy, and
-calls createFunction() with it. fixupInline() adds the declarations and
-labels of the body to their tables again. Without a return label it
-keeps the return statements and does not mark the nodes as inlined.
-createFunction() does not expand the calls of inline functions in such
-a body again, because funcTree has them expanded.
+In addition, inlining a call after any later file-scope declaration of a
+non-static inline function (including another inline-only declaration)
+fails with error 20 ("Undefined identifier") for the definition's
+parameter, even when the later declaration uses the same parameter name.
+When addSymChain() in src/SDCCsymt.c processes the later declaration,
+the declaration's symbol replaces the definition's symbol in the symbol
+table; expandInlineFuncs() then looks up parameters on the declaration's
+symbol while the AST in funcTree references the definition's parameters.
 
-external_declaration reads inline and extern from the last declarator
-of the declaration, which is not in the symbol table at that point. An
-earlier declarator can be in the table already, with the default extern
-of a function, or without extern after addSymChain().
+Add createExternalDefinition() in src/SDCCast.c and call it from the
+external_declaration rule in src/SDCC.y after any file-scope declaration
+that includes extern or omits inline. Read inline and extern from the
+last declarator in the chain: earlier declarators are already entered in
+the symbol table and may have had extern defaulted or cleared by
+addSymChain(), whereas the last declarator still holds the specifiers as
+written. For each function in the declaration that has a saved funcTree
+and has not yet had code generated, restore the definition's parameters
+and source location, remove the parameters from any segment assigned
+during the definition so createFunction() can allocate them cleanly,
+re-enter the parameters into the symbol table, copy funcTree, run
+fixupInline() on the copy to re-enter block symbols and labels, and pass
+the copy to createFunction(). Update fixupInline() to keep return
+statements intact and leave AST nodes unmarked as inlined when
+inlineState.retlab is NULL. Skip expandInlineFuncs() in createFunction()
+when funcTree is already set, since calls to other inline functions are
+already expanded in the saved body. Remove the internal todo message
+from main(). Because emission happens at the later declaration rather
+than at the end of the translation unit, the pragmas and code segment
+active at that declaration apply to the emitted function.
 
-A later declaration's symbol replaces the definition's symbol in the
-symbol table, and the body uses the parameter names of the definition.
-The new symbol field funcDef has the definition's symbol.
-createExternalDefinition() and expandInlineFuncs() take the parameters
-from it. A call of an inline function after a later declaration failed
-with "Undefined identifier" for each parameter of the definition, also
-when the declaration has the parameter names of the definition.
+Store the defining symbol in a new symbol field funcDef and preserve
+funcDef across redeclarations in addSymChain(), so both
+createExternalDefinition() and expandInlineFuncs() obtain the
+definition's parameters. In deallocLocal() in src/SDCCmem.c, remove
+automatic local variables of unemitted functions from their segments.
+createFunction() allocates block variables before deciding to skip code
+generation, leaving arrays, structs, and volatile automatic objects of
+an inline-only definition in memory segments; without this cleanup,
+emitting the external definition later allocates a second copy.
 
-createFunction() allocates the objects of a body also when the function
-does not get code, and arrays, structures, and volatile objects of such
-a function got space in the output. The external definition would add a
-second copy of them. deallocLocal() now takes the automatic objects of
-a function without code out of their segments.
-
-The internal message is removed from main().
-
-Adds tests/bug-1900.c, which uses the external definition of
-inlined_function() in fwk/lib/extern1.c.
+Add support/regression/tests/bug-1900.c covering all three forms of
+later declarations, shared static objects, and multi-declarator
+declarations, reusing inlined_function() from
+support/regression/fwk/lib/extern1.c.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCC.y                           |  12 ++
- src/SDCCast.c                        |  65 ++++++++-
+ src/SDCCast.c                        |  63 +++++++-
  src/SDCCast.h                        |   1 +
  src/SDCCmain.c                       |   2 -
  src/SDCCmem.c                        |   3 +
  src/SDCCsymt.c                       |   1 +
- src/SDCCsymt.h                       |   2 +
+ src/SDCCsymt.h                       |   1 +
  support/regression/fwk/lib/extern1.c |   1 +
- support/regression/tests/bug-1900.c  | 211 +++++++++++++++++++++++++++
- 9 files changed, 292 insertions(+), 6 deletions(-)
+ support/regression/tests/bug-1900.c  | 210 +++++++++++++++++++++++++++
+ 9 files changed, 288 insertions(+), 6 deletions(-)
  create mode 100644 support/regression/tests/bug-1900.c
 
 diff --git a/src/SDCC.y b/src/SDCC.y
-index 1ead0b5e2..bc14181f6 100644
+index bf5873970..6dbb40b2d 100644
 --- a/src/SDCC.y
 +++ b/src/SDCC.y
-@@ -2655,6 +2655,16 @@ external_declaration
+@@ -2652,6 +2652,16 @@ external_declaration
          }
     | declaration
          {
-+          /* Function declarations with inline and without extern do
-+           * not require an external definition. The last declarator
-+           * is not in the symbol table yet, so it has inline and
-+           * extern as the declaration has them.
++          /* An inline declaration without extern does not trigger an
++           * external definition. Inspect the last declarator because it
++           * is not in the symbol table yet and still holds the specifiers
++           * written in the declaration.
 +           */
 +          symbol *last = $1;
 +          while (last && last->next)
@@ -80,7 +97,7 @@ index 1ead0b5e2..bc14181f6 100644
            ignoreTypedefType = 0;
            if ($1 && $1->type && IS_FUNC($1->type))
              {
-@@ -2681,6 +2691,8 @@ external_declaration
+@@ -2679,6 +2689,8 @@ external_declaration
            if (!($1 && $1->type && IFFUNC_ISBUILTIN ($1->type)))
              allocVariables ($1);
            cleanUpLevel (SymbolTab, 1);
@@ -90,21 +107,21 @@ index 1ead0b5e2..bc14181f6 100644
     | addressmod
          {
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 7711d5c5f..b07ab2481 100644
+index 3a53e6c98..b34a81b06 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -8516,7 +8516,9 @@ fixupInline (ast *tree, long level, const set *actualArgs)
+@@ -8513,7 +8513,9 @@ fixupInline (ast *tree, long level, const set *actualArgs)
  
    tree->level = level;
    tree->block = currBlockno;
 -  tree->inlined = 1;
-+  /* The tree from createExternalDefinition() stays a function body and does not have a return label */
++  /* Only mark nodes as inlined when expanding a call; external definitions have no retlab. */
 +  if (inlineState.retlab)
 +    tree->inlined = 1;
  
    /* Update symbols */
    if (IS_AST_VALUE (tree) && tree->opval.val->sym)
-@@ -8546,7 +8548,7 @@ fixupInline (ast *tree, long level, const set *actualArgs)
+@@ -8543,7 +8545,7 @@ fixupInline (ast *tree, long level, const set *actualArgs)
  
    /* Replace RETURN with optional assignment and a GOTO to the end */
    /* of the inlined function */
@@ -113,17 +130,17 @@ index 7711d5c5f..b07ab2481 100644
      {
        ast *assignTree = NULL;
        ast *gotoTree;
-@@ -8766,7 +8768,8 @@ expandInlineFuncs (ast * tree, ast * block)
+@@ -8763,7 +8765,8 @@ expandInlineFuncs (ast * tree, ast * block)
            /*     retlab:                                               */
            /*   }                                                       */
            /* }                                                         */
 -          args = FUNC_ARGS (func->type);
-+          /* Declarations after the definition can have other parameter names */
++          /* Use the definition's parameter list, which funcTree refers to. */
 +          args = FUNC_ARGS (func->funcDef->type);
            argIndex = 0;
  
            for (; args; args = args->next, argIndex++)
-@@ -8967,6 +8970,7 @@ createFunction (symbol * name, ast * body)
+@@ -8964,6 +8967,7 @@ createFunction (symbol * name, ast * body)
    noLineno++;
  
    name->lastLine = lexLineno;
@@ -131,26 +148,24 @@ index 7711d5c5f..b07ab2481 100644
    currFunc = name;
  
    /* set the stack pointer */
-@@ -8996,7 +9000,9 @@ createFunction (symbol * name, ast * body)
+@@ -8993,7 +8997,9 @@ createFunction (symbol * name, ast * body)
      werrorfl (name->fileDef, name->lineDef, W_INLINE_NAKED, name->name);
  
    inlineState.count = 0;
 -  expandInlineFuncs (body, NULL);
-+  /* The body from createExternalDefinition() is a copy of funcTree, where the calls of inline functions are expanded already */
++  /* A body from createExternalDefinition() comes from funcTree, where inline calls are already expanded. */
 +  if (!name->funcTree)
 +    expandInlineFuncs (body, NULL);
  
    gatherImplicitVariables (body, NULL); /* move implicit variables into blocks */
  
-@@ -9103,6 +9109,57 @@ skipall:
+@@ -9100,6 +9106,55 @@ skipall:
    return NULL;
  }
  
 +/*-----------------------------------------------------------------*/
-+/* createExternalDefinition - generate the code of the inline      */
-+/*                  functions in a chain of declarations that      */
-+/*                  require an external definition, when the       */
-+/*                  definition before them did not get code        */
++/* createExternalDefinition - emit external definitions for inline */
++/*                  functions in decl not yet generated            */
 +/*-----------------------------------------------------------------*/
 +void
 +createExternalDefinition (symbol *decl)
@@ -167,7 +182,7 @@ index 7711d5c5f..b07ab2481 100644
 +      if (!name || !IS_FUNC (name->type) || !name->funcTree || name->generated)
 +        continue;
 +
-+      /* The declaration's symbol replaced the definition's symbol in the symbol table */
++      /* Restore the definition's parameters and location, which the later declaration overwrote in SymbolTab. */
 +      def = name->funcDef;
 +      FUNC_ARGS (name->type) = FUNC_ARGS (def->type);
 +      name->fileDef = def->fileDef;
@@ -176,18 +191,18 @@ index 7711d5c5f..b07ab2481 100644
 +      for (args = FUNC_ARGS (name->type); args; args = args->next)
 +        if (args->sym)
 +          {
-+            /* createFunction() put the register parameters in a segment when it processed the definition */
++            /* Remove register parameters from their segment so createFunction() can allocate them cleanly. */
 +            deleteFromSeg (args->sym);
 +            addSym (SymbolTab, args->sym, args->sym->name, args->sym->level, args->sym->block, false);
 +          }
 +
-+      /* Add the body's symbols and labels to their tables again */
++      /* Copy the saved body and re-enter its block symbols and labels into their tables. */
 +      funcTree = name->funcTree;
 +      body = copyAst (funcTree);
 +      inlineState.retlab = NULL;
 +      fixupInline (body, 0, NULL);
 +
-+      /* createFunction() takes the location of the function's end from the lexer */
++      /* Point the lexer at the definition's end, since createFunction() reads lastLine from lexLineno. */
 +      lexFilename = (char *) def->fileDef;
 +      lexLineno = def->lastLine;
 +      createFunction (name, body);
@@ -201,7 +216,7 @@ index 7711d5c5f..b07ab2481 100644
  /*-----------------------------------------------------------------*/
  /* ast_print : prints the ast (for debugging purposes)             */
 diff --git a/src/SDCCast.h b/src/SDCCast.h
-index f69b03ad9..38abaa596 100644
+index 3c4dc0919..942f7cc32 100644
 --- a/src/SDCCast.h
 +++ b/src/SDCCast.h
 @@ -224,6 +224,7 @@ ast *replaceAstWithTemporary (ast ** treeptr);
@@ -226,24 +241,24 @@ index b044dee28..bfae76915 100644
              }
          }
 diff --git a/src/SDCCmem.c b/src/SDCCmem.c
-index 18fa01c41..a0ba41a41 100644
+index bb636181e..2104cd6c7 100644
 --- a/src/SDCCmem.c
 +++ b/src/SDCCmem.c
-@@ -1038,6 +1038,9 @@ deallocLocal (symbol *csym)
+@@ -1037,6 +1037,9 @@ deallocLocal (symbol *csym)
          werror (W_NO_REFERENCE,
                  currFunc ? currFunc->name : "(unknown)",
                  "local variable", sym->name);
-+      /* Inline definitions that do not get code do not need space for their automatic objects */
++      /* Release segment space for automatic locals of functions that emit no code. */
 +      if (sym->islocal && !IS_STATIC (sym->etype) && currFunc && !currFunc->generated)
 +        deleteFromSeg (sym);
        /* now delete it from the symbol table */
        deleteSym (SymbolTab, sym, sym->name);
      }
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index 77a42ef5f..e6a0ae73f 100644
+index 83bc4f240..f94c25608 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -1852,6 +1852,7 @@ addSymChain (symbol **symHead)
+@@ -1850,6 +1850,7 @@ addSymChain (symbol **symHead)
              {
                FUNC_ISINLINE (sym->type) = FUNC_ISINLINE (csym->type);
                sym->funcTree = csym->funcTree;
@@ -252,47 +267,46 @@ index 77a42ef5f..e6a0ae73f 100644
            else if (!csym->cdef && !sym->cdef && IS_EXTERN (sym->etype))
              {
 diff --git a/src/SDCCsymt.h b/src/SDCCsymt.h
-index 6edbc2f22..fa0e09d94 100644
+index d1bd73e0e..25b6b0039 100644
 --- a/src/SDCCsymt.h
 +++ b/src/SDCCsymt.h
-@@ -423,6 +423,8 @@ typedef struct symbol
+@@ -423,6 +423,7 @@ typedef struct symbol
    int recvSize;                     /* size of first argument  */
    struct bitVect *clashes;          /* overlaps with what other symbols */
    struct ast *funcTree;             /* function body ast if inlined */
-+  struct symbol *funcDef;           /* symbol of the function definition, which has the
-+                                       parameters that funcTree names */
++  struct symbol *funcDef;           /* defining symbol with funcTree's parameters */
    struct symbol *addressmod[2];     /* access functions for named address spaces */
  
    bool for_newralloc;
 diff --git a/support/regression/fwk/lib/extern1.c b/support/regression/fwk/lib/extern1.c
-index 01701c90c..54eddd7fe 100644
+index b509df5a1..546383938 100644
 --- a/support/regression/fwk/lib/extern1.c
 +++ b/support/regression/fwk/lib/extern1.c
 @@ -15,6 +15,7 @@ extern long bug_2591 (long a, long b, long c)
    return a | b | c;
  }
  
-+/* also needed by tests/bug-1900.c */
++/* needed by tests/inline.c and tests/bug-1900.c */
  extern char inlined_function (void)
  {
  	return 2;
 diff --git a/support/regression/tests/bug-1900.c b/support/regression/tests/bug-1900.c
 new file mode 100644
-index 000000000..3257fe1ba
+index 000000000..e26f48c94
 --- /dev/null
 +++ b/support/regression/tests/bug-1900.c
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,210 @@
 +/* bug-1900.c
-+   A declaration with extern or without inline, after the definition of an
-+   inline function, requires an external definition of the function. The
-+   compiler did not generate one, and the linker reported an undefined symbol.
++   Verify that a file-scope declaration with extern or without inline
++   after an inline function definition causes an external definition
++   to be emitted.
 + */
 +
 +#include <testfwk.h>
 +
 +unsigned char called;
 +
-+/* An extern inline declaration after the definition, as in the report */
++/* External definition triggered by a later extern inline declaration. */
 +inline void
 +lateExternInline (void)
 +{
@@ -309,7 +323,7 @@ index 000000000..3257fe1ba
 +
 +extern inline void lateExternInline (void);
 +
-+/* A declaration with extern and without inline */
++/* External definition triggered by a later extern declaration without inline. */
 +inline int
 +lateExtern (int n)
 +{
@@ -335,7 +349,7 @@ index 000000000..3257fe1ba
 +extern int lateExtern (int n);
 +int (*pExtern) (int) = lateExtern;
 +
-+/* A declaration without inline and without a storage class specifier */
++/* External definition triggered by a later plain declaration without storage class or inline. */
 +inline unsigned char
 +latePlain (unsigned char step)
 +{
@@ -354,8 +368,8 @@ index 000000000..3257fe1ba
 +unsigned char latePlain (unsigned char step);
 +unsigned char (*pPlain) (unsigned char) = latePlain;
 +
-+/* Parameters on the stack, a call of another inline function, and other
-+   parameter names in the declaration */
++/* Reentrant inline function calling another inline function, with
++   renamed and unnamed parameters in its later extern inline declaration. */
 +static inline int
 +twice (int v)
 +{
@@ -377,8 +391,8 @@ index 000000000..3257fe1ba
 +extern inline int lateReentrant (int x, int, int z) __reentrant;
 +int (*pReentrant) (int, int, int) __reentrant = lateReentrant;
 +
-+/* Parameters that mcs51 does not pass on the stack. A call through a pointer
-+   requires a reentrant function there, so the test only takes the address. */
++/* Non-reentrant function whose second parameter is not passed in a register
++   on mcs51; take its address without calling through the pointer. */
 +inline int
 +lateStatic (int first, int second)
 +{
@@ -413,8 +427,8 @@ index 000000000..3257fe1ba
 +  ASSERT (pStatic == (void (*) (void)) lateStatic);
 +}
 +
-+/* Static objects with initializers. The calls that are inlined before and after
-+   the declaration use the objects of the external definition. */
++/* Initialized static locals must be shared across inlined calls before
++   and after the declaration as well as the external definition. */
 +inline unsigned char
 +lateCounter (void)
 +{
@@ -449,10 +463,9 @@ index 000000000..3257fe1ba
 +  ASSERT (pCounter () == 11);
 +}
 +
-+/* A declaration with inline and without extern for two functions, after their
-+   inline definitions. It does not require external definitions.
-+   fwk/lib/extern1.c has the external definition of inlined_function(), which
-+   returns 2. */
++/* A multi-declarator inline declaration without extern must not emit
++   external definitions. Taking the address of inlined_function() should
++   therefore resolve to the definition in fwk/lib/extern1.c, which returns 2. */
 +inline char
 +inlined_function (void)
 +{
@@ -468,9 +481,9 @@ index 000000000..3257fe1ba
 +inline char inlined_function (void), inlineSecond (void);
 +char (*pInlineOnly) (void) = inlined_function;
 +
-+/* A declaration with extern and inline for two functions. The first has a
-+   definition without inline, and the inline definition of the second
-+   requires an external definition. */
++/* A multi-declarator extern inline declaration where the first function
++   already has a non-inline definition must still emit an external
++   definition for the second inline function. */
 +int
 +plainFirst (void)
 +{

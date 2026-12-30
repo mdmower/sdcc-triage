@@ -1,22 +1,37 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Fri, 4 Dec 2026 14:41:23 -0800
-Subject: [PATCH] [local #0057] Remove unreachable iCodes from their operands'
- use and definition sets
+Subject: [PATCH] [local #0057] Clear def and use sets when dropping
+ unreachable iCodes
 
-iCodeFromeBBlock() leaves out each unreachable block that has an iCode
-other than a label, and it did not clear the keys of the block's iCodes
-from OP_USES and OP_DEFS of their operands. labelUnreach() removes the
-iCodes after a jump or a return up to the next label, and for a store
-through a pointer it cleared the key from OP_DEFS of the pointer. The
-store is a use of the pointer, so the key stayed in OP_USES.
+Two places in the optimizer drop unreachable iCodes from a function
+without clearing their keys from operand def and use sets. In
+src/SDCCBBlock.c, iCodeFromeBBlock() omits any noPath basic block that
+contains a non-label iCode and prints warning 126, but leaves the keys
+of the block's iCodes in OP_DEFS and OP_USES of their operands. Because
+cseBBlock() clears those keys for blocks already marked noPath when
+common subexpression elimination visits them, and the killDeadCode()
+calls before the first two passes of generalized constant propagation
+run with cleanblocks false, stale keys remain when a block becomes
+unreachable late. In src/SDCClabel.c, labelUnreach() deletes iCodes
+after a jump or return up to the next label; for a POINTER_SET (a store
+through a pointer), labelUnreach() tests OP_USES of IC_RESULT (the
+pointer) but clears the key from OP_DEFS instead of OP_USES, leaving
+the key in OP_USES.
 
-computeLiveRanges() builds iCodehTab from the iCodes of the function.
-The second pass of generalized constant propagation then did not find
-an iCode for such a key, and the assertion in optimizeNarrowOpNet()
-failed. In this function the statements after the loop are unreachable,
-and the compiler finds that after the label optimizer replaced the
-switch statement by a jump:
+computeLiveRanges() runs before the final pass of generalized constant
+propagation (the second optimizing pass) and rebuilds iCodehTab from
+the remaining iCodes in the basic blocks, so dropped iCodes are absent
+from iCodehTab. In that pass, optimizeNarrowOpNet() looks up every key
+in an iTemp's OP_USES set in iCodehTab and aborts on wassert (uic) when
+iCodehTab has no entry for a stale key.
+
+In the function below, count is 0 at the switch statement, so
+labelJumptable() in iCodeLabelOptimize() replaces the switch with a
+jump to case 0. Only then does the optimizer see that count is 1 at
+"while (count < 8)", making the post-loop block unreachable after
+cseBBlock() has already run; the dropped block holds a use of the iTemp
+for "x + 1":
 
     unsigned char f (unsigned char x)
     {
@@ -42,34 +57,45 @@ switch statement by a jump:
       return 0;
     }
 
-The assertion failed for it on mcs51 with every memory model, on z80,
-and on stm8. With "*p = 2" in case 1 of such a switch statement and
-another store through p after it, the assertion failed on mcs51.
+This function hits the assertion with -mmcs51, -mmcs51 --model-large,
+-mmcs51 --stack-auto, -mstm8, and -mz80. For the labelUnreach() bug,
+placing "*p = 2" in case 1 of a switch on a variable equal to 0,
+followed by another store through p after the switch, hits the
+assertion with -mmcs51, -mmcs51 --model-large, and -mmcs51 --stack-auto
+(sdcc already compiles that case for stm8 and z80).
 
-iCodeFromeBBlock() now calls unsetDefsAndUses() for each iCode of a
-block that it leaves out, and labelUnreach() clears the key of a
-pointer set from OP_USES of the pointer.
+Call unsetDefsAndUses() in iCodeFromeBBlock() for the iCodes of each
+omitted noPath block, and clear the key of a POINTER_SET from OP_USES
+instead of OP_DEFS in labelUnreach(). Both changes are in
+target-independent code.
 
-Adds tests/unreachable-uses.c.
+Apply this commit after the commit for local #0058. Without that
+control-flow fix, control-flow analysis can mark reachable blocks as
+noPath; with this commit alone, sdcc then compiles such a program
+instead of stopping at the assertion, prints warning 126 for reachable
+lines, and emits code missing those statements.
+
+Add support/regression/tests/unreachable-uses.c with cases covering
+both iCodeFromeBBlock() and labelUnreach().
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCBBlock.c                            |   8 ++
  src/SDCClabel.c                             |   2 +-
- support/regression/tests/unreachable-uses.c | 103 ++++++++++++++++++++
- 3 files changed, 112 insertions(+), 1 deletion(-)
+ support/regression/tests/unreachable-uses.c | 100 ++++++++++++++++++++
+ 3 files changed, 109 insertions(+), 1 deletion(-)
  create mode 100644 support/regression/tests/unreachable-uses.c
 
 diff --git a/src/SDCCBBlock.c b/src/SDCCBBlock.c
-index 506f4c6ff..ab4eb50de 100644
+index 506f4c6ff..ff9dc3f36 100644
 --- a/src/SDCCBBlock.c
 +++ b/src/SDCCBBlock.c
 @@ -803,6 +803,14 @@ iCodeFromeBBlock (eBBlock ** ebbs, int count)
              {
                if (!ic->mergedElsewhere)
                  werrorfl (ic->filename, ic->lineno, W_CODE_UNREACH);
-+              /* the block is left out of the chain, so its iCodes */
-+              /* must not stay in the def & use sets of their operands */
++              /* Clear operand def and use sets for the omitted block so later
++                 passes do not see stale keys. */
 +              for (; ic; ic = ic->next)
 +                {
 +                  unsetDefsAndUses (ic);
@@ -94,14 +120,14 @@ index aafd743dd..d3aa7f3da 100644
                      {
 diff --git a/support/regression/tests/unreachable-uses.c b/support/regression/tests/unreachable-uses.c
 new file mode 100644
-index 000000000..c5dac20fc
+index 000000000..4c7981235
 --- /dev/null
 +++ b/support/regression/tests/unreachable-uses.c
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,100 @@
 +/* unreachable-uses.c
-+   The optimizer removed unreachable intermediate code from a function and
-+   kept it in the use sets of its operands. The next pass of generalized
-+   constant propagation then failed an assertion in the compiler.
++   Test that dropping unreachable iCodes clears their keys from operand
++   def and use sets so generalized constant propagation does not fail
++   an assertion.
 + */
 +
 +#include <testfwk.h>
@@ -117,9 +143,7 @@ index 000000000..c5dac20fc
 +  return calls++;
 +}
 +
-+/* count is 1 at the comparison that ends the loop, so the statements after
-+   the loop are unreachable. The compiler finds that after it replaced the
-+   switch statement by a jump, and it then removes their basic block. */
++/* Post-loop block becomes unreachable once the switch simplifies to a jump. */
 +unsigned char
 +afterLoop (unsigned char x)
 +{
@@ -153,8 +177,7 @@ index 000000000..c5dac20fc
 +  return 0;
 +}
 +
-+/* The cases 1 to 3 are unreachable. The compiler removes them when it
-+   replaces the switch statement by a jump. */
++/* Cases 1 to 3, including *p = 2, are removed when the switch becomes a jump. */
 +void
 +inSwitch (void)
 +{

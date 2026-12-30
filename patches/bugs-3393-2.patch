@@ -1,36 +1,55 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 16 Dec 2026 00:11:35 -0800
-Subject: [PATCH] [bugs #3393] Test designated union alternatives behind a
- nested anonymous union
+Subject: [PATCH] [bugs #3393] Add regression test for nested anonymous union
+ initializers
 
-bug-3393-nested.c names a member of a later alternative of an anonymous union whose first alternative has an anonymous union of its own with members after it. It checks the designated value and the zeros in the other members of that alternative, as data and by code.
+Trunk fixed designated initialization of nested anonymous unions in
+r17435 (the commit for bug #2948), resolving each designator against the
+declared members so that targeting a later union alternative selects
+that alternative at every nesting level. Before r17435, SDCC dropped the
+designated value in static data images when the first alternative began
+with an inner anonymous union followed by additional members (for
+example, initializing struct W with "{.a = 1, .t = 9, .z = 4}" lost t),
+whereas objects initialized by generated code already held the right
+values.
+
+Add support/regression/tests/bug-3393-nested.c to extend coverage beyond
+support/regression/tests/bug-3393-designated.c, where struct W is tested
+only with one initializer list, for a file-scope object and an automatic
+object. For struct W, the new test covers const objects, const and
+non-const file-scope arrays, an automatic object, and designated and
+positional initializers targeting the first union alternative (cwy and
+cwp), checking both the initialized values and zero-fill of omitted
+members. The test also covers three additional shapes as const objects:
+a top-level union with a nested anonymous union in its first alternative
+(union V), an inner anonymous union preceded by another member in its
+alternative (struct Y), and three nested anonymous unions starting at
+the same member (struct Z).
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- support/regression/tests/bug-3393-nested.c | 169 +++++++++++++++++++++
- 1 file changed, 169 insertions(+)
+ support/regression/tests/bug-3393-nested.c | 167 +++++++++++++++++++++
+ 1 file changed, 167 insertions(+)
  create mode 100644 support/regression/tests/bug-3393-nested.c
 
 diff --git a/support/regression/tests/bug-3393-nested.c b/support/regression/tests/bug-3393-nested.c
 new file mode 100644
-index 000000000..902d098c0
+index 000000000..16693fd57
 --- /dev/null
 +++ b/support/regression/tests/bug-3393-nested.c
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,167 @@
 +/* bug-3393-nested.c
-+   A designated initializer names a member of an alternative of an anonymous
-+   union, and the first alternative of that union has an anonymous union of
-+   its own with members after it. The object has the designated value, and
-+   zeros in the other members of that alternative.
-+
-+   The constant objects are emitted as data, the automatic one is
-+   initialized by code.
++   Check designated and positional initializers for nested anonymous unions,
++   in particular designators targeting a later union alternative when the
++   first alternative starts with an inner anonymous union followed by other
++   members. Verify both the initialized values and zero-fill of omitted
++   members in static data images and runtime initialization.
 + */
 +
 +#include <testfwk.h>
 +
-+/* the struct of the ticket */
++/* The first union alternative begins with an inner union followed by r. */
 +struct W
 +{
 +  char a;
@@ -59,7 +78,7 @@ index 000000000..902d098c0
 +  char z;
 +};
 +
-+/* the object is a union itself */
++/* The top-level object is a union with an inner anonymous union. */
 +union V
 +{
 +  struct
@@ -74,7 +93,7 @@ index 000000000..902d098c0
 +  char c[2];
 +};
 +
-+/* the inner union is not the first member of its alternative */
++/* Member a precedes the inner anonymous union in the first alternative. */
 +struct Y
 +{
 +  union
@@ -99,7 +118,7 @@ index 000000000..902d098c0
 +  char z;
 +};
 +
-+/* three unions that start at the same member */
++/* Three nested anonymous unions all begin at member p. */
 +struct Z
 +{
 +  int a;
@@ -135,7 +154,7 @@ index 000000000..902d098c0
 +const struct W cwu = {.u = 6};
 +const struct W cwa[2] = {{.s = 5}, {.a = 1, .t = 9, .z = 4}};
 +struct W gwa[2] = {{.t = 9}, {.a = 1, .u = 6, .z = 4}};
-+/* initializers for the first alternative */
++/* Both cwy and cwp initialize members of the first union alternative. */
 +const struct W cwy = {.a = 1, .y = 7, .r = 3, .z = 4};
 +const struct W cwp = {1, 2, 3, 4};
 +

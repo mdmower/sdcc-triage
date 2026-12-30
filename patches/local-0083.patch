@@ -1,20 +1,25 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 22 Dec 2026 03:09:05 -0800
-Subject: [PATCH] [local #0083] Allocate all static objects of an inline
- function that another function inlines
+Subject: [PATCH] [local #0083] Fix missing storage for static objects of
+ inlined functions
 
-Since r17554, the fix for bug #3877, the copies of an inline function's
-body share the static objects of the function definition. Two kinds of
-such objects did not get space, and the linker reported an undefined
-symbol.
+Since r17554 (the fix for bug #3877), inlined copies of an inline
+function share the original static objects from the function definition.
+When saving a body for inlining, copyAstWithInlineStatics() points each
+copied static symbol's inlineStatic member at the original symbol and
+clears the copy's initializer. allocVariables() skips these copies, and
+resolveSymbols() redirects references in expressions to the original
+symbol and sets its allocreq flag so storage is allocated. Two cases
+still leave a shared static object without storage, causing an undefined
+symbol error at link time without a compiler diagnostic.
 
-The static objects of an inline definition that does not get code have
-space when a function inlines it. resolveSymbols() requests the space
-when an expression in a copy of the body names the object. The copies do
-not have the initializers of the static objects, so an object that only
-the initializer of another static object names did not get space, as z
-in
+First, for an inline definition with no emitted code (declared inline
+without static or extern), a static object receives storage only when
+resolveSymbols() sees an expression naming it in an inlined body.
+Because copied declarations drop their initializers, a static object
+referenced only by another static object's initializer never gets
+allocreq set, as with z in:
 
     inline int q (void)
     {
@@ -23,37 +28,48 @@ in
       return ++*pz;
     }
 
-allocVariables() now requests the space for each static object when a
-function that gets code declares a copy.
+When an emitted function calls q(), pz receives storage initialized with
+the address of z, while z receives no storage.
 
-The address operator cleared the request when its function was an
-inline definition that does not get code. Such a definition after the
-last function that uses the object withdrew that function's request.
-decorateType() now leaves the request for such an object as it is.
+Second, for an operand of '&', decorateType() sets allocreq to 0 when
+the operand has block scope and currFunc is an inline definition with no
+emitted code, and to 1 otherwise. Because an inlined body's address
+expression refers to the shared original symbol, an inline definition
+with no emitted code that appears after the last emitted function using
+that static object resets allocreq back to 0.
 
-Adds tests/bug-3877-2.c with these two cases, and with cases for two
-copies in a loop, a const array, a struct, an inline function in an
-inline function, and an inline definition that does not get code.
+In allocVariables() in src/SDCCmem.c, set allocreq on the original
+symbol when skipping an inlined copy inside a function for which SDCC
+emits code, so every static object of the inlined function receives
+storage regardless of direct references in the body. In the '&' handler
+of decorateType() in src/SDCCast.c, clear allocreq in an inline
+definition with no emitted code only when inlineStatic is NULL,
+preserving any request already set on a shared static object.
+
+Add support/regression/tests/bug-3877-2.c covering both cases, along
+with tests for a static counter across callers and a function pointer,
+two copies in a loop, address equality, a const array, a struct, nested
+inline functions, and an inline definition with no emitted code.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCast.c                         |   7 +-
  src/SDCCmem.c                         |  10 +-
- support/regression/tests/bug-3877-2.c | 292 ++++++++++++++++++++++++++
- 3 files changed, 306 insertions(+), 3 deletions(-)
+ support/regression/tests/bug-3877-2.c | 291 ++++++++++++++++++++++++++
+ 3 files changed, 305 insertions(+), 3 deletions(-)
  create mode 100644 support/regression/tests/bug-3877-2.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index c4f880917..02f16a2eb 100644
+index d3f7f0784..088371fe5 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -5213,8 +5213,11 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -5210,8 +5210,11 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
            sym->addrtaken = 1;
            // Do not require allocated space for static variables in inline function definitions for which no code will be emitted.
            // Allocated space will be requested if and where it gets inlined.
 -          sym->allocreq =
 -            !(sym->level && currFunc && FUNC_ISINLINE (currFunc->type) && !IS_EXTERN (getSpec (currFunc->type)) && !IS_STATIC (getSpec (currFunc->type)));
-+          // A static object that the copies of an inline function share keeps the request of a function that gets code.
++          // Do not clear allocreq for a static object shared across inlined copies, as an emitted function may already require it.
 +          if (!(sym->level && currFunc && FUNC_ISINLINE (currFunc->type) && !IS_EXTERN (getSpec (currFunc->type)) && !IS_STATIC (getSpec (currFunc->type))))
 +            sym->allocreq = 1;
 +          else if (!sym->inlineStatic)
@@ -62,19 +78,19 @@ index c4f880917..02f16a2eb 100644
  
        p->next = copyLinkChain (LTYPE (tree));
 diff --git a/src/SDCCmem.c b/src/SDCCmem.c
-index a0ba41a41..abcd9a4fd 100644
+index 2104cd6c7..595df1540 100644
 --- a/src/SDCCmem.c
 +++ b/src/SDCCmem.c
-@@ -1101,7 +1101,15 @@ allocVariables (symbol *symChain)
+@@ -1100,7 +1100,15 @@ allocVariables (symbol *symChain)
      {
        /* Inlined copies bind references to the original static object. */
        if (sym->inlineStatic && sym != sym->inlineStatic)
 -        continue;
 +        {
-+          /* The original needs space when a function that gets code declares the copy.
-+             resolveSymbols() requests it for the objects that the body names, and an
-+             object that only the initializer of another static object names is not
-+             among them. */
++          /* Request storage for the original static object when code will be
++             emitted for currFunc. resolveSymbols() marks objects named in body
++             expressions, but misses objects referenced solely by another static
++             object's initializer. */
 +          if (currFunc && !(FUNC_ISINLINE (currFunc->type) && !IS_EXTERN (getSpec (currFunc->type)) && !IS_STATIC (getSpec (currFunc->type))))
 +            sym->inlineStatic->allocreq = 1;
 +          continue;
@@ -84,20 +100,20 @@ index a0ba41a41..abcd9a4fd 100644
        /* to the typedef table             */
 diff --git a/support/regression/tests/bug-3877-2.c b/support/regression/tests/bug-3877-2.c
 new file mode 100644
-index 000000000..ef43ac9be
+index 000000000..7930edce2
 --- /dev/null
 +++ b/support/regression/tests/bug-3877-2.c
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,291 @@
 +/* bug-3877-2.c
-+   The code of an inline function and the functions that it is inlined into
-+   use one object for each static object of the function. The static objects
-+   of an inline definition that does not get code have space when a function
-+   inlines it.
++   Test that an inline function and all functions that inline it share a
++   single instance of each static local object, and that static objects
++   of an inline definition without emitted code receive storage when
++   inlined into an emitted function.
 + */
 +
 +#include <testfwk.h>
 +
-+unsigned char n = 100; /* another object than n in next() */
++unsigned char n = 100; /* distinct from static n in next() */
 +
 +static inline unsigned char
 +next (void)
@@ -116,7 +132,7 @@ index 000000000..ef43ac9be
 +static unsigned char
 +next2 (void)
 +{
-+  unsigned char n = 40; /* another object than n in next() */
++  unsigned char n = 40; /* distinct from static n in next() */
 +
 +  return n + next ();
 +}
@@ -143,8 +159,7 @@ index 000000000..ef43ac9be
 +  return s;
 +}
 +
-+/* Two copies of state() in one function. The first one reads what the
-+   second one wrote in the iteration before. */
++/* Two inlined calls to state() in a loop share state across iterations. */
 +void
 +testTwoCopies (void)
 +{
@@ -291,7 +306,7 @@ index 000000000..ef43ac9be
 +}
 +
 +#ifdef __SDCC
-+/* An inline definition. SDCC does not emit code for it, and inlines each call. */
++/* SDCC emits no code for this inline definition and inlines every call. */
 +inline unsigned char
 +plain (void)
 +{
@@ -324,9 +339,9 @@ index 000000000..ef43ac9be
 +}
 +
 +#ifdef __SDCC
-+/* The address of the static object of an inline definition. cell2() is a second
-+   inline definition after the function that gets code, and no function calls
-+   it. */
++/* cell() returns the address of a static object from an inline definition.
++   cell1() is an emitted caller, followed by the uncalled inline definition
++   cell2(). */
 +inline int *
 +cell (void)
 +{
@@ -347,7 +362,7 @@ index 000000000..ef43ac9be
 +  return cell ();
 +}
 +
-+/* A static object that only the initializer of another static object names */
++/* Static object b is referenced only by the initializer of pb. */
 +inline unsigned char
 +bump (void)
 +{

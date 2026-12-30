@@ -1,50 +1,62 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Thu, 12 Nov 2026 02:33:50 -0800
-Subject: [PATCH] [local #0005] mcs51: remove the struct return pointer from
- the external stack after a call through a pointer
+Subject: [PATCH] [local #0005] mcs51: adjust xstack for struct/union returns
+ in genPcall()
 
-Callers of functions that return a struct or union pass the address of
-the result object as a hidden pointer. Since r14382, pushbigreturn()
-writes that pointer to the external stack when --xstack is in effect
-and the result object is on that stack, and genCall() removes it from
-the external stack after the call. genPcall() was not changed and
-removed the pointer from the internal stack with emitpop(). The
-compiler stopped with the internal error "stack underflow" at each call
-through a pointer to such a function when the calling function was
-compiled with --stack-auto --xstack, or with --xstack and __reentrant.
+On mcs51, pushbigreturn() in src/mcs51/gen.c passes a 3-byte hidden
+pointer to the result object when calling a function that returns a
+struct or union. Since r14382, when --xstack is in effect and the result
+object is on the stack, pushbigreturn() writes the pointer to the
+external stack with movx and advances spx by 3 without incrementing
+_G.stack.pushed. After a direct call under --xstack, genCall()
+decrements spx three times; after an indirect call, however, genPcall()
+still calls emitpop() three times. Each emitpop() emits "dec sp" and
+decrements _G.stack.pushed, driving the counter negative and triggering
+the internal error "stack underflow". Compilation aborts on any call
+through a function pointer to a struct- or union-returning function
+whose result object resides on the external stack, as in callers
+compiled with --stack-auto --xstack or __reentrant callers compiled with
+--xstack.
 
-genPcall() now emits three decrements of the external stack pointer
-when pushbigreturn() wrote the hidden pointer to the external stack.
-When the result object is not on the stack, pushbigreturn() pushes the
-pointer on the internal stack with --xstack too, and genPcall() removes
-it from the internal stack.
+In genPcall(), emit three "dec spx" instructions (using spname) when
+options.useXstack is set and the result symbol has onStack set, matching
+the external-stack branch of pushbigreturn(). Keep the three emitpop()
+calls otherwise, since pushbigreturn() pushes the hidden pointer onto
+the internal stack even under --xstack whenever the result object is not
+on the stack (for example, in non-reentrant callers or when assigning to
+a global).
 
-Adds tests/funptr-struct-return-xstack.c. The fault occurs only with
---xstack, which only the mcs51-xstack-auto variant of the regression
-suite passes. With that variant the test compiles and does not link,
-because genRet() names the external stack pointer spx since r17144 and
-the library defines _spx.
+Add support/regression/tests/funptr-struct-return-xstack.c covering
+indirect struct and union returns into stack locals, return values, a
+global, and a loop that exposes stack leaks. Among the regression
+variants, only mcs51-xstack-auto passes --xstack (along with
+--stack-auto). With this fix, the test compiles and links on
+mcs51-xstack-auto instead of aborting with "stack underflow", though it
+still fails at runtime because genRet() reads the hidden pointer from
+the wrong external-stack address under --stack-auto --xstack (a separate
+bug affecting direct calls as well).
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/mcs51/gen.c                               |  16 ++-
+ src/mcs51/gen.c                               |  17 ++-
  .../tests/funptr-struct-return-xstack.c       | 131 ++++++++++++++++++
- 2 files changed, 144 insertions(+), 3 deletions(-)
+ 2 files changed, 145 insertions(+), 3 deletions(-)
  create mode 100644 support/regression/tests/funptr-struct-return-xstack.c
 
 diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
-index d8e96de6d..56b699a18 100644
+index 50bf611eb..93ac84d7f 100644
 --- a/src/mcs51/gen.c
 +++ b/src/mcs51/gen.c
-@@ -4527,9 +4527,19 @@ genPcall (iCode * ic)
+@@ -4526,9 +4526,20 @@ genPcall (iCode * ic)
    // Adjust stack pointer for the hidden pointer parameter.
    if (bigreturn)
      {
 -      emitpop (0);
 -      emitpop (0);
 -      emitpop (0);
-+      // pushbigreturn () puts it on the external stack only when the result object is on that stack.
++      // Match pushbigreturn(), which puts the hidden pointer on the external
++      // stack only when the result object is on the stack.
 +      if (options.useXstack && OP_SYMBOL (IC_RESULT (ic))->onStack)
 +        {
 +          emitcode ("dec", "%s", spname);
@@ -62,16 +74,16 @@ index d8e96de6d..56b699a18 100644
    if (swapBanks)
 diff --git a/support/regression/tests/funptr-struct-return-xstack.c b/support/regression/tests/funptr-struct-return-xstack.c
 new file mode 100644
-index 000000000..531def842
+index 000000000..27a631f22
 --- /dev/null
 +++ b/support/regression/tests/funptr-struct-return-xstack.c
 @@ -0,0 +1,131 @@
-+/** Calls through a pointer to a function that returns a struct or union.
-+
-+    With stack-auto, the object for the value of each call is on the stack.
-+    For mcs51 with --xstack that is the external stack, and the caller
-+    removes the hidden pointer to the object from that stack after the call.
-+*/
++/* funptr-struct-return-xstack.c
++   Indirect calls to functions returning a struct or union. Under
++   --stack-auto --xstack on mcs51, local result objects reside on the
++   external stack, where the caller also passes and removes the hidden
++   return pointer.
++ */
 +#include <testfwk.h>
 +
 +#if !defined(__SDCC_hc08) && !defined(__SDCC_s08) && !defined(SDCC_MOS) // struct return not yet supported
@@ -109,7 +121,7 @@ index 000000000..531def842
 +  return r;
 +}
 +
-+/* The value of the call initializes a variable. */
++/* Initialize a local struct from an indirect call. */
 +struct s
 +viaVariable (struct s (*fp) (void))
 +{
@@ -117,14 +129,14 @@ index 000000000..531def842
 +  return r;
 +}
 +
-+/* The value of the call is returned. */
++/* Return the result of an indirect call directly. */
 +struct s
 +viaReturn (struct s (*fp) (void))
 +{
 +  return fp ();
 +}
 +
-+/* Parameters and another variable are used after the call. */
++/* Assign to a local struct and read a parameter and local afterward. */
 +int
 +viaAssign (struct s (*fp) (void), int x, int y)
 +{
@@ -135,7 +147,7 @@ index 000000000..531def842
 +  return r.b + z + x;
 +}
 +
-+/* The value of the call is assigned to an object that is not on the stack. */
++/* Assign to a global struct rather than a stack variable. */
 +void
 +toStatic (struct s (*fp) (void))
 +{
@@ -151,7 +163,7 @@ index 000000000..531def842
 +  return r.b;
 +}
 +
-+/* The stack pointers must have the same values before and after each call. */
++/* Loop enough calls to overflow a stack if the hidden pointer leaks. */
 +unsigned int
 +manyCalls (struct s (*fp) (void))
 +{

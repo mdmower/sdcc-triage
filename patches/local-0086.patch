@@ -1,68 +1,115 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 23 Dec 2026 07:35:33 -0800
-Subject: [PATCH] [local #0086] Give a compound literal in an initializer the
- address space of its object
+Subject: [PATCH] [local #0086] Set default segment for compound literals in
+ decorateType()
 
-With --model-large and without --stack-auto, the object of a compound
-literal in a function is in xdata. sdcc reported error 47 for the
-declarations
+On mcs51 without --stack-auto, automatic objects in a function reside
+in static storage chosen by the memory model: data under --model-small,
+pdata under --model-medium, and xdata under --model-large and
+--model-huge. Compound literals inside a function follow the same rule.
+In a declaration's initializer or a compound literal's initializer list,
+however, the AST type of a compound literal's address or of an array
+compound literal used as a pointer lacks the object's address space.
+Under --model-large, sdcc rejects these declarations with error 47
+("indirections to different types assignment"):
 
     int __xdata (*p)[2] = &(int[]){17, v};
     int __xdata *q = &(int){v};
     int __xdata *r = (int[]){17, v};
 
-and it compiled the assignments of these expressions in statements. It
-accepted the declaration of a __data pointer with &(int){v} as its
-initializer, and such a pointer cannot hold the object's address.
-sizeof (&(int){v}) was 1 in an initializer and 2 in a statement. The
-address of an element or a member of a literal had the fault, and so
-did a __pdata pointer with --model-medium. With --model-small, a __data
-pointer with an array literal as its initializer got error 47.
+The same expressions compile when assigned in statements. Conversely,
+sdcc accepts "int __data *s = &(int){v};" even though a 1-byte near
+pointer cannot hold an xdata address, and "sizeof (&(int){v})"
+evaluates to 1 in an initializer instead of 2 as in a statement. Taking
+the address of an element or a member of a compound literal
+("&(int[]){17, v}[1]", "&(struct pair){17, v}.b") fails in the same
+way, as do the corresponding __pdata pointer declarations under
+--model-medium and initializing a __data pointer from an array compound
+literal under --model-small.
 
-gatherAutoInit() decorates a declaration's initializer before
-prepareInitTemporaries() allocates the objects of the compound literals
-in it, and lowerCompoundLiteral() does this for the initializer list of
-a literal. The type of such a literal in the syntax tree did not have a
-segment. For an operand without a segment, the '&' case of
-decorateType() makes a near pointer, and aggregateToPointer() makes the
-port's unqualified pointer, which is a generic pointer for mcs51.
+The fault comes from the order of AST decoration and temporary
+allocation in src/SDCCast.c. gatherAutoInit() decorates a declaration's
+initializer via resolveIvalSym() before prepareInitTemporaries()
+allocates objects for the compound literals in that initializer;
+lowerCompoundLiteral() runs in the same order for a compound literal's
+initializer list. Because the literal's type has no segment (SPEC_OCLS)
+yet during decoration, the '&' case of decorateType() produces a near
+pointer and aggregateToPointer() produces the port's unqualified
+pointer (a generic pointer on mcs51). The assignment type check then
+reports error 47. Statements are decorated after allocation assigns a
+segment to the literal, so statement assignments get the expected
+pointer kind.
 
-decorateType() now gives the type of an automatic literal without a
-segment the segment that allocLocal() chooses for automatic objects.
-The new function defaultAutoLocalOClass() in SDCCmem.c returns it, and
-allocLocal() calls it. The function and its calls in allocLocal() are
-from the patch in comment 14 of bug #4349, which sets the pointer kind
-in the '&' case for an operand that is the literal.
+Add defaultAutoLocalOClass() in src/SDCCmem.c (declared in
+src/SDCCmem.h) to return the default segment for an automatic object
+without allocating it: xstack or istack when --stack-auto or reentrant
+is active, and port->mem.default_local_map otherwise. Call
+defaultAutoLocalOClass() from allocLocal() in place of the direct
+xstack, istack, and port->mem.default_local_map expressions so both
+sites agree. In decorateType(), right after copying a symbol's type
+onto its AST node, set SPEC_OCLS from defaultAutoLocalOClass() when the
+symbol is an automatic compound literal (iscomplit and IS_AUTO),
+currFunc is set, SPEC_OCLS is null, and SPEC_SCLS has no memory keyword
+(S_FIXED or S_AUTO). With the segment present on the literal's AST
+node, the '&' case, element and member address expressions, and
+aggregateToPointer() all produce the pointer kind for the literal's
+address space.
 
-The type stays without a segment for a literal with static, and where
-the parser decorates the literal, as in the operand of typeof.
+Take defaultAutoLocalOClass(), its declaration, and its calls in
+allocLocal() from
+sdcc-4349-r17588-early-compound-literal-address-space-corrected.patch
+in comment 14 of bug #4349. Omit that patch's change to the '&' case of
+decorateType(), because that change handles only a direct compound
+literal operand of '&' and leaves element addresses, member addresses,
+and array-to-pointer decay broken.
 
-Adds tests/compound-literal-address-space.c.
+As an intended consequence under --model-large,
+"int __data *s = &(int){v};" triggers error 47, matching the diagnostic
+already produced for a statement assignment. Because decorateType()
+requires currFunc to be set so reentrant is known, forms decorated
+earlier by the parser do not receive the segment here: with this commit
+alone under --model-large, "auto p = &(int){v};" and
+"typeof (&(int){v}) p = &(int){v};" trigger error 47, whereas r17630
+compiles both declarations with a 1-byte near pointer. The commit for
+local #0101 fixes those parser-decorated forms, so this commit and the
+commit for local #0101 belong together. Two other forms remain outside
+this fix and keep a near pointer type: C23 static compound literals in
+initializers, and compound literals in statements of an inline function
+(as well as variables of that function) when an initializer calls the
+function.
+
+Add support/regression/tests/compound-literal-address-space.c to test
+the address of a compound literal (array, scalar, and struct), the
+address of an element, member, or row, array-to-pointer decay, various
+initializer contexts (aggregate member, nested compound literal, array
+of pointers, conditional expression, function argument, for-loop
+declaration, and a nested compound literal in a statement), a
+declaration in an inline function, and sizeof agreement between
+initializers and statements.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCast.c                                 |  11 ++
+ src/SDCCast.c                                 |  10 ++
  src/SDCCmem.c                                 |  19 ++-
  src/SDCCmem.h                                 |   1 +
  .../tests/compound-literal-address-space.c    | 135 ++++++++++++++++++
- 4 files changed, 162 insertions(+), 4 deletions(-)
+ 4 files changed, 161 insertions(+), 4 deletions(-)
  create mode 100644 support/regression/tests/compound-literal-address-space.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 814491779..38c96bc5b 100644
+index 6ff1fbcac..2d719a5be 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -4728,6 +4728,17 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -4724,6 +4724,16 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
                /* copy the type from the value into the ast */
                COPYTYPE (TTYPE (tree), TETYPE (tree), tree->opval.val->type);
  
-+              /* A declaration's initializer is decorated before the objects of
-+                 the compound literals in it are allocated. The pointer kind of
-+                 a literal's address, of the address of an element or a member,
-+                 and of an array literal as a pointer comes from the object's
-+                 segment. The parser decorates the operand of typeof before
-+                 currFunc and reentrant are set. */
++              /* Initializers are decorated before compound literal objects
++                 are allocated, so supply the default local segment here for
++                 address-of, subobject address, and array decay. Require
++                 currFunc so parser-time decoration (such as typeof) does not
++                 take this path before currFunc and reentrant are set. */
 +              if (AST_SYMBOL (tree)->iscomplit && currFunc && IS_AUTO (AST_SYMBOL (tree)) &&
 +                  !SPEC_OCLS (TETYPE (tree)) &&
 +                  (SPEC_SCLS (TETYPE (tree)) == S_FIXED || SPEC_SCLS (TETYPE (tree)) == S_AUTO))
@@ -72,10 +119,10 @@ index 814491779..38c96bc5b 100644
                tree->opval.val->sym->isref = 1;
              }
 diff --git a/src/SDCCmem.c b/src/SDCCmem.c
-index abcd9a4fd..321cff2aa 100644
+index 595df1540..5b23c8767 100644
 --- a/src/SDCCmem.c
 +++ b/src/SDCCmem.c
-@@ -893,6 +893,18 @@ deallocParms (value *val)
+@@ -892,6 +892,18 @@ deallocParms (value *val)
    return;
  }
  
@@ -94,7 +141,7 @@ index abcd9a4fd..321cff2aa 100644
  /*-----------------------------------------------------------------*/
  /* allocLocal - allocate local variables                           */
  /*-----------------------------------------------------------------*/
-@@ -940,16 +952,15 @@ allocLocal (symbol *sym)
+@@ -939,16 +951,15 @@ allocLocal (symbol *sym)
    if (options.stackAuto || reentrant)
      {
        sym->onStack = 1;
@@ -112,7 +159,7 @@ index abcd9a4fd..321cff2aa 100644
            if (port->stack.direction > 0)
              {
                SPEC_STAK (sym->etype) = sym->stack = (stackPtr + 1);
-@@ -1003,11 +1014,11 @@ allocLocal (symbol *sym)
+@@ -1002,11 +1013,11 @@ allocLocal (symbol *sym)
      !(FUNC_ISINLINE (sym->localof->type) && !IS_EXTERN (getSpec (sym->localof->type)) && !IS_STATIC (getSpec (sym->localof->type))))
      {
        SPEC_OCLS (sym->etype) =
@@ -140,22 +187,22 @@ index f2fdcb8dc..dc11f57d6 100644
  void deallocParms (struct value *);
 diff --git a/support/regression/tests/compound-literal-address-space.c b/support/regression/tests/compound-literal-address-space.c
 new file mode 100644
-index 000000000..67cff3d74
+index 000000000..c5b3f710f
 --- /dev/null
 +++ b/support/regression/tests/compound-literal-address-space.c
 @@ -0,0 +1,135 @@
 +/* compound-literal-address-space.c
-+   The address space of a compound literal in the initializer of a
-+   declaration. For mcs51 without --stack-auto, the literal's object is in
-+   the memory of the model. A pointer with the keyword of that memory takes
-+   the address of the literal, the address of an element or a member, and an
-+   array literal. sizeof gives the same size for such an address in an
-+   initializer and in a statement.
++   Check that compound literals in initializers receive their object's
++   address space. On mcs51 without --stack-auto, pointers qualified with
++   the memory model's space should accept the address of a compound
++   literal, the address of an element, member, or row, and an array
++   compound literal decaying to a pointer, and sizeof on such addresses
++   should match between initializers and statements.
 + */
 +
 +#include <testfwk.h>
 +
-+/* the memory of the automatic objects of a function */
++/* Set AUTO_MEM to the automatic object space on mcs51 without --stack-auto. */
 +#if defined (__SDCC_mcs51) && !defined (__SDCC_STACK_AUTO)
 +# if defined (__SDCC_MODEL_LARGE) || defined (__SDCC_MODEL_HUGE)
 +#  define AUTO_MEM __xdata
@@ -241,7 +288,7 @@ index 000000000..67cff3d74
 +    ASSERT (*p == 5);
 +  ASSERT (n == 1);
 +
-+  /* the initializer list of a literal in a statement */
++  /* Check a literal in a statement's compound literal initializer list. */
 +  ph = &(struct holder) {&(unsigned char) {value}};
 +  ASSERT (*ph->q == 5);
 +}
@@ -254,7 +301,7 @@ index 000000000..67cff3d74
 +  return *p;
 +}
 +
-+/* The initializer calls an inline function with such a declaration */
++/* Initializer calls an inline function whose local takes a literal's address. */
 +void
 +testInline (void)
 +{

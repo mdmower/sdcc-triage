@@ -1,17 +1,19 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 9 Dec 2026 03:47:20 -0800
-Subject: [PATCH] [bugs #2987] Keep the array type when an integer is
- subtracted from an array
+Subject: [PATCH] [bugs #2987] Preserve array result type in geniCodeSubtract()
 
-For a left operand with an array type, geniCodeSubtract() gave the
-result the type of the array's element. geniCodeAdd() gives it the type
-of the array. An operand has an array type when it is an element of an
-array of arrays or a member of a struct.
+When subtracting an integer from an operand of array type,
+geniCodeSubtract() in src/SDCCicode.c sets the result type to
+ltype->next (the element type) instead of copying ltype as
+geniCodeAdd() does. In iCode, an operand has an array type when it
+represents an element of an array of arrays, an array member of a
+struct, or the target of a pointer to an array. Standalone array
+variables are already represented as pointers to their elements in
+iCode, so expressions such as "a - i" for "int a[4]" are unaffected.
 
-With an array of arrays, the code for the next dereference then read an
-element of the inner array. That dereference has to give the address of
-the inner array:
+When the array's elements are themselves arrays, stripping the outer
+array link produces wrong code on a subsequent dereference:
 
     typedef char A28[28];
     typedef A28 A3_28[3];
@@ -21,18 +23,28 @@ the inner array:
 
     n = strlen (*(*(paa[1]) - 1));
 
-strlen() got the first character of a[0][2] as its argument. With an
-array whose elements are not arrays, such as x.m - i for a member
-int m[4] or g[1] - i for int g[3][4], sdcc stopped with the internal
-error "validateLink failed in DCL_PTR_OPTIONAL(resType->next)", because
-the type of such an element does not have a next link.
+Here "*(paa[1])" has type const char [3][28], so the difference
+receives type const char [28] instead. For the outer '*',
+geniCodeDerefPtr() calls geniCodeArray() with index 0 expecting the
+address of a row (const char [28]), but with the stripped type
+geniCodeArray() yields element 0 of that row instead. The generated
+code then reads the first char of a[0][2] and passes that character to
+strlen() rather than the address of a[0][2].
 
-geniCodeSubtract() now copies the type of the left operand, as
-geniCodeAdd() does.
+When the array's elements are not arrays, as in "x.m - i" for a struct
+member "int m[4]" or "g[1] - i" for "int g[3][4]", ltype->next is a
+specifier with no next link. The following statement then evaluates
+DCL_PTR_OPTIONAL (resType->next) and aborts sdcc with the internal
+error "validateLink failed in DCL_PTR_OPTIONAL(resType->next)".
 
-Enables the three assertions of
-tests/gcc-torture-execute-strlen-4.c that were disabled for this bug,
-and adds tests/bug-2987.c.
+Copy ltype directly in geniCodeSubtract(), matching geniCodeAdd(), so
+the result retains the array type and resType->next remains valid.
+
+Enable the three disabled assertions in test_ptr_array() in
+support/regression/tests/gcc-torture-execute-strlen-4.c, and add
+support/regression/tests/bug-2987.c testing integer subtraction from
+dereferenced pointers to arrays, rows of static and automatic
+multidimensional arrays, and array struct members.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
@@ -43,7 +55,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bug-2987.c
 
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index 9cba840cb..3edf420f4 100644
+index 84ebe3215..b2334b4ca 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
 @@ -2456,7 +2456,7 @@ geniCodeSubtract (operand * left, operand * right, RESULT_TYPE resultType)
@@ -57,14 +69,14 @@ index 9cba840cb..3edf420f4 100644
        else
 diff --git a/support/regression/tests/bug-2987.c b/support/regression/tests/bug-2987.c
 new file mode 100644
-index 000000000..b7688bbab
+index 000000000..8ebd69045
 --- /dev/null
 +++ b/support/regression/tests/bug-2987.c
 @@ -0,0 +1,118 @@
 +/* bug-2987.c
-+   An array that is an element of an array or a member of a struct is the
-+   left operand of a subtraction. The result points to an element of that
-+   array, as the result of an addition does.
++   Test subtracting an integer from an array produced by dereferencing a
++   pointer to an array, indexing a multidimensional array, or accessing
++   a struct member.
 + */
 +
 +#include <testfwk.h>
@@ -95,7 +107,7 @@ index 000000000..b7688bbab
 +static volatile int v1 = 1;
 +static volatile int v2 = 2;
 +
-+/* the expressions of gcc-torture-execute-strlen-4.c */
++/* Test pointer-to-array subtractions from gcc-torture-execute-strlen-4.c. */
 +void
 +testPointerToArray (void)
 +{

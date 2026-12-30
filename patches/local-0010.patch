@@ -1,43 +1,58 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 11 Nov 2026 17:26:32 -0800
-Subject: [PATCH] [local #0010] sdld: adjust the T line offset after a byte
- with an R_BYT3 relocation
+Subject: [PATCH] [local #0010] sdld: update T-line offset after R_BYT3 byte
+ relocations
 
-For a byte that has a relocation, the assemblers for mcs51, ds390,
-stm8, and the Rabbit targets write a_bytes bytes to the T line and set
-R_BYT3 in the mode. The linker outputs one of these bytes. relr3()
-counts in rtofst the T line bytes in front of a field that are not
-output, and it did not count the other bytes of such a field unless
-the mode also had R3_BYTX. The address that relr3() computed for
-each later field of the T line was therefore too high by a_bytes -
-1, which is 2 for mcs51 and stm8.
+When sdas8051, sdas390, sdasstm8, or sdasrab emits a relocated byte,
+outrxb() in sdas/asxxsrc/asout.c writes a_bytes bytes (3 for mcs51 and
+stm8) to the object file's T line and sets R_BYT3 in the relocation
+mode, even though the linker outputs only one byte of the field. In
+sdas/linksrc/lkrloc3.c, relr3() computes each field's address as
+pc + (rtp - rtofst), using rtofst to track how many preceding T-line
+bytes are omitted from the output. Because relr3() advances rtofst for
+R3_BYTE relocations only when R3_BYTX is set, and not when R_BYT3 is
+set without R3_BYTX, relr3() overestimates the address of every
+subsequent relocation on the same T line by a_bytes - 1 (2 bytes on
+mcs51 and stm8).
 
-The displacement of a PC-relative byte was too low by the same
-amount. With sdas8051, 'jz 0x0000' and 'jb 0x00,0x0000' at address
-0 linked to 60 FE 20 00 F9, where 60 FE 20 00 FB is correct. The
-assemblers compute the displacement themselves when the destination
-is a label in the area of the branch. The linker computes it when
-the destination is an absolute address, a label in another area, or
-an external symbol. The page checks for the 11-bit and 19-bit jumps
-and the offset in error messages used the same address.
+That address error affects three places in relr3(): PC-relative byte
+displacements come out too low by a_bytes - 1, J11 and J19 page checks
+use the wrong address, and relocation error messages print an offset
+that is too high. For example, "jz 0x0000" followed by "jb 0x00,0x0000"
+at address 0, assembled with sdas8051, links to 60 FE 20 00 F9 instead
+of 60 FE 20 00 FB, because both instructions share a T line and the jb
+displacement follows an earlier R_BYT3 relocation. Since the assemblers
+resolve PC-relative branches to labels in the same area themselves, the
+linker only computes the displacement when the target is an absolute
+address, a label in another area, or an external symbol; such
+relocations arise in hand-written assembly rather than
+compiler-generated code or the mcs51 and stm8 libraries.
 
-relr3() now adds a_bytes - 1 to rtofst for a byte with R_BYT3 and
-without R3_BYTX. It does this after the error processing, so the offset
-in an error message for the first such byte of a T line is unchanged.
+In relr3(), add a_bytes - 1 to rtofst after any relocation whose mode
+has R3_BYTE and R_BYT3 set and R3_BYTX clear. Place this update after
+error processing so that error messages for the first such byte on a T
+line keep their existing offset, while later bytes on the line report
+the address of the byte immediately before the output byte.
+
+Add an mcs51 regression test in
+support/regression/tests/relative-branch-reloc.c that executes
+"mov a, _path" followed by "sjmp 0xf806" and "djnz _count, 0xf80f" in
+an absolute code area at 0xf800, verifying that both branches reach
+their targets.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- sdas/linksrc/lkrloc3.c                        | 16 ++++++
- .../regression/tests/relative-branch-reloc.c  | 52 +++++++++++++++++++
- 2 files changed, 68 insertions(+)
+ sdas/linksrc/lkrloc3.c                        | 15 ++++++
+ .../regression/tests/relative-branch-reloc.c  | 51 +++++++++++++++++++
+ 2 files changed, 66 insertions(+)
  create mode 100644 support/regression/tests/relative-branch-reloc.c
 
 diff --git a/sdas/linksrc/lkrloc3.c b/sdas/linksrc/lkrloc3.c
-index 7a35cb17c..762a35de8 100644
+index 7a35cb17c..496dcc3a8 100644
 --- a/sdas/linksrc/lkrloc3.c
 +++ b/sdas/linksrc/lkrloc3.c
-@@ -686,6 +686,22 @@ relr3(void)
+@@ -686,6 +686,21 @@ relr3(void)
  				}
  			}
  		}
@@ -46,11 +61,10 @@ index 7a35cb17c..762a35de8 100644
 +                /*
 +                 * R3_BYTE with R_BYT3 offset adjust
 +                 *
-+                 * The T line has a_bytes bytes for the byte, and one
-+                 * of them is output. With R3_BYTX the adjustment is
-+                 * made above. This one is made after the error
-+                 * processing, so that the offset in an error message
-+                 * is the one of the byte in front of the output byte.
++                 * Each R_BYT3 byte relocation occupies a_bytes bytes in the T line,
++                 * but only one byte is output. R3_BYTX is already adjusted above;
++                 * performing this adjustment after error processing keeps the
++                 * reported error offset at the byte preceding the output byte.
 +                 */
 +                if ((mode & R3_BYTE) && (mode & R_BYT3) &&
 +                    !(mode & R3_BYTX)) {
@@ -62,15 +76,13 @@ index 7a35cb17c..762a35de8 100644
  		lkulist(1);
 diff --git a/support/regression/tests/relative-branch-reloc.c b/support/regression/tests/relative-branch-reloc.c
 new file mode 100644
-index 000000000..ccda615d2
+index 000000000..fe42e0f1b
 --- /dev/null
 +++ b/support/regression/tests/relative-branch-reloc.c
-@@ -0,0 +1,52 @@
-+/** Relative branches of mcs51 to absolute addresses.
-+
-+    The linker computes the displacement of such a branch. It made the
-+    displacement too low by 2 when a byte with a relocation was in front of
-+    the displacement in the same T line of the object file.
+@@ -0,0 +1,51 @@
++/** relative-branch-reloc.c
++    Test mcs51 PC-relative branches to absolute addresses when an earlier
++    byte relocation appears on the same T line of the object file.
 +*/
 +#include <testfwk.h>
 +
@@ -78,10 +90,11 @@ index 000000000..ccda615d2
 +__data unsigned char path;
 +__data unsigned char count;
 +
-+/* The assembler begins a new T line at each label, so the direct address
-+   and the displacement that follow a label are in one T line. Each
-+   subroutine sets one bit of path. A branch with a displacement that is too
-+   low by 2 arrives at the first of the two ret instructions behind it. */
++/* Each label starts a new T line in the assembler, so the direct address
++   (_path or _count) and the branch displacement share one T line. Each
++   subroutine sets a bit in path when its branch reaches the target; the
++   two ret instructions after each branch catch a displacement that is
++   too low by 2 and return with the bit clear. */
 +void
 +branch (void)
 +{

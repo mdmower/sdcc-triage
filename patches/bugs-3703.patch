@@ -1,14 +1,32 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 11 Nov 2026 08:11:15 -0800
-Subject: [PATCH] [bugs #3703] sdas: reserve relocation buffer space for ACALL
- and AJMP to an absolute address
+Subject: [PATCH] [bugs #3703] sdas: check relocation space for absolute ACALL
+ and AJMP
 
-For an ACALL or AJMP to an absolute address, outrwm() and outr3bm(), which write the 11-bit and the 19-bit form, called outchk() with a relocation size of 0 and then wrote four bytes to rel[]. outchk() therefore did not begin a new T line when fewer than four of the 16 bytes of rel[] were free, and the bytes after rel[] were overwritten. Where txt[] follows rel[], the T line then began with FF FF in place of its address. For the file in the ticket, sdld reported relocation errors for that line and ended with a segmentation fault.
+In sdas/asxxsrc/asout.c, outrwm() emits the 11-bit form (R_J11) of ACALL
+and AJMP for sdas8051 and sdas390, and outr3bm() emits the 19-bit form
+(R_J19) for sdas390. On the branch for an absolute destination, outrwm()
+calls outchk(3, 0) and outr3bm() calls outchk(4, 0), asking for zero
+bytes in the 16-byte relocation buffer rel[]. Both functions then write
+four bytes to rel[] with write_rmode() and out_rw(0xFFFF). When fewer
+than four bytes remain free in rel[], outchk() does not start a new T
+and R line pair, so the extra relocation bytes overflow past the end of
+rel[] and overwrite adjacent memory. When txt[] follows rel[], the
+trailing FF FF bytes corrupt the start address of the T line; on the
+input from the ticket, sdld then reports relocation errors and crashes
+with a segmentation fault.
 
-Both functions now reserve five bytes, as the other callers that write a relocation with write_rmode() and out_rw() do.
+Request five relocation bytes in both calls: outchk(3, 5) in outrwm()
+and outchk(4, 5) in outr3bm(). Although R_J11 and R_J19 are below 0xFF
+and only require four bytes (two from write_rmode() and two from
+out_rw()), requesting five matches the relocatable branches of both
+functions and the other callers of write_rmode() and out_rw(), which
+allow for the three-byte encoding of modes above 0xFF.
 
-The ticket shows another symptom for the same file in a build of 4.3.0, a location counter of FF808000 after the ACALL. What follows rel[] in memory depends on the build, and that build was not examined.
+Add an mcs51 regression test in support/regression/tests/bug-3703.c that
+assembles an acall to an absolute address with only two bytes free in
+rel[] and checks the resulting acall bytes in code memory.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
@@ -41,15 +59,13 @@ index 17707d56a..09699fe92 100644
  
 diff --git a/support/regression/tests/bug-3703.c b/support/regression/tests/bug-3703.c
 new file mode 100644
-index 000000000..2c70cfbfb
+index 000000000..33802f6f2
 --- /dev/null
 +++ b/support/regression/tests/bug-3703.c
 @@ -0,0 +1,37 @@
 +/* bug-3703.c
-+   sdas8051 wrote the relocation of an acall or ajmp to an absolute address
-+   past the end of its relocation buffer when fewer than four bytes of the
-+   buffer were free. Where the text buffer follows the relocation buffer in
-+   memory, the T line in the object file then had a wrong address.
++   Verify that sdas8051 flushes the relocation buffer before an acall to an
++   absolute address when fewer than four bytes remain free.
 + */
 +
 +#include <testfwk.h>
@@ -58,10 +74,12 @@ index 000000000..2c70cfbfb
 +__data unsigned char d;
 +extern const __code unsigned char insns[];
 +
-+/* This function is never called. The relocation buffer of the assembler is
-+   empty at the label. The two mov instructions leave two of its 16 bytes
-+   free, and the acall needs four. The linker accepts the address 0x0123
-+   because it places this code in the first 2K page. */
++/* Nothing calls this function; testBug() reads its assembled bytes through
++   _insns. Defining _insns on its own line flushes the assembler buffers.
++   After the two mov instructions, only 2 bytes remain free in the 16-byte
++   relocation buffer, while the acall requires 4. The absolute target 0x0123
++   is in range for acall because this function is linked in the first 2K
++   page of code memory. */
 +void
 +overrun (void) __naked
 +{

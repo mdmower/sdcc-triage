@@ -1,46 +1,69 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 22 Dec 2026 22:49:24 -0800
-Subject: [PATCH] [local #0085] Give a wide loop counter a 16-bit type only for
- an array access in the loop
+Subject: [PATCH] [local #0085] Narrow wide loop counters only for in-loop
+ array accesses
 
-For a loop with an unsigned counter wider than 16 bits, optimizeOpWidth()
-gives the counter a 16-bit type and converts the bound to 16 bits when an
-array access has the counter as its index, because objects are smaller
-than 65536 bytes and an index above that is undefined behavior. The
-function started its search for the access at each use of the counter in
-the function and followed the first use of each result. It accepted
-accesses that do not limit the counter in the loop:
+In src/SDCCopt.c, the wide loop counter optimization in
+optimizeOpWidth() narrows an unsigned loop counter wider than 16 bits
+and its comparison bound to 16 bits on targets other than ds390 and
+ds400 when it finds an array access indexed by the counter. Because
+arrays on those targets are smaller than 65536 bytes, an array access
+at an index above 65535 would be undefined behavior.
 
-- an access before the loop, which has the first value of the counter
-  as its index,
-- an access after the loop that the program does not have to execute,
-- an access that it reached through a variable, or through a temporary
-  with more than one definition, whose first use can be anywhere in the
-  function.
+That reasoning holds only when every loop iteration executes the array
+access with that iteration's counter value. Currently, however, the
+search in optimizeOpWidth() does not verify where the access occurs or
+how the counter value reaches that access. The search starts from every
+use of the counter anywhere in the function, follows the first use of
+each intermediate result for up to eight steps through casts,
+assignments, additions, left shifts, and constant multiplications even
+when that result is a program variable or a multi-definition temporary,
+and accepts any GET_VALUE_AT_ADDRESS or POINTER_SET iCode regardless of
+its location. Consequently, optimizeOpWidth() narrows counters based on
+an array access before the loop (which only sees the counter's initial
+value), an access after the loop that may never run, or an unrelated
+access reached via a variable or multi-definition temporary whose first
+use reads from another definition. For loops whose bound exceeds 65535,
+truncating the bound to 16 bits causes the loop to terminate early or
+not run at all, with no diagnostic.
 
-A loop with a bound above 65535 then ended early. In
+For example, in:
 
     uint32_t buf[4], g, y;
     void f (void) { y = buf[g]; for (uint32_t i = 65530UL; i < 65540UL; i++) g = i + 2; }
 
-the loop did not execute, and g kept its value.
+the search traces i through "i + 2" and the assignment to g, then jumps
+to the first use of g at "buf[g]" before the loop. Narrowing truncates
+the bound 65540 to 4 in 16 bits, so the loop never executes and g keeps
+its initial value (such as 1) instead of reaching 65541.
 
-The search now starts at the uses of the counter in the loop body,
-follows a result only when it is a temporary with one definition, and
-accepts an access only in the loop body.
+Add isInLoopBody() in src/SDCCopt.c to check whether an iCode appears
+in the loop body's eBBlock before the GOTO back to the loop label.
+Restrict the search in optimizeOpWidth() to start only from counter
+uses in the loop body, step through intermediate results only when each
+result is a single-definition temporary (IS_ITEMP with one definition
+in OP_DEFS), and accept a GET_VALUE_AT_ADDRESS or POINTER_SET iCode
+only when that iCode is in the loop body. Loops that actually index an
+array in the loop body keep their 16-bit counters. Other preconditions,
+such as checking the counter's initial value, are addressed in local
+#0087 and later commits.
 
-Adds tests/loop-counter-width.c.
+Add support/regression/tests/loop-counter-width.c with cases for array
+reads before the loop (through a global assigned i or "i + 2", a local
+with another definition, and a parameter used as the counter), an
+unexecuted read after the loop, and a valid in-loop array store (which
+relies on the commit for bug #4290).
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCopt.c                                 |  33 ++++-
- support/regression/tests/loop-counter-width.c | 136 ++++++++++++++++++
- 2 files changed, 167 insertions(+), 2 deletions(-)
+ src/SDCCopt.c                                 |  31 ++++-
+ support/regression/tests/loop-counter-width.c | 131 ++++++++++++++++++
+ 2 files changed, 160 insertions(+), 2 deletions(-)
  create mode 100644 support/regression/tests/loop-counter-width.c
 
 diff --git a/src/SDCCopt.c b/src/SDCCopt.c
-index 150bcae29..400d49aac 100644
+index 4f31cbcac..91eb3c094 100644
 --- a/src/SDCCopt.c
 +++ b/src/SDCCopt.c
 @@ -2518,6 +2518,22 @@ discardDeadParamReceives (eBBlock ** ebbs, int count)
@@ -48,8 +71,8 @@ index 150bcae29..400d49aac 100644
  }
  
 +/*-----------------------------------------------------------------*/
-+/* isInLoopBody - check if ic is in the block body before the jump */
-+/* back to label                                                   */
++/* isInLoopBody - return true if ic precedes the back-edge GOTO to */
++/* label in body.                                                  */
 +/*-----------------------------------------------------------------*/
 +static bool
 +isInLoopBody (const iCode *ic, const eBBlock *body, const symbol *label)
@@ -66,28 +89,26 @@ index 150bcae29..400d49aac 100644
  /*-----------------------------------------------------------------*/
  /* optimizeOpWidth - reduce operation width.                       */
  /* Wide arithmetic operations where the result is cast to narrow   */
-@@ -2621,6 +2637,13 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
+@@ -2621,6 +2637,12 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
                    break;
                  }
  
-+              /* An array access limits the counter only if each iteration
-+                 executes it with the counter of that iteration. A use before
-+                 the loop reads the first value of the counter, and the
-+                 program need not reach an access after the loop. */
++              /* Only uses inside the loop body can bound the counter on every
++                 iteration. A use before the loop sees only the initial value,
++                 and an access after the loop may never execute. */
 +              if (!isInLoopBody (uic, ebbs[i + 1], label))
 +                continue;
 +
                if (uic && uic->op == '*')
                  {
                    mulotherop = isOperandEqual (IC_LEFT (ic), IC_LEFT (uic)) ? IC_RIGHT (uic) : IC_LEFT (uic);
-@@ -2636,11 +2659,16 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
+@@ -2636,11 +2658,15 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
                   general is unrelated to the loop counter (the counter may well
                   only be the assigned value). Following the uses of the target
                   address would just loop back to the assignment itself. */
-+              /* The traversal also stops at a result that is a variable or a
-+                 temporary with more than one definition. Its uses can be
-+                 anywhere in the function, and they can read a value from
-+                 another definition. */
++              /* Stop at variables and multi-definition temporaries as well. Their
++                 uses can lie outside the loop or read a value written by another
++                 definition. */
                for (int i = 0;
                     i < 8 && uic &&
                     (uic->op == CAST && bitsForType (operandType (IC_RESULT (uic))) >= 16 ||
@@ -98,7 +119,7 @@ index 150bcae29..400d49aac 100644
                     i++)
                  {
                    prevresult = IC_RESULT (uic);
-@@ -2651,7 +2679,8 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
+@@ -2651,7 +2677,8 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
                  continue;
  
                // Use as array index?
@@ -110,14 +131,14 @@ index 150bcae29..400d49aac 100644
                    if (mul_candidate)
 diff --git a/support/regression/tests/loop-counter-width.c b/support/regression/tests/loop-counter-width.c
 new file mode 100644
-index 000000000..6ef5b8f8a
+index 000000000..5f3bf76cd
 --- /dev/null
 +++ b/support/regression/tests/loop-counter-width.c
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,131 @@
 +/* loop-counter-width.c
-+   A loop counter that is wider than 16 bits gets a 16-bit type when an
-+   array access in the loop has the counter as its index. An array access
-+   outside the loop does not limit the counter.
++   Check that wide unsigned loop counters are not narrowed to 16 bits
++   because of array accesses outside the loop, and that an in-loop
++   array store with a wide counter still produces the expected results.
 + */
 +
 +#include <testfwk.h>
@@ -129,8 +150,7 @@ index 000000000..6ef5b8f8a
 +static uint32_t n;
 +static uint32_t last;
 +
-+/* The loop assigns the counter to a variable that an array read before
-+   the loop has as its index. */
++/* Loop assigns the counter to g, which indexes buf before the loop. */
 +static void
 +variableBefore (void)
 +{
@@ -139,7 +159,7 @@ index 000000000..6ef5b8f8a
 +        g = i;
 +}
 +
-+/* The loop assigns the counter plus 2 to that variable. */
++/* Loop assigns counter + 2 to g, which indexes buf before the loop. */
 +static void
 +sumBefore (void)
 +{
@@ -148,9 +168,7 @@ index 000000000..6ef5b8f8a
 +        g = i + 2;
 +}
 +
-+/* The loop assigns the counter to a local variable that has another
-+   definition, and an array read before the loop has the variable as its
-+   index. */
++/* Local y indexes buf from a prior definition, then receives the counter. */
 +static uint32_t
 +localBefore (uint32_t s)
 +{
@@ -162,7 +180,7 @@ index 000000000..6ef5b8f8a
 +    return x + y;
 +}
 +
-+/* A parameter is the index of an array read and then the counter. */
++/* Parameter i indexes buf before serving as the loop counter. */
 +static void
 +counterBefore (uint32_t i)
 +{
@@ -171,9 +189,7 @@ index 000000000..6ef5b8f8a
 +        n++;
 +}
 +
-+/* The loop assigns the counter to a local variable, and an array read
-+   after the loop has the variable as its index. The call does not
-+   execute the read. */
++/* Counter is saved to k for a skipped conditional read after the loop. */
 +static uint32_t
 +localAfter (uint8_t c)
 +{
@@ -190,7 +206,7 @@ index 000000000..6ef5b8f8a
 +    return x;
 +}
 +
-+/* A store in the loop has the counter as its index. */
++/* Counter indexes an array store inside the loop and is assigned to g. */
 +static void
 +storeInLoop (void)
 +{

@@ -1,16 +1,22 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 23 Dec 2026 03:45:28 -0800
-Subject: [PATCH] [local #0091] End the scope of the enumeration constants of a
- block at the end of the block
+Subject: [PATCH] [local #0091] Mark block-scope enum constants out of scope on
+ block exit
 
-leaveBlockScope() left the enumeration constants of a block in scope
-after the end of the block. resolveSymbols() looks for identifiers by
-name after the parser has read the function body, and BLOCK nodes do
-not list enumeration constants, so it could not find them otherwise.
-Later blocks and later functions therefore found these constants too,
-and such a constant replaced a constant or an object of the same name
-at file scope. In
+Because BLOCK nodes do not list enumeration constants, resolveSymbols()
+cannot mark those constants back in scope after parsing a function body.
+To compensate, leaveBlockScope() in src/SDCCsymt.c skips enumeration
+constants and leaves isinscope set on them when their block ends. As a
+result, findSymWithLevel() continues to return a closed block's
+enumeration constant for later uses of that name at a deeper nesting
+level than the constant's own level, both later in the same function
+and in subsequent functions until cleanUpLevel() runs after the next
+file-scope declaration. In those contexts, sdcc silently resolves the
+name to the closed block's constant instead of a file-scope enumeration
+constant or object of the same name.
+
+In
 
     enum { A = 1 };
 
@@ -24,53 +30,84 @@ at file scope. In
       return r;
     }
 
-f() returned 22, and the result is 12.
+f() returns 22 instead of 12 because the second use of A sits at a
+deeper nesting level than the first block and picks up the inner A.
 
-The parser now replaces an identifier that names an enumeration
-constant of a block by the value of the constant, and leaveBlockScope()
-marks these constants as out of scope like the other symbols of the
-block. In the initializer of a declarator with the same name, the
-identifier is the object that the declarator declares, and
-resolveSymbols() looks for it by name as before. It also looks for the
-enumeration constants at file scope by name as before. The check that
-the commit for bugs #3495 added to addSymChain() is removed, because
-findSymWithLevel() does not return the constants of blocks that have
-ended.
+Resolve non-file-scope enumeration constants during parsing so
+leaveBlockScope() can end their scope normally. In the
+primary_expression rule in src/SDCC.y, look up each identifier with
+findSymWithLevel(); when the lookup returns an enumeration constant
+with a non-zero level (declared in a block or parameter list), produce
+a literal AST value via valFromType() instead of a symbol reference.
+Leave file-scope enumeration constants to resolveSymbols() as before.
+To preserve the C rule that an object's scope begins at the end of its
+declarator before its initializer (for example,
+"struct link node = { &node, 4 };" where an enumeration constant named
+node is visible), add an initializer_start nonterminal for '=' in
+init_declarator and simple_declaration to record the declarator in
+initDeclarator, clear initDeclarator in both rules after the
+initializer, and skip literal substitution in primary_expression when
+the identifier matches initDeclarator->name.
 
-The change also corrects one form of local #0092. The body of an inline
-function looked for the enumeration constants of its blocks by name in
-each function that called it. There sdcc reported error 20 (Undefined
-identifier) when a declaration at file scope came before the calling
-function.
+In leaveBlockScope() in src/SDCCsymt.c, mark enumeration constants out
+of scope along with the block's other symbols. (Because
+leaveBlockScope() also runs at the end of a parameter list, marking
+enumeration constants out of scope relies on moveEnumConstants() from
+the commit for local #0092 to bring parameter-list constants back into
+scope for the function body.) Remove the block-tree filter that the
+commit for bug #3495 added to addSymChain(), along with its #include of
+SDCCbtree.h, because findSymWithLevel() no longer returns constants
+from closed blocks.
 
-Adds tests/enum-constant-scope.c to the regression tests and to
-valdiag, and tests/enum-constant-inline.c to the regression tests.
+Substituting literals during parsing also fixes the inline-function
+case in local #0092. When SDCC copies an inline function's body into a
+caller, looking up the inline function's block-scope enumeration
+constants by name in the caller fails with error 20 (Undefined
+identifier) if a file-scope declaration intervenes between the inline
+function and the caller; with literal values in the AST, the call
+compiles and is unaffected by caller-scope objects of the same name. In
+addition, referencing an enumeration constant after its scope ends with
+no other declaration of that name visible produces error 20, as C
+requires.
+
+Add support/regression/tests/enum-constant-scope.c covering block-scope
+enumeration constants across sibling blocks, nested blocks, later
+functions, self-referencing initializers, and constant expressions
+(array bounds, designators, static initializers, case labels, and
+casts). Add support/regression/tests/enum-constant-inline.c to test
+inline functions with block-scope and parameter-list enumeration
+constants called after an intervening file-scope declaration, including
+from a caller declaring objects with the same names. Add
+support/valdiag/tests/enum-constant-scope.c to verify that uses after a
+block ends, in a later function, or after a function declarator's
+parameter list produce errors, while uses inside the constant's scope
+(including around a shadowing nested block) compile.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCC.y                                    |  28 ++++-
- src/SDCCsymt.c                                |  26 +----
+ src/SDCCsymt.c                                |  24 +---
  .../regression/tests/enum-constant-inline.c   |  55 +++++++++
  .../regression/tests/enum-constant-scope.c    | 106 ++++++++++++++++++
- support/valdiag/tests/enum-constant-scope.c   |  55 +++++++++
- 5 files changed, 246 insertions(+), 24 deletions(-)
+ support/valdiag/tests/enum-constant-scope.c   |  56 +++++++++
+ 5 files changed, 247 insertions(+), 22 deletions(-)
  create mode 100644 support/regression/tests/enum-constant-inline.c
  create mode 100644 support/regression/tests/enum-constant-scope.c
  create mode 100644 support/valdiag/tests/enum-constant-scope.c
 
 diff --git a/src/SDCC.y b/src/SDCC.y
-index 25e4c02ac..c93bcbcb6 100644
+index b484fe49f..8c71e3974 100644
 --- a/src/SDCC.y
 +++ b/src/SDCC.y
 @@ -70,6 +70,7 @@ STACK_DCL(blockNum,int,MAX_NEST_LEVEL*3)
  
  value *cenum = NULL;        /* current enumeration  type chain*/
  bool uselessDecl = true;
-+static symbol *initDeclarator; /* declarator whose initializer is parsed */
++static symbol *initDeclarator; /* declarator of the current initializer */
  
  static void checkTagKind (symbol *tag, int kind);
  
-@@ -181,7 +182,22 @@ static void checkTagKind (symbol *tag, int kind);
+@@ -181,7 +182,21 @@ static void checkTagKind (symbol *tag, int kind);
     /* C23 A.2.1 Expressions */
  
  primary_expression
@@ -79,12 +116,11 @@ index 25e4c02ac..c93bcbcb6 100644
 +        {
 +          symbol *csym = findSymWithLevel (SymbolTab, $1);
 +
-+          /* resolveSymbols() looks for an identifier by its name after the end of the */
-+          /* function body, when the enumeration constants of the blocks are out of scope. */
-+          /* The value of such a constant replaces the identifier here, where the constant */
-+          /* is in scope. In the initializer of a declarator with the same name, the */
-+          /* identifier is the object that the declarator declares, which is not in the */
-+          /* symbol table yet. */
++          /* Substitute non-file-scope enumeration constants here while they are
++             in scope; resolveSymbols() runs after parsing the function body,
++             when those constants are already out of scope. Skip the active
++             declarator's own name during its initializer, where that name
++             refers to the new object not yet entered into SymbolTab. */
 +          if (csym && csym->level && csym->etype && SPEC_ENUM (csym->etype) && IS_LITERAL (csym->etype) &&
 +              !(initDeclarator && !strcmp (initDeclarator->name, $1->name)))
 +            $$ = newAst_VALUE (valFromType (csym->type));
@@ -94,7 +130,7 @@ index 25e4c02ac..c93bcbcb6 100644
     | CONSTANT        { $$ = newAst_VALUE ($1); }
     | string_literal_val
     | '(' expression ')'    { $$ = $2; }
-@@ -612,7 +628,12 @@ init_declarator_list
+@@ -611,7 +626,13 @@ init_declarator_list
  
  init_declarator
     : declarator                  { $1->ival = NULL; }
@@ -102,13 +138,14 @@ index 25e4c02ac..c93bcbcb6 100644
 +   | declarator initializer_start initializer  { $1->ival = $3; seqPointNo++; initDeclarator = NULL; }
 +   ;
 +
-+/* $0 is the declarator. */
++/* Every rule using initializer_start must place the declarator immediately
++   before it so $<sym>0 resolves to that declarator. */
 +initializer_start
 +   : '='                         { initDeclarator = $<sym>0; }
     ;
  
  attribute_declaration
-@@ -620,11 +641,12 @@ attribute_declaration
+@@ -619,11 +640,12 @@ attribute_declaration
     ;
  
  simple_declaration
@@ -123,7 +160,7 @@ index 25e4c02ac..c93bcbcb6 100644
           /* add the specifier list to the id */
           symbol *sym1 = prepareDeclarationSymbol (NULL, $1, $2);
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index 553fdc725..a0944cec5 100644
+index 49b4350b7..09d864828 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
 @@ -26,7 +26,6 @@
@@ -134,14 +171,13 @@ index 553fdc725..a0944cec5 100644
  
  value *aggregateToPointer (value * val);
  void printTypeChainRaw (sym_link * start, FILE * of);
-@@ -1729,16 +1728,8 @@ addSymChain (symbol **symHead)
+@@ -1728,15 +1727,8 @@ addSymChain (symbol **symHead)
              }
          }
  
 -      csym = findSymWithLevel (SymbolTab, sym);
--      /* leaveBlockScope() leaves enumeration constants in scope. Those whose block
--         does not contain this declaration's block are from blocks that have ended,
--         and they do not conflict with this declaration. */
+-      /* Enumeration constants keep isinscope set after leaveBlockScope(), so
+-         skip any block-scope constant whose block does not enclose sym->block. */
 -      if (csym && csym->level && csym->etype && SPEC_ENUM (csym->etype) && IS_LITERAL (csym->etype) &&
 -        btree_lowest_common_ancestor (csym->block, sym->block) != csym->block)
 -        csym = NULL;
@@ -150,41 +186,40 @@ index 553fdc725..a0944cec5 100644
 -      if (csym && csym->level / LEVEL_UNIT == sym->level / LEVEL_UNIT)
 +      if ((csym = findSymWithLevel (SymbolTab, sym)) && csym->level / LEVEL_UNIT == sym->level / LEVEL_UNIT)
          {
-           /* if not formal parameter and not in file scope
-              then show symbol redefined error
-@@ -2849,17 +2840,10 @@ leaveBlockScope (int block)
+           /* Reject redefinitions at block scope, except for parameters and
+              redeclarations with linkage that have no initializer; otherwise
+@@ -2845,16 +2837,10 @@ leaveBlockScope (int block)
              {
                symbol *sym = (symbol *)chain->sym;
  
 -              /* Temporary fix for bug #3289 - leave enums in scope. */
 -              /* This is also buggy but compatible with 4.1.0 and    */
 -              /* earlier behavior and less likely to trigger errors. */
--              /* It applies to enumeration constants only. BLOCK     */
--              /* nodes do not list them, so resolveSymbols() cannot  */
--              /* mark them as in scope again. Objects and typedef    */
--              /* names of an enumerated type are marked out of scope */
--              /* like the symbols of other types.                    */
+-              /* Only enumeration constants need this workaround:    */
+-              /* BLOCK nodes do not list them, so resolveSymbols()   */
+-              /* cannot mark them back in scope. Enum objects and    */
+-              /* typedef names fall through to clear isinscope.      */
 -              if (sym->etype && SPEC_ENUM(sym->etype) && IS_LITERAL(sym->etype))
 -                continue;
 -              /* Everything else, mark as out of scope. */
-+              /* resolveSymbols() marks the symbols that BLOCK nodes */
-+              /* list as in scope again. BLOCK nodes do not list     */
-+              /* enumeration constants, and the parser replaces      */
-+              /* their uses by their values.                         */
++              /* resolveSymbols() restores isinscope for symbols listed */
++              /* in BLOCK nodes. BLOCK nodes do not list enumeration    */
++              /* constants, so clearing isinscope here relies on the    */
++              /* parser substituting literal values for their uses.     */
                sym->isinscope = 0;
              }
          }
 diff --git a/support/regression/tests/enum-constant-inline.c b/support/regression/tests/enum-constant-inline.c
 new file mode 100644
-index 000000000..b95770fa5
+index 000000000..8d9ee7aaf
 --- /dev/null
 +++ b/support/regression/tests/enum-constant-inline.c
 @@ -0,0 +1,55 @@
 +/* enum-constant-inline.c
-+   The body of an inline function found the enumeration constants of its
-+   blocks by their names in the function that called it. After a declaration
-+   at file scope the constants were undefined there. The second calling
-+   function has objects with the names of the constants.
++   Tests inline functions that use block-scope and parameter-list
++   enumeration constants when called after an intervening file-scope
++   declaration, including from a caller declaring objects with the
++   same names.
 + */
 +
 +#include <testfwk.h>
@@ -237,14 +272,14 @@ index 000000000..b95770fa5
 +}
 diff --git a/support/regression/tests/enum-constant-scope.c b/support/regression/tests/enum-constant-scope.c
 new file mode 100644
-index 000000000..dd5d79b42
+index 000000000..97a40b6c1
 --- /dev/null
 +++ b/support/regression/tests/enum-constant-scope.c
 @@ -0,0 +1,106 @@
 +/* enum-constant-scope.c
-+   The enumeration constants of a block stayed visible after the end of the
-+   block, also in the functions that followed. There they replaced constants
-+   and objects of the same name at file scope.
++   Tests scoping of block-scope enumeration constants across sibling
++   blocks, nested blocks, later functions, self-referencing object
++   initializers, and constant expressions.
 + */
 +
 +#include <testfwk.h>
@@ -289,7 +324,7 @@ index 000000000..dd5d79b42
 +  return EA + eb;
 +}
 +
-+/* The function before this one declares constants with the names EA and eb. */
++/* Uses file-scope EA and eb after declaresConstants() declares both names. */
 +static int
 +laterFunction (void)
 +{
@@ -303,7 +338,7 @@ index 000000000..dd5d79b42
 +  return r + 100 * s;
 +}
 +
-+/* The scope of an object begins before its initializer. */
++/* Initializers refer to the declared object, not the visible enum constant. */
 +static int
 +ownInitializer (void)
 +{
@@ -349,15 +384,16 @@ index 000000000..dd5d79b42
 +}
 diff --git a/support/valdiag/tests/enum-constant-scope.c b/support/valdiag/tests/enum-constant-scope.c
 new file mode 100644
-index 000000000..790c10c82
+index 000000000..ceaeaa3d0
 --- /dev/null
 +++ b/support/valdiag/tests/enum-constant-scope.c
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,56 @@
 +/* enum-constant-scope.c
 +
-+   The enumeration constants of a block are not visible after the end of the
-+   block, and those of a function declarator in a block are not visible after
-+   its parameter list.
++   Checks that using an enumeration constant after its block ends, in a
++   later function, or after a function declarator's parameter list is
++   rejected, while uses within scope (including around a shadowing nested
++   block) compile.
 + */
 +
 +#ifdef TEST1

@@ -1,11 +1,24 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Mon, 9 Nov 2026 22:38:03 -0800
-Subject: [PATCH] [bugs #3395] Re-enable gte_pr30185 for mcs51 with
- --stack-auto
+Subject: [PATCH] [bugs #3395] Remove mcs51 --stack-auto exclusions for
+ gte_pr30185
 
-The test passes now. It pushes structs by value under register pressure,
-which the fix for bugs #3885 repaired.
+support/regression/MakeList still excludes gte_pr30185
+(support/regression/gte/pr30185.c) for mcs51-small-stack-auto and
+mcs51-large-stack-auto. The test passes two structs by value; under
+--stack-auto, genPointerPush() in src/mcs51/gen.c handles
+IPUSH_VALUE_AT_ADDRESS by pushing each struct byte by byte. Without the
+fix for bug #3885, when r0 and r1 are both in use, getFreePtr() pushes
+r0 or r1 below the argument bytes and no instruction removes that saved
+byte from the stack, causing the test to fail on both targets. The
+commit for bug #3885 fixes that fault, leaving only the two exclusions
+behind.
+
+Remove the gte_pr30185 exclusions for mcs51-small-stack-auto and
+mcs51-large-stack-auto from support/regression/MakeList so the suite
+runs the test for both targets again. This change touches no compiler
+source and depends on the commit for bug #3885.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---

@@ -1,97 +1,111 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Thu, 12 Nov 2026 12:32:24 -0800
-Subject: [PATCH] [bugs #3986] Do not cast literal operands to char before a
- constant is folded
+Subject: [PATCH] [bugs #3986] Avoid char casts when folding constant '+', '-',
+ and '<<'
 
-decorateType() gives the operands of '+', '-', and '<<' the result type
-char when the value is assigned to a char, so that the operation is
-done in 8 bits. It also cast literal operands to char before valPlus(),
-valMinus(), and valShift() computed a constant from them. addCast()
-casts an int literal to signed char, and the constant was computed in
-char. 30 * 8 - 1 became -17, 1 << 7 became -128, and 200 + 100 became
-44. checkTypes() checks the range of a literal that is assigned, so
+When an expression is assigned to a char object or passed for a char
+parameter, decorateType() in src/SDCCast.c propagates RESULT_TYPE_CHAR
+to the operands of '+', '-', and '<<' so that runtime arithmetic runs in
+8 bits. Even when both operands are literals, decorateType() passes
+RESULT_TYPE_CHAR to addCast() (on both operands of '+' and '-', and on
+the left operand of '<<') before folding with valPlus(), valMinus(), or
+valShift(). Because addCast() converts an int literal to signed char,
+constant folding runs in signed char and overflows in 8 bits (for
+instance, 240 wraps to -16 in "30 * 8 - 1"). When checkTypes() in
+src/SDCCicode.c later validates the folded literal against the target
+char type, expressions whose true value fits trigger false warning 158
+(overflow in implicit constant conversion), while overflowing
+expressions escape the warning. For an unsigned char u:
 
-    unsigned char a = 30 * 8 - 1;
-    unsigned char b = 1 << 7;
+    u = 30 * 8 - 1;   /* false warning 158 (folded to -17) */
+    u = 1 << 7;       /* false warning 158 (folded to -128) */
+    u = 200 + 100;    /* missing warning 158 (folded to 44) */
 
-got warning 158 (overflow in implicit constant conversion), and
-200 + 100 did not get it. 1 << 8 got warning 116 without a line number.
+Assigning "1 << 8" to an unsigned char instead emits warning 116 (shift
+changed to zero) without a line number.
 
-decorateType() now applies the integer promotions to the operands of a
-sum or a difference when both are literals and the result type is char,
-and to the left operand of a left shift in that case. The constant is
-computed in the promoted type, and cheapestVal() reduces its type as it
-does for a product. The low 8 bits of the constant are the same as
-before. Values from 128 to 255 are unsigned char literals, where they
-were negative signed char literals.
+In decorateType(), reset resultTypeProp from RESULT_TYPE_CHAR to
+RESULT_TYPE_NONE before calling addCast() when both operands are
+literals in the '+', '-', and LEFT_OP cases (both operands for '+' and
+'-', and the left operand for '<<'). Integer promotions then apply
+before folding, and cheapestVal() narrows the folded constant's type as
+it does for multiplication. The low 8 bits stored in the target char do
+not change, overflowing assignments to an unsigned char u or signed
+char s (such as "u = 200 + 100", "u = 1 << 8", "s = 127 + 1", and
+"s = 1 << 7") receive warning 158, and values from 128 to 255 fold as
+unsigned char literals instead of negative signed char literals. Using
+unsigned char literals here relies on the commit for local #0013 so that
+chained assignments such as "i = s = 100 + 100" for a volatile signed
+char s still convert the literal to signed char.
 
-cheapestVal() gives the values 0 and 1 the type bool, and such
-constants now also come from sums, differences, and left shifts whose
-result type is char. Two functions computed a wrong constant from a
-bool literal:
+Because cheapestVal() narrows folded 0 and 1 constants to bool,
+char-targeted sums, differences, and left shifts can yield bool literals
+as well, exposing two constant-folding bugs in src/SDCCval.c:
 
-- valBitwise() computed '&', '|', and '^' of an unsigned char literal
-  and a bool literal in signed char, so (unsigned char) 0x80 | (2 - 1)
-  was -127. The result is now an unsigned char.
-- valUnaryPM() kept the type bool for the negation of a bool literal,
-  and -(1 * 1) got warning 158 when it was assigned to a signed char.
-  It now promotes a bool literal to int as it does a char literal.
+- In valBitwise(), computeType() yields signed char when combining a
+  bool literal (which lacks SPEC_USIGN) with an unsigned char literal
+  for '&', '|', or '^', turning "(unsigned char) 0x80 | (2 - 1)" into
+  -127. Set SPEC_USIGN on a char result when one operand is bool and the
+  other is unsigned.
+- In valUnaryPM(), negating a bool literal leaves the result typed as
+  bool, which cannot represent -1 and causes "-(1 * 1)" and "-(2 - 1)"
+  to trigger warning 158 when assigned to signed char. Promote bool
+  literals to signed int alongside char literals.
 
-The complement of a constant keeps its 8-bit value when the result type
-is char. unsigned char c = ~0x80 is 0x7f and does not get the warning,
-and a sum with such an operand is computed from that value.
+Leave bitwise complement ('~') unchanged in decorateType(): a constant
+complement under RESULT_TYPE_CHAR still folds in 8 bits, so
+"unsigned char c = ~0x80" evaluates to 0x7f without a warning, and an
+enclosing constant sum folds in the promoted type from that 8-bit value.
+The same cause is reported in bug #2733, bug #2877, and bug #3094.
 
-Bugs #2733, #2877, and #3094 have the same cause.
-
-Adds valdiag test bug-3986.c.
+Add support/valdiag/tests/bug-3986.c covering constant sums,
+differences, and left shifts that fit or overflow signed and unsigned
+char, as well as bitwise and unary-minus operations on folded bool
+literals.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCast.c                    | 20 ++++++-
+ src/SDCCast.c                    | 16 +++++-
  src/SDCCval.c                    | 10 +++-
- support/valdiag/tests/bug-3986.c | 95 ++++++++++++++++++++++++++++++++
- 3 files changed, 123 insertions(+), 2 deletions(-)
+ support/valdiag/tests/bug-3986.c | 94 ++++++++++++++++++++++++++++++++
+ 3 files changed, 118 insertions(+), 2 deletions(-)
  create mode 100644 support/valdiag/tests/bug-3986.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 893786b3e..bee695711 100644
+index e7594f03b..521fd3454 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -5489,6 +5489,11 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -5489,6 +5489,10 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
        /* rewrite the tree */
        if (IS_LITERAL (RTYPE (tree)) && IS_LITERAL (LTYPE (tree)))
          {
-+          /* Promote the operands even if the result is a char. The sum
-+             of operands that were cast to char can wrap, and the range
-+             of the constant is checked when it is assigned. */
++          /* Fold constants in their promoted types rather than char; folding in
++             8 bits can overflow before assignment range checks run. */
 +          if (resultTypeProp == RESULT_TYPE_CHAR)
 +            resultTypeProp = RESULT_TYPE_NONE;
            tree->left = addCast (tree->left, resultTypeProp, true);
            tree->right = addCast (tree->right, resultTypeProp, true);
            rewriteAstNodeVal (tree, valPlus (valFromType (LETYPE (tree)), valFromType (RETYPE (tree)), reduceTypeAllowed));
-@@ -5650,6 +5655,11 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -5650,6 +5654,10 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
        /* rewrite the tree */
        if (IS_LITERAL (RTYPE (tree)) && IS_LITERAL (LTYPE (tree)))
          {
-+          /* Promote the operands even if the result is a char. The
-+             difference of operands that were cast to char can wrap, and
-+             the range of the constant is checked when it is assigned. */
++          /* Fold constants in their promoted types rather than char; folding in
++             8 bits can overflow before assignment range checks run. */
 +          if (resultTypeProp == RESULT_TYPE_CHAR)
 +            resultTypeProp = RESULT_TYPE_NONE;
            tree->left = addCast (tree->left, resultTypeProp, true);
            tree->right = addCast (tree->right, resultTypeProp, true);
            rewriteAstNodeVal (tree, valMinus (valFromType (LETYPE (tree)), valFromType (RETYPE (tree)), reduceTypeAllowed));
-@@ -5879,7 +5889,15 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -5879,7 +5887,13 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
  
        /* make smaller type only if it's a LEFT_OP */
        if (tree->opval.op == LEFT_OP)
 -        tree->left = addCast (tree->left, resultTypeProp, true);
 +        {
-+          /* Promote the left operand when both operands are constants,
-+             even if the result is a char. The result of a shift of an
-+             operand that was cast to char can wrap, and the range of
-+             the constant is checked when it is assigned. */
++          /* Keep the left operand promoted when folding a constant shift;
++             shifting in 8 bits can overflow before assignment range checks run. */
 +          if (resultTypeProp == RESULT_TYPE_CHAR && IS_LITERAL (LTYPE (tree)) && IS_LITERAL (RTYPE (tree)))
 +            resultTypeProp = RESULT_TYPE_NONE;
 +          tree->left = addCast (tree->left, resultTypeProp, true);
@@ -100,27 +114,27 @@ index 893786b3e..bee695711 100644
        propagateConstExpr (&tree->left, resultType, reduceTypeAllowed);
        propagateConstExpr (&tree->right, resultType, reduceTypeAllowed);
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index ac14466f5..6b758739c 100644
+index 62cfbc5cc..a22666749 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
-@@ -2925,7 +2925,8 @@ valUnaryPM (value * val, bool reduceType)
+@@ -2925,7 +2925,9 @@ valUnaryPM (value * val, bool reduceType)
        else
          SPEC_CVAL (val->etype).v_int = -SPEC_CVAL (val->etype).v_int;
  
 -      if (SPEC_NOUN (val->etype) == V_CHAR)
-+      /* cheapestVal() gives 0 and 1 the type bool, which cannot hold -1 */
++      /* Also promote bool, since cheapestVal() narrows 0 and 1 to bool and
++         that type cannot represent -1. */
 +      if (SPEC_NOUN (val->etype) == V_CHAR || IS_BOOLEAN (val->etype))
          {
            /* promote to 'signed int', cheapestVal() might reduce it again */
            SPEC_USIGN (val->etype) = 0;
-@@ -3547,6 +3548,13 @@ valBitwise (value * lval, value * rval, int op, bool reduceType)
+@@ -3547,6 +3549,12 @@ valBitwise (value * lval, value * rval, int op, bool reduceType)
    val->type = computeType (lval->etype, rval->etype, RESULT_TYPE_CHAR, op);
    val->etype = getSpec (val->type);
    SPEC_SCLS (val->etype) = S_LITERAL;
-+  /* cheapestVal() gives 0 and 1 the type bool, which does not have the
-+     unsigned flag, and computeType() makes the result of an unsigned
-+     char and such a bool a signed char. The result is an unsigned char
-+     here, so that a value above 127 stays positive. */
++  /* Because bool literals lack SPEC_USIGN, computeType() returns signed
++     char when combining a bool with an unsigned char. Force the result
++     unsigned so values above 127 do not become negative. */
 +  if (IS_CHAR (val->etype) &&
 +      (IS_BOOLEAN (lval->etype) && SPEC_USIGN (rval->etype) || IS_BOOLEAN (rval->etype) && SPEC_USIGN (lval->etype)))
 +    SPEC_USIGN (val->etype) = 1;
@@ -129,17 +143,16 @@ index ac14466f5..6b758739c 100644
      {
 diff --git a/support/valdiag/tests/bug-3986.c b/support/valdiag/tests/bug-3986.c
 new file mode 100644
-index 000000000..5dd46b924
+index 000000000..d90a441d3
 --- /dev/null
 +++ b/support/valdiag/tests/bug-3986.c
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,94 @@
 +/* bug-3986.c
 +
-+   Constant sums, differences, and left shifts that are assigned to a char
-+   were folded after their operands had been cast to char. Warning 158
-+   (overflow in implicit constant conversion) was given for values that
-+   fit, such as 30 * 8 - 1 and 1 << 7 for an unsigned char, and was not
-+   given for values that do not fit, such as 200 + 100.
++   Check warning 158 (overflow in implicit constant conversion) for
++   constant sums, differences, and left shifts assigned or passed to
++   signed and unsigned char, and for bitwise and unary-minus operations
++   involving folded bool literals.
 + */
 +
 +volatile unsigned char u;
@@ -148,7 +161,7 @@ index 000000000..5dd46b924
 +void g (unsigned char c);
 +
 +#ifdef TEST1
-+/* Sums and differences that fit. */
++/* Constant sums and differences within the target char range. */
 +unsigned char i = 30 * 8 - 1;
 +
 +void f (void)
@@ -174,7 +187,7 @@ index 000000000..5dd46b924
 +#endif
 +
 +#ifdef TEST2
-+/* Sums and differences that do not fit. */
++/* Constant sums and differences outside the target char range. */
 +void f (void)
 +{
 +  u = 200 + 100;        /* WARNING(SDCC) */ /* IGNORE(GCC) */
@@ -189,7 +202,7 @@ index 000000000..5dd46b924
 +#endif
 +
 +#ifdef TEST3
-+/* Left shifts that fit. */
++/* Constant left shifts within the target char range. */
 +void f (void)
 +{
 +  u = 1 << 7;
@@ -203,7 +216,7 @@ index 000000000..5dd46b924
 +#endif
 +
 +#ifdef TEST4
-+/* Left shifts that do not fit. */
++/* Constant left shifts outside the target char range. */
 +void f (void)
 +{
 +  u = 1 << 8;           /* WARNING(SDCC) */ /* IGNORE(GCC) */
@@ -213,9 +226,9 @@ index 000000000..5dd46b924
 +#endif
 +
 +#ifdef TEST5
-+/* Folded constants with the value 0 or 1 have the type bool in SDCC. These
-+   are operands of a bitwise operation with an unsigned char constant, or
-+   of a negation. */
++/* Folded 0 and 1 constants take type bool. Check bitwise operations
++   pairing a bool constant with an unsigned char constant, and unary
++   negation of a bool constant. */
 +void f (void)
 +{
 +  u = (1 << 7) | (1 << 0);

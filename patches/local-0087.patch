@@ -1,43 +1,69 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 22 Dec 2026 23:53:50 -0800
-Subject: [PATCH] [local #0087] Give a wide loop counter a 16-bit type only
- when its first value is known to fit
+Subject: [PATCH] [local #0087] Narrow a wide loop counter only when its
+ initial value fits
 
-optimizeOpWidth() gives a loop counter that is wider than 16 bits an
-unsigned 16-bit type when an array access in the loop has the counter as
-its index. The array access limits the counter only in iterations of the
-loop. The first value of the counter did not have a check, and the
-conversion kept only its low 16 bits. A loop that must not execute
-because the first value is 65536 or more executed when the low 16 bits
-were below the bound. For example,
+In src/SDCCopt.c, the wide loop counter optimization in
+optimizeOpWidth() narrows an unsigned loop counter wider than 16 bits
+to an unsigned 16-bit type when an array access in the loop body uses
+the counter as an index. That array access constrains the counter only
+during iterations of the loop body. When the counter's initial value
+is already at or above the loop bound, the body does not run, the
+array access is never reached, and any value of the wider type is
+valid. Because optimizeOpWidth() does not examine the definition that
+initializes the counter, narrowing discards the upper bits of that
+initial value. When an initial value of 65536 or more has low 16 bits
+below the bound, a loop that should not execute runs instead, with no
+diagnostic from sdcc.
+
+For example, in:
 
     for (i = start; i < 4; i++)
       buf[i] = 0;
 
-with start = 65537 cleared buf[1] to buf[3], and i was 4 after the loop.
-A constant of 65536 or more as the first value lost its upper bits in
-the same way.
+setting start to 65537 should skip the loop and leave i at 65537, yet
+narrowing i to 16 bits turns its initial value into 1, clearing buf[1]
+through buf[3] and setting i to 4. Constant initial values fail in the
+same way: in
+"for (uint32_t i = 65536UL; i < 65540UL; i++) buf[(uint16_t) i] = i;",
+truncating i drops the upper bits and stores 0 through 3 instead of
+65536 through 65539.
 
-The counter gets the 16-bit type only if its definition before the loop
-assigns a constant below 65536 or a value that is converted from an
-unsigned type of at most 16 bits. Where the block chooses an 8-bit
-counter, the limits are 256 and 8 bits. A loop whose first value is a
-variable or an expression of a wider type keeps its wide counter.
+Add defFitsUnsigned() in src/SDCCopt.c to test whether a defining
+iCode assigns a value known to fit in an unsigned type of a given bit
+width (bits). defFitsUnsigned() accepts a literal below 2^bits or a
+CAST from an unsigned integer type no wider than bits, tracing copies
+through single-definition temporaries (IS_ITEMP with one definition in
+OP_DEFS) for up to four iCodes. In optimizeOpWidth(), check every
+definition of the counter in OP_DEFS other than the loop increment
+(including an assignment copying the increment result to the counter)
+with defFitsUnsigned(), using 8 bits when mul is set for a squaring
+multiplication and 16 bits otherwise, and skip narrowing if any such
+definition fails.
 
-The test loop-counter-first-value.c has a parameter, a variable, and a
-constant above 65535 as the first value, and two loops whose first
-values are converted from unsigned 8-bit and 16-bit types.
+Because defFitsUnsigned() inspects only those iCode forms rather than
+value ranges, loops whose initial counter value comes from a wider
+variable or parameter, a signed type, or an expression such as "x & 3"
+keep their wide counter. Accepting constants alone would suffice for
+correctness, while accepting casts from narrow unsigned types retains
+the narrowed counter for more loops. This check covers only the
+counter's initial definitions, not the loop bound.
+
+Add support/regression/tests/loop-counter-first-value.c with cases
+initializing a 32-bit loop counter from a parameter, a global variable
+(checking the counter value after the loop), a constant above 65535,
+and unsigned 8-bit and 16-bit parameters.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCopt.c                                 |  56 +++++++++
- .../tests/loop-counter-first-value.c          | 112 ++++++++++++++++++
- 2 files changed, 168 insertions(+)
+ .../tests/loop-counter-first-value.c          | 109 ++++++++++++++++++
+ 2 files changed, 165 insertions(+)
  create mode 100644 support/regression/tests/loop-counter-first-value.c
 
 diff --git a/src/SDCCopt.c b/src/SDCCopt.c
-index 400d49aac..cd2eecfa6 100644
+index 91eb3c094..cb0357fa3 100644
 --- a/src/SDCCopt.c
 +++ b/src/SDCCopt.c
 @@ -2534,6 +2534,41 @@ isInLoopBody (const iCode *ic, const eBBlock *body, const symbol *label)
@@ -45,13 +71,13 @@ index 400d49aac..cd2eecfa6 100644
  }
  
 +/*-----------------------------------------------------------------*/
-+/* defFitsUnsigned - check if ic assigns a value that is known to  */
-+/* be below 2^bits                                                 */
++/* defFitsUnsigned - return true if ic assigns a value known to    */
++/* fit in an unsigned type of width bits.                          */
 +/*-----------------------------------------------------------------*/
 +static bool
 +defFitsUnsigned (const iCode *ic, unsigned int bits)
 +{
-+  /* The loop follows copies through temporaries with one definition. */
++  /* Trace copies through single-definition temporaries, up to four steps. */
 +  for (int i = 0; i < 4 && ic; i++)
 +    {
 +      operand *right = IC_RIGHT (ic);
@@ -62,7 +88,7 @@ index 400d49aac..cd2eecfa6 100644
 +      if (IS_OP_LITERAL (right))
 +        return operandLitValueUll (right) < (1ull << bits);
 +
-+      /* Each value of an unsigned type of at most bits bits is below 2^bits. */
++      /* Any value from an unsigned integer type no wider than the target width fits. */
 +      if (ic->op == CAST)
 +        {
 +          sym_link *type = operandType (right);
@@ -82,14 +108,14 @@ index 400d49aac..cd2eecfa6 100644
  /*-----------------------------------------------------------------*/
  /* optimizeOpWidth - reduce operation width.                       */
  /* Wide arithmetic operations where the result is cast to narrow   */
-@@ -2697,6 +2732,27 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
+@@ -2695,6 +2730,27 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
            if (bitsForType (oldcountertype) <= 16 && !mul)
              continue;
  
-+          /* The array access limits the counter only in iterations of the loop. When the first value of the counter
-+             is not below the bound, the loop does not execute, and the first value can be any value of the wide type.
-+             The counter gets the new type only if each definition other than the increment assigns a value that is
-+             known to fit the new type. */
++          /* The array access bounds the counter only during loop iterations. If the
++             initial value does not satisfy the loop condition, the body never runs
++             and any wide value is valid. Require every non-increment definition to
++             fit in the narrower type. */
 +          const bitVect *defs;
 +          bool fits = true;
 +
@@ -112,15 +138,15 @@ index 400d49aac..cd2eecfa6 100644
            OP_SYMBOL (IC_LEFT (ic))->type = newcountertype;
 diff --git a/support/regression/tests/loop-counter-first-value.c b/support/regression/tests/loop-counter-first-value.c
 new file mode 100644
-index 000000000..411216b5d
+index 000000000..eda046903
 --- /dev/null
 +++ b/support/regression/tests/loop-counter-first-value.c
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,109 @@
 +/* loop-counter-first-value.c
-+   A loop counter that is wider than 16 bits gets a 16-bit type only when
-+   its first value is known to be below 65536. With a first value of 65536
-+   or more, the comparison of the wide values decides whether the loop
-+   executes.
++   Check that a loop counter wider than 16 bits is narrowed to 16 bits
++   only when its initial value is known to fit below 65536, so counters
++   starting at 65536 or more keep their full width in loop comparisons
++   and subsequent uses.
 + */
 +
 +#include <testfwk.h>
@@ -140,7 +166,7 @@ index 000000000..411216b5d
 +        buf[k] = UNCHANGED;
 +}
 +
-+/* A parameter is the first value of the counter. */
++/* Counter starts from a 32-bit function parameter. */
 +static void
 +fromParameter (uint32_t i)
 +{
@@ -148,8 +174,7 @@ index 000000000..411216b5d
 +        buf[i] = 0;
 +}
 +
-+/* A variable is the first value, and an assignment after the loop reads
-+   the counter. */
++/* Counter starts from a global variable and is read after the loop. */
 +static void
 +fromVariable (void)
 +{
@@ -160,8 +185,7 @@ index 000000000..411216b5d
 +    last = i;
 +}
 +
-+/* A constant above 65535 is the first value, and the index of the store
-+   is the counter converted to 16 bits. */
++/* Counter starts at 65536 and indexes buf through a 16-bit cast. */
 +static void
 +fromConstant (void)
 +{
@@ -169,8 +193,7 @@ index 000000000..411216b5d
 +        buf[(uint16_t) i] = i;
 +}
 +
-+/* The first values are converted from an unsigned 8-bit type and from an
-+   unsigned 16-bit type. Each value of these types is below 65536. */
++/* Counters start from uint8_t and uint16_t parameters, both below 65536. */
 +static void
 +fromNarrowType (uint8_t a, uint16_t b)
 +{

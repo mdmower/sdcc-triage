@@ -1,66 +1,85 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 22 Dec 2026 22:08:37 -0800
-Subject: [PATCH] [local #0078] Give the address of an array in an initializer
- the address space of the array
+Subject: [PATCH] [local #0078] Keep pointer kind for unary '&' on arrays in
+ ast2iCode()
 
-With --model-medium, --model-large, or --model-huge and without
---stack-auto, the code for
+On mcs51 with --model-medium, --model-large, or --model-huge and
+without --stack-auto, sdcc silently generates wrong code when a
+declaration initializes a pointer with the address of an array
+compound literal:
 
     int (*p)[2] = &(int[]){17, nextValue ()};
 
-stored the two values in the literal's object in pdata or xdata, and it
-read (*p)[1] from data memory.
+The generated code stores the literal's elements in pdata or xdata,
+where those memory models place automatic objects, but reads "(*p)[0]"
+and "(*p)[1]" through a near pointer from data memory.
 
-decorateType() takes the pointer kind of an address from the operand's
-segment, and it uses a near pointer when the operand does not have one.
-gatherAutoInit() decorates a declaration's initializer before
-prepareInitTemporaries() allocates the objects of the compound literals
-in it, and before processBlockVars() allocates the variables of inline
-functions that it calls. geniCodeAddressOf() computes the pointer kind
-again from the segment. For an array operand, the '&' case of
-ast2iCode() has replaced that type with the AST type since r17331, so
-that the pointer points to the array and not to its first element.
+The wrong pointer kind stems from the timing of AST decoration
+relative to object allocation. In src/SDCCast.c, the '&' case of
+decorateType() derives the result's pointer kind from the operand's
+segment (SPEC_OCLS) and falls back to a near pointer when no segment
+is assigned yet. gatherAutoInit() decorates a declaration's
+initializer before prepareInitTemporaries() allocates objects for
+compound literals in that initializer, and before processBlockVars()
+allocates variables of any inline functions called by the initializer.
+Because those objects have no segment during decoration, the AST type
+receives a near pointer. Later, geniCodeAddressOf() in
+src/SDCCicode.c computes the iCode operand's type after objects have
+been allocated, so the operand gets the right pointer kind. For an
+array operand, however, geniCodeAddressOf() yields a pointer to the
+first element rather than a pointer to the array. Since r17331 (the
+fix for bug #4249), the '&' case of ast2iCode() replaces that iCode
+type with the AST type for array operands to restore the
+pointer-to-array structure, discarding the pointer kind from
+geniCodeAddressOf().
 
-The '&' case now copies the AST type and gives the copy the pointer
-kind of the type from geniCodeAddressOf(). The statement is from the
-patch in comment 13 of bug #4349.
+Within a declaration's initializer, the same fault affects the address
+of an array compound literal used to initialize a void pointer, in a
+cast, as a function argument, in a conditional expression, as an
+element of an array of pointers, in a for statement's declaration, or
+in another compound literal's initializer list. The fault also affects
+taking the address of a row of a two-dimensional array literal (with
+or without pointer arithmetic), as well as taking the address of a
+local array variable or compound literal inside an inline function
+called by the initializer.
 
-The fault also affected the address of a row of a two-dimensional
-literal, the address in a cast, an argument, the conditional operator,
-a for statement's declaration, and another literal's initializer list,
-and the address of an array variable in an inline function that the
-initializer calls.
+In the '&' case of ast2iCode(), copy the AST type for array operands,
+set the copy's DCL_TYPE to the DCL_TYPE of the operand type returned
+by geniCodeAddressOf(), and assign the copy to the result operand
+(following the patch in comment 13 of bug #4349).
 
-The AST type is still a near pointer. With --model-large,
-int __xdata (*p)[2] = &(int[]){17, v}; gets error 47, and sizeof of the
-address in an initializer is 1.
+Because this change adjusts only the iCode type, the AST type remains
+a near pointer. Under --model-large,
+"int __xdata (*p)[2] = &(int[]){17, v};" still triggers error 47, and
+"sizeof (&(int[]){17, v})" still evaluates to 1 in an initializer
+rather than 2 as in a statement.
 
-Adds tests/array-address-initializer.c with these forms.
-tests/bug-4349.c has the form above.
+Add support/regression/tests/array-address-initializer.c to cover
+these initializer forms; support/regression/tests/bug-4349.c already
+tests the initial declaration above.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCicode.c                               |  14 +-
+ src/SDCCicode.c                               |  13 +-
  .../tests/array-address-initializer.c         | 174 ++++++++++++++++++
- 2 files changed, 186 insertions(+), 2 deletions(-)
+ 2 files changed, 185 insertions(+), 2 deletions(-)
  create mode 100644 support/regression/tests/array-address-initializer.c
 
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index e9c403aa2..28099a809 100644
+index a52f9626d..6f7d30e49 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
-@@ -4993,9 +4993,19 @@ ast2iCode (ast * tree, int lvl)
+@@ -4992,9 +4992,18 @@ ast2iCode (ast * tree, int lvl)
            operand *result = geniCodeAddressOf (left);
  
            /* operandFromSymbol has already converted an array to a pointer
 -             to its first element. Unary & instead points to the array. */
-+             to its first element. Unary & instead points to the array, and
-+             the AST type has that structure. The pointer kind is the
-+             operand's, which comes from the object's segment. decorateType()
-+             runs for a declaration's initializer before the compound
-+             literals in it and the variables of inline functions that it
-+             calls are allocated, and it uses a near pointer for them. */
++             to its first element. Unary & instead points to the array, as
++             in the AST type. Keep the pointer kind from geniCodeAddressOf(),
++             because decorateType() can run before the operand has a segment
++             (for example, a variable of an inline function called by a
++             declaration's initializer). */
            if (IS_ARRAY (tree->left->ftype))
 -            setOperandType (result, tree->ftype);
 +            {
@@ -74,16 +93,16 @@ index e9c403aa2..28099a809 100644
  
 diff --git a/support/regression/tests/array-address-initializer.c b/support/regression/tests/array-address-initializer.c
 new file mode 100644
-index 000000000..bb3a32036
+index 000000000..cf1c72acc
 --- /dev/null
 +++ b/support/regression/tests/array-address-initializer.c
 @@ -0,0 +1,174 @@
 +/* array-address-initializer.c
-+   The address of an array in the initializer of a declaration. The array is
-+   the object of a compound literal, a row of such an object, or a variable
-+   of an inline function that the initializer calls. Another function reads
-+   the array through the pointer, so the pointer needs the address space of
-+   the array.
++   Test taking the address of an array inside a declaration's initializer,
++   where the array comes from a compound literal, a row of a
++   two-dimensional compound literal, or an inline function called by the
++   initializer. Passing the resulting pointer to another function verifies
++   that the pointer carries the array's address space.
 + */
 +
 +#include <testfwk.h>
@@ -123,7 +142,7 @@ index 000000000..bb3a32036
 +    ASSERT (check (v));
 +  }
 +
-+  /* A cast of the address */
++  /* Cast the array address to an element pointer. */
 +  calls = 0;
 +  {
 +    unsigned char *p = (unsigned char *) &(unsigned char []) {17, nextValue ()};
@@ -131,7 +150,7 @@ index 000000000..bb3a32036
 +    ASSERT (checkFirst (p));
 +  }
 +
-+  /* The address as an argument */
++  /* Pass the array address as a function argument. */
 +  calls = 0;
 +  {
 +    unsigned char r = check (&(unsigned char []) {17, nextValue ()});
@@ -139,7 +158,7 @@ index 000000000..bb3a32036
 +    ASSERT (r);
 +  }
 +
-+  /* The address as an operand of the conditional operator */
++  /* Choose between array addresses in a conditional expression. */
 +  calls = 0;
 +  {
 +    unsigned char (*p)[2] = calls ? &(unsigned char []) {1, 2} : &(unsigned char []) {17, nextValue ()};
@@ -147,7 +166,7 @@ index 000000000..bb3a32036
 +    ASSERT (check (p));
 +  }
 +
-+  /* An element of an array of pointers */
++  /* Place the array address in an array of pointers. */
 +  calls = 0;
 +  {
 +    unsigned char (*a[1])[2] = {&(unsigned char []) {17, nextValue ()}};
@@ -166,7 +185,7 @@ index 000000000..bb3a32036
 +    ASSERT (check (p));
 +  }
 +
-+  /* Pointer arithmetic on the address of a row */
++  /* Compute the second row's address via pointer arithmetic. */
 +  calls = 0;
 +  {
 +    unsigned char (*p)[2] = &(unsigned char [2][2]) {{1, 2}, {17, nextValue ()}}[0] + 1;
@@ -186,7 +205,7 @@ index 000000000..bb3a32036
 +  ASSERT (n == 1);
 +}
 +
-+/* The address in the initializer list of another literal */
++/* An array literal's address initializes a member of another compound literal. */
 +void
 +testNested (void)
 +{
@@ -227,7 +246,7 @@ index 000000000..bb3a32036
 +  return check (p);
 +}
 +
-+/* The initializer calls an inline function that takes the address */
++/* An initializer calls inline functions that take an array's address. */
 +void
 +testInline (void)
 +{

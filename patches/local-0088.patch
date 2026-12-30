@@ -1,15 +1,28 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 23 Dec 2026 04:15:21 -0800
-Subject: [PATCH] [local #0088] Promote an unsigned bit-field of int width to
- unsigned int in operations with a second bit-field
+Subject: [PATCH] [local #0088] Fix unsigned int-width bit-field promotion in
+ computeType()
 
-For two bit-field operands computeType() gave the result the type int,
-also when one operand was an unsigned bit-field of int width. C promotes
-such a bit-field to unsigned int, so the result is an unsigned int. '%',
-'/', '|', '^', '&', a left shift, and the conditional operator were
-computed as signed int, and so were '+', '-', and '*' of two bit-fields
-of int width. The result was wrong where its signedness has an effect.
+Under C integer promotion rules (C11 6.3.1.1), an unsigned bit-field
+whose width equals that of int promotes to unsigned int, while narrower
+or signed bit-fields promote to int. In src/SDCCsymt.c, computeType()
+starts from a copy of the wider bit-field's type when both operands are
+bit-fields, or from a copy of the left operand's type for a shift. Its
+IS_BITFIELD (reType) branch then converts that copy to int (or char for
+widths up to 4 bits) and unconditionally clears SPEC_USIGN (reType),
+even when an operand is an unsigned bit-field of int width.
+decorateType() assigns the resulting signed int type to the expression,
+and usualBinaryConversions() in src/SDCCicode.c calls computeType()
+again and casts both operands to signed int.
+
+computeType() is shared front-end code used by all ports. The signed
+evaluation produces wrong results wherever signedness matters: directly
+in '%' and '/', and upon widening or comparison for other operators. On
+mcs51 (with default options or --model-large), where int is 16 bits and
+40000 is -25536 as a signed int, combining an unsigned 16-bit bit-field
+with a second bit-field gives wrong values for '%', '/', '|', '^', '&',
+'<<', and '?:'. For example:
 
     volatile struct { unsigned a : 3; unsigned full : 16; } bf = {5, 40000u};
     int r = bf.full % bf.a;             /* -1, and 0 is correct */
@@ -17,16 +30,34 @@ of int width. The result was wrong where its signedness has an effect.
     long l = bf.full | bf.a;            /* -25531, and 40005 is correct */
     long n = bf.full << bf.a;           /* -30720, and 34816 is correct */
 
-Unary minus, unary plus, and the shifts of such a bit-field had the
-type int for _Generic.
+For '+', '-', and '*', the signed evaluation occurs when both operands
+are 16-bit bit-fields. Unary '-', unary '+', and shifts of an unsigned
+int-width bit-field likewise have type int rather than unsigned int in
+_Generic. When the other operand of a binary operation is an ordinary
+integer object such as unsigned char or int (for example,
+"bf.full % u"), computeType() takes another path and already produces
+the right result.
 
-computeType() now gives the result the type unsigned int when an operand
-is an unsigned bit-field of int width. The right operand of a shift does
-not change the type. promotesToUnsignedInt() is the function of that
-name in the patch sdcc-4337-r17588-type-and-narrowing-v13.patch that
-Christopher Bazley attached to bug #4337.
+Add promotesToUnsignedInt() in src/SDCCsymt.c to test for an unsigned
+V_BITFIELD whose SPEC_BLEN equals INTSIZE * 8. In the
+IS_BITFIELD (reType) branch of computeType(), set SPEC_USIGN (reType)
+when etype1 satisfies promotesToUnsignedInt(), or when etype2 does and
+op is not LEFT_OP, RIGHT_OP, or ROT, since a shift or rotation takes its
+result type from its left operand. Other bit-field promotion issues,
+such as unary '~' in _Generic and narrower bit-fields, remain outside
+this change.
 
-Adds regression test bitfield-int-width.c.
+promotesToUnsignedInt() is taken verbatim from
+sdcc-4337-r17588-type-and-narrowing-v13.patch in comment 11 of
+bug #4337. Because that patch also defines promotesToUnsignedInt() and
+uses "SPEC_USIGN (reType) = 0;" as hunk context, applying both patches
+together requires manual adjustment.
+
+Add support/regression/tests/bitfield-int-width.c to check arithmetic,
+bitwise, shift, conditional, comparison, unary, and _Generic expressions
+with unsigned int-width bit-fields against equivalent expressions using
+objects of the promoted types, along with bit-fields that promote to
+int.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
@@ -36,10 +67,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bitfield-int-width.c
 
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index a0944cec5..151a23506 100644
+index 09d864828..2eef5b326 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -3049,6 +3049,16 @@ gatherPtrTypeQual (sym_link *to, sym_link *from)
+@@ -3046,6 +3046,16 @@ gatherPtrTypeQual (sym_link *to, sym_link *from)
    return to;
  }
  
@@ -56,12 +87,12 @@ index a0944cec5..151a23506 100644
  /*------------------------------------------------------------------*/
  /* computeMixedBitIntType - common type for a _BitInt and a standard */
  /* integer operand in cases handled here; NULL for the other cases  */
-@@ -3340,7 +3350,9 @@ computeType (sym_link * type1, sym_link * type2, RESULT_TYPE resultType, int op)
+@@ -3337,7 +3347,9 @@ computeType (sym_link * type1, sym_link * type2, RESULT_TYPE resultType, int op)
            /* this is for the worst case: a multiplication of 4 * 4 bit */
            SPEC_NOUN (reType) = SPEC_BLEN (reType) <= 4 ? V_CHAR : V_INT;
            SPEC_SCLS (reType) = 0;
 -          SPEC_USIGN (reType) = 0;
-+          /* the right operand of a shift does not change the type */
++          /* Shift and rotate result types depend only on the left operand. */
 +          SPEC_USIGN (reType) = promotesToUnsignedInt (etype1) ||
 +                                (op != LEFT_OP && op != RIGHT_OP && op != ROT && promotesToUnsignedInt (etype2));
            return rType;
@@ -69,15 +100,15 @@ index a0944cec5..151a23506 100644
        else if (IS_CHAR (reType))
 diff --git a/support/regression/tests/bitfield-int-width.c b/support/regression/tests/bitfield-int-width.c
 new file mode 100644
-index 000000000..dfa2d2eb2
+index 000000000..4bf4970be
 --- /dev/null
 +++ b/support/regression/tests/bitfield-int-width.c
 @@ -0,0 +1,258 @@
 +/* bitfield-int-width.c
-+   Operations with an unsigned bit-field that has the width of int. C
-+   promotes such a bit-field to unsigned int and a narrower bit-field to
-+   int. Each expression with bit-fields has the value of the same
-+   expression with objects of the promoted types.
++   Test integer promotion of unsigned int-width bit-fields (which promote
++   to unsigned int) alongside narrower and signed bit-fields (which promote
++   to int). Each bit-field expression is checked against the same expression
++   using objects of the promoted types.
 + */
 +
 +#include <testfwk.h>
@@ -86,7 +117,7 @@ index 000000000..dfa2d2eb2
 +
 +#define INT_BITS (sizeof (int) * CHAR_BIT)
 +
-+/* above INT_MAX, and 40000 for an int of 16 bits */
++/* BIG exceeds INT_MAX for every int width (40000 when int is 16 bits). */
 +#define BIG (UINT_MAX - 25535u)
 +
 +volatile struct
@@ -109,10 +140,10 @@ index 000000000..dfa2d2eb2
 +volatile unsigned char c1 = 1;
 +volatile unsigned char c0 = 0;
 +
-+/* The conversion to long shows the signedness of an int result. */
++/* Widening to long exposes signedness mismatches on 16-bit int targets. */
 +#define SAME(e, r) ASSERT ((long) (e) == (long) (r))
 +
-+/* An unsigned bit-field of int width and a narrower unsigned bit-field */
++/* Test an unsigned int-width bit-field with a narrower unsigned bit-field. */
 +void
 +testNarrowUnsigned (void)
 +{
@@ -145,7 +176,7 @@ index 000000000..dfa2d2eb2
 +  ASSERT (bf.a < bf.full);
 +}
 +
-+/* The remainder is 1, and it is 0 for the operands as int of 16 bits. */
++/* Test bf.full % bf.b in conditions (1 unsigned vs. 0 in signed 16-bit int). */
 +void
 +testCondition (void)
 +{
@@ -167,7 +198,7 @@ index 000000000..dfa2d2eb2
 +  ASSERT (u == BIG / 3);
 +}
 +
-+/* An unsigned bit-field of int width and a narrower signed bit-field */
++/* Test an unsigned int-width bit-field with a narrower signed bit-field. */
 +void
 +testNarrowSigned (void)
 +{
@@ -198,7 +229,7 @@ index 000000000..dfa2d2eb2
 +  ASSERT (!(bf.s < bf.full));
 +}
 +
-+/* Two bit-fields of int width */
++/* Test two int-width bit-fields, both unsigned and mixed signedness. */
 +void
 +testIntWidth (void)
 +{
@@ -240,7 +271,7 @@ index 000000000..dfa2d2eb2
 +  ASSERT (bf.sfull > bf.full);
 +}
 +
-+/* One operand */
++/* Test standalone bit-fields and unary '-', '~', and '+' operators. */
 +void
 +testUnary (void)
 +{
@@ -256,7 +287,7 @@ index 000000000..dfa2d2eb2
 +  SAME (~bf.a, ~ia);
 +}
 +
-+/* Bit-fields that are promoted to int */
++/* Test operations where all bit-field operands promote to signed int. */
 +void
 +testInt (void)
 +{
@@ -294,7 +325,7 @@ index 000000000..dfa2d2eb2
 +  ASSERT (bf.sfull > bf.s);
 +}
 +
-+/* The types of the results */
++/* Verify promoted expression types with _Generic under C11 and later. */
 +void
 +testTypes (void)
 +{

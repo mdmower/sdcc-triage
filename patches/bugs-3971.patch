@@ -1,33 +1,52 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 10 Nov 2026 02:44:03 -0800
-Subject: [PATCH] [bugs #3971] Fix crash on a string literal plus an offset in
- a static initializer
+Subject: [PATCH] [bugs #3971] Fix SIGSEGV in constExprValue() on string
+ literal + offset
 
-constExprValue() recognized a string literal by the type of the node
-alone. The sum "AAA" + 3 has a copy of the literal's array type, so the
-'+' node was taken for the literal and its operator was read as a
-pointer to a value, which crashed the compiler. The crash occurred on
-all ports. On mcs51 it occurred for const objects in every model and for
-initialized objects in xdata.
+Initializing a const char * in a static object with a string literal
+plus an integer constant, such as "AAA" + 3 or 1 + "GHI", crashes the
+compiler with SIGSEGV. On mcs51, the crash occurs for const objects in
+every memory model and for non-const initialized objects in xdata (as
+with --model-large).
 
-Only symbol value nodes count as string literals now, and the sum is
-handled by the pointer-plus-constant case of initPointer(). The value
-made there keeps the literal's symbol, and printIvalCharPtr() enters the
-literal in ccpStr under its own name rather than as "(__str_0 + 3)", so
-that emitStaticSeg() emits the string when a const object refers to it
-with an offset.
+In src/SDCCast.c, constExprValue() checks for a string literal (an
+S_CODE array with a character value) by inspecting only the AST node's
+type. Because the '+' node of "AAA" + 3 has the literal's array type,
+that check matches the '+' node. constExprValue() then treats the '+'
+node as a symbol value node and reads the node's opval field, which
+holds the operator, as a pointer to a value, causing a SIGSEGV.
+
+Require IS_AST_SYM_VALUE (cexpr) in constExprValue() so only symbol
+value nodes match as string literals. Without a match, constExprValue()
+returns NULL and initPointer() in src/SDCCglue.c falls through to the
+pointer-plus-constant case, which calls valForCastAggr().
+
+For const objects, that change alone leads to undefined __str_N symbols
+at link time. While printing a const object's initializer,
+printIvalCharPtr() adds the string literal's symbol to the segment's
+symbol list. Symbols added after the emitStaticSeg() loop has started
+are emitted only if their bare name is in ccpStr, whereas
+valForCastAggr() gives the value a name such as "(__str_0 + 3)". In
+initPointer(), store the literal's symbol in val->sym when the left
+operand's symbol has isstrlit set, and update printIvalCharPtr() to
+record val->sym->name instead of val->name in ccpStr when val->sym is a
+string literal.
+
+Add regression tests in support/regression/tests/bug-3971.c for string
+literals with offsets in non-const and const structs as well as plain
+and const pointers.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCast.c                       |  2 +-
  src/SDCCglue.c                      | 18 +++++++---
- support/regression/tests/bug-3971.c | 54 +++++++++++++++++++++++++++++
- 3 files changed, 69 insertions(+), 5 deletions(-)
+ support/regression/tests/bug-3971.c | 52 +++++++++++++++++++++++++++++
+ 3 files changed, 67 insertions(+), 5 deletions(-)
  create mode 100644 support/regression/tests/bug-3971.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 43c3c082b..72e15306e 100644
+index 092d26355..4534a39a3 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
 @@ -2489,7 +2489,7 @@ constExprValue (ast * cexpr, int check)
@@ -40,7 +59,7 @@ index 43c3c082b..72e15306e 100644
            value *val = valFromType (cexpr->ftype);
            SPEC_SCLS (val->etype) = S_LITERAL;
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index 588866b97..eae4420ed 100644
+index 588866b97..1d33811b1 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
 @@ -574,7 +574,11 @@ initPointer (initList *ilist, sym_link *toType, int showError)
@@ -49,7 +68,7 @@ index 588866b97..eae4420ed 100644
      {
 -      return valForCastAggr (expr->left, expr->left->ftype, expr->right, expr->opval.op);
 +      val = valForCastAggr (expr->left, expr->left->ftype, expr->right, expr->opval.op);
-+      /* an offset into a string literal: remember the literal, it has to be emitted too */
++      /* Keep the string literal symbol so its name can be recorded in ccpStr. */
 +      if (val && AST_SYMBOL (expr->left)->isstrlit)
 +        val->sym = AST_SYMBOL (expr->left);
 +      return val;
@@ -65,7 +84,7 @@ index 588866b97..eae4420ed 100644
      {
 -      strcpy (p, val->name);
 -      addSet (&ccpStr, p);
-+      /* a string literal goes by its own name; val->name can be an offset into it */
++      /* Record the bare symbol name, since val->name may include an offset. */
 +      const char *name = (val->sym && val->sym->isstrlit) ? val->sym->name : val->name;
 +
 +      if (!!(p = (char *) malloc (strlen (name) + 1)))
@@ -78,15 +97,13 @@ index 588866b97..eae4420ed 100644
    /* PENDING: this is _very_ mcs51 specific, including a magic
 diff --git a/support/regression/tests/bug-3971.c b/support/regression/tests/bug-3971.c
 new file mode 100644
-index 000000000..9f0154dee
+index 000000000..6d936be82
 --- /dev/null
 +++ b/support/regression/tests/bug-3971.c
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,52 @@
 +/* bug-3971.c
-+   A string literal plus an offset in a static initializer ("AAA" + 3)
-+   crashed the compiler: the sum has the type of the string literal, so
-+   constExprValue() took the '+' node for the literal itself and read a
-+   symbol out of it.
++   Verify static pointer initializers that add an integer constant to a
++   string literal, in non-const and const structs and standalone pointers.
 + */
 +
 +#include <testfwk.h>

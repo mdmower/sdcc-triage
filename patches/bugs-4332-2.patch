@@ -1,36 +1,44 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 22 Dec 2026 02:41:06 -0800
-Subject: [PATCH] [bugs #4332] Test quotients and remainders of constants with
- long long, _BitInt, long, int, and char types
+Subject: [PATCH] [bugs #4332] Add tests for division and remainder in
+ operandOperation()
 
-Each function of tests/bug-4332-2.c divides a local variable that has
-a constant value, or takes its remainder. tests/bug-4332.c has such
-functions for long long operands and the divisor 2^62. This test has
-long long operands with divisors that are not powers of two, a
-_BitInt(48) remainder, an unsigned long remainder above LONG_MAX, the
-remainder of LONG_MIN and -1, and long, unsigned int, and char
-operands.
+r17600 fixed '/' and '%' constant folding in operandOperation() in
+src/SDCCicode.c. For '/' and '%', support/regression/tests/bug-4332.c
+only exercises that path with long long operands and the divisor 2^62.
+
+Add support/regression/tests/bug-4332-2.c to cover more '/' and '%'
+cases where the optimizer replaces local variables with their constant
+values so that operandOperation() computes the result at compile time.
+Alongside the ticket's reproducer, the test covers:
+
+- signed long long division and remainder with non-power-of-two divisors
+  (1000000007 and -1000000007), and dividing -7 by 2;
+- _BitInt(48) remainder (compiled only by SDCC when
+  __SDCC_BITINT_MAXWIDTH is at least 48);
+- unsigned long remainder above 32-bit LONG_MAX;
+- remainder of 32-bit LONG_MIN and -1 (compiled only by SDCC, since the
+  operation is undefined in C and can trap on the host);
+- long, unsigned int, and signed and unsigned char operands.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- support/regression/tests/bug-4332-2.c | 162 ++++++++++++++++++++++++++
- 1 file changed, 162 insertions(+)
+ support/regression/tests/bug-4332-2.c | 161 ++++++++++++++++++++++++++
+ 1 file changed, 161 insertions(+)
  create mode 100644 support/regression/tests/bug-4332-2.c
 
 diff --git a/support/regression/tests/bug-4332-2.c b/support/regression/tests/bug-4332-2.c
 new file mode 100644
-index 000000000..3000058e4
+index 000000000..32e347197
 --- /dev/null
 +++ b/support/regression/tests/bug-4332-2.c
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,161 @@
 +/* bug-4332-2.c
-+   The optimizer computed the quotient and the remainder of two constants
-+   wrongly. It computes them for a local variable that has a constant value.
-+   The remainder of signed values was computed in 32 bits, the quotient of
-+   signed long long values was unsigned, and an unsigned long remainder
-+   above LONG_MAX became a float constant. The remainder of LONG_MIN and -1
-+   stopped the compiler.
++   Test compile-time folding of division and remainder on local variables
++   that hold constant values. The cases cover signed long long,
++   _BitInt(48), unsigned long remainders above 32-bit LONG_MAX, 32-bit
++   LONG_MIN % -1, and long, unsigned int, and char operands.
 + */
 +
 +#include <testfwk.h>
@@ -38,7 +46,7 @@ index 000000000..3000058e4
 +#if !defined(__SDCC_pic14) && !defined(__SDCC_pic16) && !defined(__SDCC_pdk13) && !defined(__SDCC_pdk14) && !defined(__SDCC_pdk15) // Lack of memory
 +#define TEST_LONGLONG
 +
-+/* The bug report's function. */
++/* Local y holds a constant in one of two long long remainders by 2^62. */
 +static long long
 +difference (long long a, long long b)
 +{
@@ -132,7 +140,8 @@ index 000000000..3000058e4
 +}
 +
 +#ifdef __SDCC
-+/* The host's remainder of these two values can trap. */
++/* Compiled only with SDCC because LONG_MIN % -1 is undefined in C and can
++   trap at run time on the host. */
 +static long
 +remainderMinimum (void)
 +{

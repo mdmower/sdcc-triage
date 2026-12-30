@@ -1,13 +1,16 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 22 Dec 2026 03:41:11 -0800
-Subject: [PATCH] [local #0080] Initialize the compound literals in
- initializers of an inline function that another function inlines
+Subject: [PATCH] [local #0080] Handle initializer compound literals in
+ fixupInline()
 
-Since r17567 the code that stores the values of a compound literal is at
-the place of the literal. A function that inlined an inline function did
-not get this code for a literal in a declaration's initializer, or in
-another compound literal's initializer list, as in
+Since r17567 (the fix for bug #4349), lowerCompoundLiteral() in
+src/SDCCast.c emits the initialization code for a compound literal at
+the point where the literal appears in an expression. When a function
+inlines an inline function that has a compound literal inside a
+declaration's initializer or another compound literal's initializer
+list, the inlined copy omits the stores that initialize the literal's
+object, producing wrong code without a diagnostic. For example, in:
 
     static inline int sumPair (int a)
     {
@@ -15,48 +18,66 @@ another compound literal's initializer list, as in
       return p->x + p->y;
     }
 
-The function read the literal's object and did not store a and a + 1 in
-it. The external definition that a later declaration requires had the
-same fault.
+sumPair() itself stores a and a + 1 into the literal's object, while a
+caller that inlines sumPair() reads from the inlined copy's object
+without writing either value. An external definition emitted for a later
+extern declaration under the commit for bug #1900 is also compiled from
+a saved copy of the function body through fixupInline() and fails in the
+same way.
 
-lowerCompoundLiteral() makes the code from the initializer of the symbol
-that it finds in the symbol table. The parser adds each literal's symbol
-there. For a copy of a function body, fixupInline() added the
-declarations of each block. A literal in an initializer is not among
-them, because gatherImplicitVariables() adds it to its block when the
-code for the initializer is made, which is after createFunction() saves
-the body. lowerCompoundLiteral() therefore found nothing for the copy.
+To build the initialization code, lowerCompoundLiteral() looks up the
+compound literal's symbol in SymbolTab with findSymWithLevel() and
+returns without generating code if the lookup fails. The parser inserts
+each compound literal's symbol into SymbolTab with iscomplit set, and
+gatherImplicitVariables() later attaches the symbol to the enclosing
+block's declaration list and clears iscomplit. For a compound literal
+inside an initializer, gatherImplicitVariables() runs during
+prepareInitTemporaries() while SDCC builds the initializer code, after
+createFunction() saves the inline function's body. When fixupInline()
+later walks a copy of that body, it re-adds each block's declared
+symbols to SymbolTab and updates expressions in their initializers with
+fixupInlineInDeclarators(). Because a compound literal inside an
+initializer is not yet on any block's declaration list in the saved
+body, fixupInline() neither adds the copied symbol to SymbolTab nor
+rewrites the expressions in the symbol's ival initializer for the copy's
+parameters and local objects. When lowerCompoundLiteral() then runs on
+the copy, findSymWithLevel() returns NULL and lowerCompoundLiteral()
+emits no initialization code.
 
-fixupInline() now adds the symbol of such a literal to the symbol table
-and processes the expressions in the literal's initializer.
+In fixupInline() in src/SDCCast.c, when visiting a reference to a symbol
+with iscomplit still set, add that symbol to SymbolTab with the copy's
+level and block number, and run fixupInlineInDeclarators() on the
+symbol's ival initializer if non-NULL.
 
-Adds tests/compound-literal-inline.c with literals for a struct, a
-scalar, and arrays in declarations, with a declaration in an inner block
-and in a for statement, with a literal in the initializer list of a
-struct and of another literal, with two copies of a function, with an
-inline function in an inline function, with a literal in a loop, and
-with the external definition.
+Add support/regression/tests/compound-literal-inline.c covering compound
+literals in declaration initializers (struct, scalar, array, const array
+with constant values, inner block, and for-statement declaration),
+nested compound literals in struct and compound-literal initializer
+lists, multiple copies of an inlined function, nested inline functions,
+a literal initialized in a loop, a literal passed as an argument to an
+inlined call, and the external definition emitted after a later extern
+declaration (requiring the commit for bug #1900).
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCast.c                                 |  11 +
- .../tests/compound-literal-inline.c           | 241 ++++++++++++++++++
- 2 files changed, 252 insertions(+)
+ .../tests/compound-literal-inline.c           | 240 ++++++++++++++++++
+ 2 files changed, 251 insertions(+)
  create mode 100644 support/regression/tests/compound-literal-inline.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 02f16a2eb..ee6bf986f 100644
+index 088371fe5..d6efe69a3 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -8652,6 +8652,17 @@ fixupInline (ast *tree, long level, const set *actualArgs)
+@@ -8644,6 +8644,17 @@ fixupInline (ast *tree, long level, const set *actualArgs)
        /* If the symbol is a label, we need to renumber it */
        if (sym->islbl)
          fixupInlineLabel (sym);
 +
-+      /* A compound literal in an initializer is not among a block's declarations until
-+         gatherImplicitVariables() adds it there, and the loop over the declarations above
-+         does not process it. lowerCompoundLiteral() searches the symbol table for its symbol,
-+         where the parser added the original. */
++      /* Compound literals inside initializers are only attached to a block's
++         declaration list (clearing iscomplit) by gatherImplicitVariables(), after
++         the inline body is saved. Because the declaration loop above misses them,
++         register the symbol for lowerCompoundLiteral() and fix up its initializer. */
 +      if (sym->iscomplit)
 +        {
 +          addSym (SymbolTab, sym, sym->name, sym->level, sym->block, false);
@@ -68,15 +89,14 @@ index 02f16a2eb..ee6bf986f 100644
    /* Update IFX target labels */
 diff --git a/support/regression/tests/compound-literal-inline.c b/support/regression/tests/compound-literal-inline.c
 new file mode 100644
-index 000000000..ff46225db
+index 000000000..b0fa39362
 --- /dev/null
 +++ b/support/regression/tests/compound-literal-inline.c
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,240 @@
 +/* compound-literal-inline.c
-+   Compound literals in inline functions, in the initializer of a declaration
-+   and in the initializer list of another literal. Each function that inlines
-+   such a function stores the values of the literal, and so does the external
-+   definition that a later declaration requires.
++   Compound literals inside declaration initializers and nested initializer
++   lists of inline functions must be initialized in every inlined copy as well
++   as in an external definition triggered by a later extern declaration.
 + */
 +
 +#include <testfwk.h>
@@ -135,7 +155,7 @@ index 000000000..ff46225db
 +  return array (a);
 +}
 +
-+/* A literal with constant values */
++/* Compound literal is a const array with constant elements. */
 +static inline unsigned char
 +constants (unsigned char i)
 +{
@@ -150,7 +170,7 @@ index 000000000..ff46225db
 +  return constants (i);
 +}
 +
-+/* A declaration in an inner block */
++/* Compound literal initializes a declaration inside an if block. */
 +static inline int
 +innerBlock (int a)
 +{
@@ -171,7 +191,7 @@ index 000000000..ff46225db
 +  return innerBlock (a);
 +}
 +
-+/* A declaration in a for statement */
++/* Compound literal initializes a declaration in a for-loop header. */
 +static inline int
 +forDeclaration (int a)
 +{
@@ -237,14 +257,14 @@ index 000000000..ff46225db
 +  ASSERT (nestedStatement1 (2) == 13);
 +}
 +
-+/* Two copies of one inline function in a function */
++/* One expression inlines two copies of the same function. */
 +static int
 +twoCopies (int a, int b)
 +{
 +  return sumPair (a) - sumPair (b);
 +}
 +
-+/* An inline function that another inline function inlines */
++/* Inline function calls two other inline functions. */
 +static inline int
 +wrapper (int a)
 +{
@@ -257,7 +277,7 @@ index 000000000..ff46225db
 +  return wrapper (a);
 +}
 +
-+/* The literal gets its values in each iteration */
++/* Loop body reinitializes the compound literal on each iteration. */
 +static inline int
 +loop (int a)
 +{
@@ -279,7 +299,7 @@ index 000000000..ff46225db
 +  return loop (a);
 +}
 +
-+/* A literal in the argument of a call that is inlined */
++/* Caller passes a compound literal as the argument to an inlined call. */
 +static int
 +argument (int a)
 +{
@@ -295,7 +315,7 @@ index 000000000..ff46225db
 +  ASSERT (argument (1) == 7);
 +}
 +
-+/* The external definition that a later declaration requires */
++/* Later extern declaration requires an external definition. */
 +inline int
 +late (int a)
 +{

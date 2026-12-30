@@ -1,45 +1,54 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 18 Nov 2026 05:05:37 -0800
-Subject: [PATCH] [local #0018] mcs51: read the top byte of a volatile source
- once when a cast extends the sign
+Subject: [PATCH] [local #0018] mcs51: read volatile operands once in
+ sign-extending casts
 
-genCast() copies the bytes of the right operand to the result. For a
-signed right operand that is narrower than the result, it then loaded
-the most significant byte of the right operand into the accumulator to
-extend the sign. For a volatile object, that load was a second read of
-the byte, and the source reads the object once:
+In src/mcs51/gen.c, genCast() handles a widening CAST by copying every
+byte of the right operand to the result via opGet() and opPut(). When
+the source is signed, genCast() then reloads the source's most
+significant byte into the accumulator to sign-extend the upper result
+bytes with "rlc a" and "subb a,acc". For a volatile object in memory,
+that second load reads the byte twice even though the C source reads
+the object once (shown here for the small model):
 
     volatile signed char v8;
     int i;
 
     i = v8;     /* mov _i,_v8   mov a,_v8   rlc a   subb a,acc   ... */
 
-When an interrupt routine or the hardware changes the object between the
-two reads, the copied bytes and the sign bytes of the result are from
-different values. A change from -1 to 0 gives 255. The object was read
-twice in __data, __idata, __pdata, __xdata, and __code, with every
-memory model, and also when the result of the conversion is an operand
-of an operation, as in i += v8.
+If an interrupt handler or hardware updates the volatile object between
+the two reads, the copied bytes and the sign extension come from
+different values; changing v8 from -1 to 0 yields 255. The double read
+occurs both in assignments and when the widened value is an operand of
+another operation such as "i += v8". The fault affects volatile signed
+objects in __data, __idata, __pdata, __xdata, and __code under the
+small, medium, and large models (and with --stack-auto for the small and
+large models), as well as in __data, __idata, __pdata, and __xdata under
+the huge model.
 
-For a volatile right operand, genCast() now loads the most significant
-byte into the accumulator, stores the accumulator to the result, and
-extends the sign from the accumulator. The code for right operands that
-are not volatile does not change.
+When the right operand is signed and its asmop has aop_is_volatile set
+(and is not AOP_CRY), load its most significant byte into the
+accumulator during the copy loop, store A to the result, and skip the
+reload before sign extension so "rlc a" operates on the byte already in
+A. Leave code generation for non-volatile operands unchanged.
 
-Adds tests/cast-volatile.c.in. For mcs51, an interrupt routine changes
-the object after one instruction of the conversion, and the test repeats
-the conversion with the change after each of the first 16 instructions.
+Add support/regression/tests/cast-volatile.c.in covering __data,
+__idata, __pdata, and __xdata. Alongside value checks on all ports, the
+mcs51 test uses a continuously pending timer 2 interrupt to modify the
+volatile source after each of the first 16 instructions of a conversion,
+ensuring the conversion sees either the old or the new value rather than
+a mix of both.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/mcs51/gen.c                             |  19 ++-
- support/regression/tests/cast-volatile.c.in | 148 ++++++++++++++++++++
- 2 files changed, 165 insertions(+), 2 deletions(-)
+ src/mcs51/gen.c                             |  18 ++-
+ support/regression/tests/cast-volatile.c.in | 146 ++++++++++++++++++++
+ 2 files changed, 162 insertions(+), 2 deletions(-)
  create mode 100644 support/regression/tests/cast-volatile.c.in
 
 diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
-index f0d7a3b28..c181eeb28 100644
+index 5230de7ea..638b3b0a0 100644
 --- a/src/mcs51/gen.c
 +++ b/src/mcs51/gen.c
 @@ -13062,6 +13062,7 @@ genCast (iCode * ic)
@@ -50,13 +59,12 @@ index f0d7a3b28..c181eeb28 100644
  
    D (emitcode (";", "genCast"));
  
-@@ -13229,12 +13230,25 @@ genCast (iCode * ic)
+@@ -13229,12 +13230,24 @@ genCast (iCode * ic)
  
    /* so we now know that the size of destination is greater
       than the size of the source */
-+  /* The bytes of a volatile source are read once. Its most significant
-+     byte is copied through the accumulator, and the sign is extended
-+     from the accumulator. */
++  /* Copy a volatile signed source's most significant byte through A so
++     the sign extension below can reuse A without reading the byte again. */
 +  msb_in_acc = AOP (right)->aop_is_volatile && IS_SPEC (rtype) && !SPEC_USIGN (rtype) && AOP_TYPE (right) != AOP_CRY;
 +
    /* we move to result for the size of source */
@@ -77,7 +85,7 @@ index f0d7a3b28..c181eeb28 100644
        offset++;
      }
  
-@@ -13261,7 +13275,8 @@ genCast (iCode * ic)
+@@ -13261,7 +13274,8 @@ genCast (iCode * ic)
        bool masktopbyte = IS_BITINT (ctype) && (SPEC_BITINTWIDTH (ctype) % 8) && SPEC_USIGN (ctype);
  
        /* we need to extend the sign :{ */
@@ -89,13 +97,13 @@ index f0d7a3b28..c181eeb28 100644
        while (size--)
 diff --git a/support/regression/tests/cast-volatile.c.in b/support/regression/tests/cast-volatile.c.in
 new file mode 100644
-index 000000000..52c23bd37
+index 000000000..b30220519
 --- /dev/null
 +++ b/support/regression/tests/cast-volatile.c.in
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,146 @@
 +/** cast-volatile.c
-+    Conversions of volatile signed objects to wider types read each byte
-+    of the object once.
++    Check that widening casts of volatile signed objects do not read
++    the most significant byte more than once.
 +
 +    mem: __data, __idata, __pdata, __xdata
 + */
@@ -145,12 +153,11 @@ index 000000000..52c23bd37
 +}
 +
 +#ifdef __SDCC_mcs51
-+/* The program requests the interrupt of timer 2 and leaves the request
-+   set, so the service routine runs after each instruction of the program
-+   while the interrupt is enabled. After the program writes n to delay,
-+   the n-th run of the routine changes the sign of v8 and of v16. The two
-+   values of v16 have the same lower byte, because the program reads the
-+   two bytes with two instructions. */
++/* Leaving TF2 set forces T2_isr() to run after every single main-line
++   instruction while interrupts are enabled. Setting delay to n updates
++   v8 and v16 on the n-th interrupt. Both values of v16 share the low
++   byte 0x55 so an interrupt between the two legitimate byte reads of
++   v16 still yields a valid value. */
 +volatile uint8_t delay;
 +
 +void
@@ -163,8 +170,8 @@ index 000000000..52c23bd37
 +    }
 +}
 +
-+/* Executes statement, and the objects change after the n-th instruction
-+   that follows the write to delay. */
++/* Run statement while T2_isr() updates v8 and v16 after the n-th
++   instruction following the write to delay. */
 +#define CHANGE_AFTER(n, statement) \
 +  do \
 +    { \
@@ -178,19 +185,18 @@ index 000000000..52c23bd37
 +    } \
 +  while (0)
 +
-+/* Each conversion reads the object in fewer instructions. */
++/* Every tested conversion completes its read in under 16 instructions. */
 +#define INSTRUCTIONS 16
 +
-+/* bits of seen */
-+#define BEFORE 1 /* the conversion read the object before the change */
-+#define AFTER 2  /* the conversion read the object after the change */
++/* Record in seen whether a loop observed both the old and new values. */
++#define BEFORE 1 /* saw value before interrupt update */
++#define AFTER 2  /* saw value after interrupt update */
 +#endif
 +
-+/* Conversions that read the upper byte of the object once for the value
-+   and once more for the sign give 255 or 65365 when the object changes
-+   between the two reads. In each loop, the object changes before the
-+   read for n = 1 and after the read for n = INSTRUCTIONS, which seen
-+   records. */
++/* Verify that widening casts never mix the old value with the new sign
++   (yielding 255 for v8 or 65365 for v16). Checking seen confirms each
++   sweep brackets the read, with the update before the read at n = 1 and
++   after the read at n = INSTRUCTIONS. */
 +void
 +testReadOnce (void)
 +{

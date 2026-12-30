@@ -1,19 +1,22 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 2 Dec 2026 16:38:17 -0800
-Subject: [PATCH] [local #0017] Set FUNC_HASSTACKPARM for functions declared
- with (...)
+Subject: [PATCH] [local #0017] Mark all variadic functions as having stack
+ parameters
 
-For functions that have '...' and do not have a named parameter (C23),
-sdcc emitted wrong code for mcs51, in the functions and where they are
-called. For ds390, the functions read their arguments at a wrong
-address.
+C23 allows variadic functions declared with (...) and no named
+parameters, whose arguments are all passed on the stack. In
+src/SDCCsymt.c, processFunc() sets FUNC_HASSTACKPARM only inside its
+loop over named parameters, so these functions never receive the flag.
+On mcs51, missing FUNC_HASSTACKPARM leads to miscompiled code both at
+call sites and inside the called functions; on ds390, the called
+functions read arguments from the wrong address.
 
     unsigned char zero (...) { return 0; }
 
     unsigned char test (void)
     {
-      if (zero (1, 2))          /* the jump tested a wrong value in A */
+      if (zero (1, 2))  /* jump tests new sp in A, not result */
         return 1;
       return 2;
     }
@@ -24,52 +27,62 @@ address.
       int x;
 
       va_start (ap);
-      x = va_arg (ap, int);     /* read at an offset from bp, and the
-                                   function did not set bp */
+      x = va_arg (ap, int);  /* reads via bp without setting bp */
       va_end (ap);
       return x;
     }
 
-processFunc() set FUNC_HASSTACKPARM in its loop over the named
-parameters, so these functions did not have the flag, and all their
-arguments are on the stack. In the mcs51 port, packRegsForAccUse()
-keeps results of calls out of A for functions that have the flag,
-because genCall() uses A to remove more than 3 bytes of arguments from
-the stack. genFunction() sets bp for functions that have the flag or
-have locals on the stack, and the code reads __va_start at an offset
-from bp. genEndFunction() removes pushes and pops of registers that a
-callee-saves function does not use when the function does not have the
-flag, and the removal changes the offsets of the arguments. The ds390
-port tests the flag in the same functions.
+In the mcs51 port, three places depend on FUNC_HASSTACKPARM:
 
-processFunc() now sets the flag for all functions that have variable
-arguments. For both ports, functions that have a named parameter
-before '...' had the flag before, because all their arguments are on
-the stack.
+- Call sites: genCall() in src/mcs51/gen.c cleans up more than 3 bytes
+  of stack arguments through A, destroying A. packRegsForAccUse() in
+  src/mcs51/ralloc.c keeps a call result out of A only for reentrant
+  functions with FUNC_HASSTACKPARM, so without the flag a result left in
+  A is overwritten before the caller tests or uses the result.
+- Prologues: genFunction() emits frame-pointer setup (bp) only when a
+  function has locals on the stack or has FUNC_HASSTACKPARM. Because
+  __va_start is addressed at an offset from bp, a (...) function whose
+  locals stay in registers skips setting bp and reads arguments through
+  whatever bp holds.
+- Callee-saves epilogues: for callee-saves functions, genEndFunction()
+  removes pushes and pops of unused registers unless FUNC_HASSTACKPARM
+  is set, since removing them would shift stack parameter offsets.
+  Without the flag, genEndFunction() strips those saves even when
+  variable arguments are on the stack.
 
-Adds tests/vaargs-no-named-parameter.c, which runs for mcs51, ds390,
-and stm8 and on the host. The z80 port reads the arguments of some of
-these functions at a wrong address, so the assertions are not compiled
-for other ports.
+The ds390 port checks FUNC_HASSTACKPARM in the same functions
+(src/ds390/gen.c and src/ds390/ralloc.c).
+
+Set FUNC_HASSTACKPARM in processFunc() whenever IFFUNC_HASVARARGS is
+true, directly after setting FUNC_ISREENT. On mcs51 and ds390, variadic
+functions with a named parameter before '...' already receive
+FUNC_HASSTACKPARM in the parameter loop because all of their parameters
+go on the stack, so code generation for those functions does not change.
+
+Add support/regression/tests/vaargs-no-named-parameter.c to test both
+call-site result handling (with more than 3 bytes of arguments as well
+as smaller calls) and argument reading inside (...) functions. Restrict
+the assertions to mcs51, ds390, stm8, and the host, because z80 has a
+separate bug that reads arguments of some (...) functions from the wrong
+address.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCsymt.c                                |   6 +
- .../tests/vaargs-no-named-parameter.c         | 271 ++++++++++++++++++
- 2 files changed, 277 insertions(+)
+ src/SDCCsymt.c                                |   5 +
+ .../tests/vaargs-no-named-parameter.c         | 270 ++++++++++++++++++
+ 2 files changed, 275 insertions(+)
  create mode 100644 support/regression/tests/vaargs-no-named-parameter.c
 
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index 863fd1627..e7112073f 100644
+index 5f9b37372..00546aa59 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -4583,6 +4583,12 @@ processFunc (symbol *func, sym_link *funcType)
+@@ -4580,6 +4580,11 @@ processFunc (symbol *func, sym_link *funcType)
    if (IFFUNC_HASVARARGS (funcType) || (options.stackAuto && !funcCdef))
      FUNC_ISREENT (funcType) = 1;
  
-+  /* variable arguments are on the stack. The loop below sets */
-+  /* this flag for named parameters, and a function with '...' */
-+  /* does not need to have one (C23) */
++  /* Variable arguments go on the stack; the loop below only sets
++     FUNC_HASSTACKPARM for named parameters, which C23 allows omitting. */
 +  if (IFFUNC_HASVARARGS (funcType))
 +    FUNC_HASSTACKPARM (funcType) = 1;
 +
@@ -78,23 +91,22 @@ index 863fd1627..e7112073f 100644
    FUNC_CALLEESAVES (funcType) = inCalleeSaveList (funcName);
 diff --git a/support/regression/tests/vaargs-no-named-parameter.c b/support/regression/tests/vaargs-no-named-parameter.c
 new file mode 100644
-index 000000000..03e16a894
+index 000000000..89800c3a8
 --- /dev/null
 +++ b/support/regression/tests/vaargs-no-named-parameter.c
-@@ -0,0 +1,271 @@
+@@ -0,0 +1,270 @@
 +/** vaargs-no-named-parameter.c
-+    Functions that have '...' and do not have a named parameter (C23).
-+    Calls that pass more than 3 bytes of arguments have their results
-+    tested or used where the call is, and the functions read their
-+    arguments.
++    Tests C23 variadic functions declared with (...) and no named
++    parameters, covering call-site return value handling with more than
++    3 bytes of arguments as well as reading arguments via va_arg.
 + */
 +
 +#include <testfwk.h>
 +
 +#include <stdarg.h>
 +
-+/* The test runs for mcs51, ds390, and stm8 and on the host. The z80 port
-+   reads the arguments of some of these functions at a wrong address. */
++/* Limit assertions to mcs51, ds390, stm8, and the host; z80 reads
++   arguments of some (...) functions from the wrong address. */
 +#if defined (__SDCC_mcs51) || defined (__SDCC_ds390) \
 +    || defined (__SDCC_stm8) || defined (PORT_HOST)
 +#define TEST_VAARGS
@@ -105,8 +117,8 @@ index 000000000..03e16a894
 +#pragma std_c23
 +#endif
 +
-+/* C23 ignores the second argument of va_start. A host compiler that
-+   compiles for an earlier standard requires it. */
++/* Pass a dummy second argument for host compilers that default to an
++   earlier C standard; C23 ignores any argument after ap. */
 +#define VA_START(ap) va_start (ap, 0)
 +
 +static unsigned char g;
@@ -136,7 +148,7 @@ index 000000000..03e16a894
 +  return 0x100;
 +}
 +
-+/* All locals are in registers. */
++/* Reads the first argument with no locals on the stack. */
 +static int
 +first (...)
 +{
@@ -149,7 +161,7 @@ index 000000000..03e16a894
 +  return x;
 +}
 +
-+/* The array is on the stack. */
++/* Reads the first argument with an array allocated on the stack. */
 +static int
 +firstFrame (...)
 +{
@@ -162,8 +174,8 @@ index 000000000..03e16a894
 +  return pad[1];
 +}
 +
-+/* A callee-saves function for mcs51. The port rejects such functions
-+   in the huge model. */
++/* Test a callee-saves (...) function on mcs51 outside the huge model,
++   where callee-saves functions are rejected. */
 +#if defined (__SDCC_mcs51) && !defined (__SDCC_MODEL_HUGE)
 +#pragma callee_saves addCalleeSaves
 +#endif
@@ -181,7 +193,7 @@ index 000000000..03e16a894
 +  return x;
 +}
 +
-+/* The first argument is the number of int arguments that follow it. */
++/* Sums n trailing int arguments, where n is passed first. */
 +static unsigned char
 +sum (...)
 +{

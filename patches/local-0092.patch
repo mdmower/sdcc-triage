@@ -1,53 +1,76 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 23 Dec 2026 03:24:06 -0800
-Subject: [PATCH] [local #0092] Give the enumeration constants of a parameter
- list the scope of the function body
+Subject: [PATCH] [local #0092] Move parameter-list enum constants into the
+ function body
 
-An enumeration constant that a parameter declaration of a function
-definition declares has the scope of the function body. Its symbol
-had the block of the parameter list, and findSymWithLevel() matches
-symbols of the same level only in one block, so the outermost block of
-the body did not find the constant. For
+An enumeration constant declared in a function definition's parameter
+list has the scope of the function body. In SDCC, the enumerator rule
+in src/SDCC.y enters such constants into the symbol table at level 1
+under the parameter list's block number. Because the outermost block of
+the function body is also at level 1, and findSymWithLevel() matches a
+symbol at the same level only when the block numbers match, lookups from
+the outermost block fail to find the constants, while lookups from
+nested blocks (at higher levels) succeed. For
 
     int f (enum { A = 3 } x)
     {
       return A + x;
     }
 
-sdcc reported error 20 (Undefined identifier 'A').
+sdcc rejects A on the return line with error 20 (Undefined identifier
+'A'), whereas moving the return statement into a nested block
+("{ return A + x; }") compiles.
 
-createFunctionDecl() now moves the enumeration constants of the
-parameter list to the block of the body. A second declaration of such
-a name in the outermost block of the body now gets an error. The
-constants of a function declaration that is not a definition stay in
-the block of the prototype.
+Add moveEnumConstants() in src/SDCCsymt.c (declared in src/SDCCsymt.h)
+to reassign all enumeration constants belonging to one block to another
+block and mark them in scope. In createFunctionDecl() in src/SDCCast.c,
+after adding the function's parameters to the symbol table, take the
+parameter list's block number from the first named parameter and call
+moveEnumConstants() with blockNo + 1, the block number the parser
+assigns to the upcoming function body. Because the parser invokes
+createFunctionDecl() only for function definitions, constants declared
+in a non-defining function declaration keep the prototype's block.
 
-Adds tests/enum-constant-parameter.c to the regression tests and to
-valdiag.
+Placing parameter-list enumeration constants in the body's outermost
+block also causes sdcc to reject a second declaration of the same name
+in that block, as C requires: error 0 (Duplicate symbol) for an object
+and error 163 (duplicate enum member) for another enumerator. Moving the
+constants restores the duplicate diagnostic for redeclarations after a
+statement (dropped as a trade-off in the commit for bug #3495), and adds
+the diagnostic when no statement precedes the redeclaration (a case
+r17630 accepted). Redeclaring the name in a nested block remains valid.
+
+Add support/regression/tests/enum-constant-parameter.c to test
+parameter-list enumeration constants used in the outermost block, before
+and after a statement, and across nested blocks including a shadowing
+declaration. Add support/valdiag/tests/enum-constant-parameter.c to
+verify that uses in the outermost block and shadowing declarations in
+nested blocks compile, while redeclarations in the outermost block (with
+or without a preceding statement), conflicting parameter names, and uses
+after a non-defining prototype produce errors.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCast.c                                 | 10 +++
+ src/SDCCast.c                                 |  9 +++
  src/SDCCsymt.c                                | 26 +++++++
  src/SDCCsymt.h                                |  1 +
  .../tests/enum-constant-parameter.c           | 46 ++++++++++++
- .../valdiag/tests/enum-constant-parameter.c   | 72 +++++++++++++++++++
+ .../valdiag/tests/enum-constant-parameter.c   | 73 +++++++++++++++++++
  5 files changed, 155 insertions(+)
  create mode 100644 support/regression/tests/enum-constant-parameter.c
  create mode 100644 support/valdiag/tests/enum-constant-parameter.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 3f962a99c..17bc7c58f 100644
+index bb02f3ef8..8ca52efc6 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -9126,6 +9126,16 @@ createFunctionDecl (symbol *name)
+@@ -9114,6 +9114,15 @@ createFunctionDecl (symbol *name)
        args = args->next;
      }
  
-+  /* The enumeration constants that the parameter list declares have the scope of */
-+  /* the function body. They move from the block of the parameters to the block */
-+  /* of the body, which is the next block that the parser creates. */
++  /* Parameter-list enumeration constants have function-body scope. */
++  /* Move them to blockNo + 1, the body block the parser creates next. */
 +  for (args = FUNC_ARGS (type); args; args = args->next)
 +    if (args->sym)
 +      {
@@ -59,16 +82,16 @@ index 3f962a99c..17bc7c58f 100644
  }
  
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index b97fab63f..553fdc725 100644
+index ffb39313e..49b4350b7 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -2866,6 +2866,32 @@ leaveBlockScope (int block)
+@@ -2861,6 +2861,32 @@ leaveBlockScope (int block)
      }
  }
  
 +/*------------------------------------------------------------------*/
-+/* moveEnumConstants - move the enumeration constants of a block to */
-+/*                     another block and mark them as in scope      */
++/* moveEnumConstants - reassign enum constants in SymbolTab from    */
++/*                     one block to another and mark them in scope  */
 +/*------------------------------------------------------------------*/
 +void
 +moveEnumConstants (int from, int to)
@@ -96,10 +119,10 @@ index b97fab63f..553fdc725 100644
  getAddrspace (sym_link *type)
  {
 diff --git a/src/SDCCsymt.h b/src/SDCCsymt.h
-index fa0e09d94..9d06e3530 100644
+index 25b6b0039..7bdcb8e6a 100644
 --- a/src/SDCCsymt.h
 +++ b/src/SDCCsymt.h
-@@ -815,6 +815,7 @@ void removeOptionalQualifier (sym_link *type);
+@@ -814,6 +814,7 @@ void removeOptionalQualifier (sym_link *type);
  value *aggregateToPointer (value *);
  void convertArrayToPointerType (sym_link *);
  void leaveBlockScope (int block);
@@ -109,14 +132,14 @@ index fa0e09d94..9d06e3530 100644
  symbol *beginDeclaratorScope (sym_link *declSpecs, symbol *initDeclList);
 diff --git a/support/regression/tests/enum-constant-parameter.c b/support/regression/tests/enum-constant-parameter.c
 new file mode 100644
-index 000000000..8a6ed4ec6
+index 000000000..a71de6801
 --- /dev/null
 +++ b/support/regression/tests/enum-constant-parameter.c
 @@ -0,0 +1,46 @@
 +/* enum-constant-parameter.c
-+   An enumeration constant that the parameter list of a function definition
-+   declares has the scope of the function body. The outermost block of the
-+   body did not find it.
++   Verify that enumeration constants declared in a function definition's
++   parameter list are visible throughout the body, including the outermost
++   block, declarations around statements, and nested blocks with shadowing.
 + */
 +
 +#include <testfwk.h>
@@ -161,16 +184,17 @@ index 000000000..8a6ed4ec6
 +}
 diff --git a/support/valdiag/tests/enum-constant-parameter.c b/support/valdiag/tests/enum-constant-parameter.c
 new file mode 100644
-index 000000000..ecfc5878f
+index 000000000..ce64cc99f
 --- /dev/null
 +++ b/support/valdiag/tests/enum-constant-parameter.c
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,73 @@
 +/* enum-constant-parameter.c
 +
-+   An enumeration constant that the parameter list of a function definition
-+   declares has the scope of the function body. A second declaration of its
-+   name in the outermost block of the body is an error, and one in a nested
-+   block is not.
++   Check scoping and redeclaration diagnostics for enumeration constants
++   declared in function parameter lists. Uses in the function body and
++   shadowing in nested blocks are valid; redeclarations in the parameter
++   list or outermost body block, and uses after a non-defining prototype,
++   must be diagnosed.
 + */
 +
 +volatile int g;
@@ -222,7 +246,7 @@ index 000000000..ecfc5878f
 +#endif
 +
 +#ifdef TEST6
-+/* The constant of a function declaration has the scope of the prototype. */
++/* In a non-defining declaration, PA is scoped to the prototype only. */
 +int f (enum { PA = 3 } x);
 +
 +int h (void)

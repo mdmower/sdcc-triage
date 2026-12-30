@@ -1,41 +1,58 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 22 Dec 2026 22:00:24 -0800
-Subject: [PATCH] [bugs #4290] Set the type operand when optimizeOpWidth()
- changes an assignment of a loop counter into a cast
+Subject: [PATCH] [bugs #4290] Set missing CAST type operand in
+ optimizeOpWidth()
 
-For a loop with an unsigned counter wider than 16 bits and an array
-access that has the counter as its index, optimizeOpWidth() gives the
-counter a 16-bit type. An assignment that reads the counter keeps its
-wide result, so the function changes the assignment into a cast. The
-left operand of a cast is the type that it converts to, and the function
-did not set it. convertToFcall() reads the type from that operand of
-each cast, and sdcc stopped with an internal error in operandType() and
-then with SIGSEGV.
+In src/SDCCopt.c, the wide loop counter optimization in
+optimizeOpWidth() narrows an unsigned loop counter wider than 16 bits
+to 16 bits when the loop uses the counter as an array index. After
+changing the counter's type, optimizeOpWidth() updates each use of the
+counter. Most uses get a cast back to the wider type via prependCast(),
+but an assignment to a variable ('=' with !POINTER_SET (uic)) keeps its
+wide result and is rewritten in place by setting uic->op = CAST.
 
-In
+An assignment iCode has no left operand, whereas a CAST iCode stores
+the target type in IC_LEFT. Because optimizeOpWidth() leaves
+IC_LEFT (uic) null, convertToFcall() later passes a null operand to
+operandType(), triggering an assertion failure in src/SDCCicode.c
+followed by SIGSEGV. Trunk r17541 (the fix for bug #4301) excludes
+pointer stores via !POINTER_SET (uic) so the reproducer in
+support/regression/tests/bug-4290.c compiles, yet plain variable
+assignments still become malformed CAST iCodes.
 
-    uint32_t buf[4];
+For example, with a file-scope array "uint32_t buf[4];", the loop
+"for (uint32_t i = 0; i < 4; i++) { y = i; buf[i] = 0; }" triggers the
+crash when uint32_t y is a global or a returned local variable. Under
+mcs51 --model-large, a parameter used as the counter hits the same path
+because the loop assigns the counter back to the parameter:
+
     void clr (uint32_t i) { for (; i < 4; i++) buf[i] = 0; }
 
-the loop assigns the counter to the parameter, and sdcc stopped for
-mcs51 with --model-large. A loop with `y = i; buf[i] = 0;` for a global
-y stopped sdcc for mcs51 with each memory model, for stm8, and for z80.
+Set IC_LEFT (uic) to operandFromLink (operandType (IC_RESULT (uic)))
+when changing uic->op to CAST, matching how algebraicOpts() in
+src/SDCCcse.c converts an assignment into a CAST.
 
-optimizeOpWidth() now sets the left operand to the type of the
-assignment's result.
+With this change alone, some loops that otherwise trigger the crash
+compile to wrong code because the wide loop counter optimization still
+narrows counters that are not bounded to 16 bits (for example,
+clr (65537UL) under mcs51 --model-large writes to buf instead of
+skipping the loop). Apply this patch together with the commits for
+local #0085 and local #0087, which fix those remaining faults.
 
-Enables the ticket's program in tests/bug-4290.c with assertions, and
-adds functions for these loops to the file.
+Enable the reproducer in support/regression/tests/bug-4290.c with
+assertions on f(), and add cases for narrowed counters assigned to a
+global (toGlobal()), a local (toLocal()), and a signed variable
+(toSigned()), plus a parameter used as the counter (fromParameter()).
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCopt.c                       |   1 +
- support/regression/tests/bug-4290.c | 109 ++++++++++++++++++++++++++--
- 2 files changed, 104 insertions(+), 6 deletions(-)
+ support/regression/tests/bug-4290.c | 106 ++++++++++++++++++++++++++--
+ 2 files changed, 101 insertions(+), 6 deletions(-)
 
 diff --git a/src/SDCCopt.c b/src/SDCCopt.c
-index 3e5c7e9d7..150bcae29 100644
+index 985add20c..4f31cbcac 100644
 --- a/src/SDCCopt.c
 +++ b/src/SDCCopt.c
 @@ -2687,6 +2687,7 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
@@ -47,14 +64,14 @@ index 3e5c7e9d7..150bcae29 100644
                  }
  
 diff --git a/support/regression/tests/bug-4290.c b/support/regression/tests/bug-4290.c
-index 5158285a5..c4cc78cd6 100644
+index 5158285a5..1dc93e985 100644
 --- a/support/regression/tests/bug-4290.c
 +++ b/support/regression/tests/bug-4290.c
-@@ -1,21 +1,118 @@
+@@ -1,21 +1,115 @@
  /* bug-4290.c
 -   Compilation regression reproducer for bug 4290.
-+   A loop with a wide counter that is an array index and that is assigned
-+   to a variable stopped the compiler with an internal error.
++   Loops with a wide unsigned counter used as an array index and
++   assigned to a variable.
   */
  
  #include <testfwk.h>
@@ -82,8 +99,7 @@ index 5158285a5..c4cc78cd6 100644
 +static uint32_t buf[4];
 +static uint32_t last;
 +
-+/* The counter is the index of a store, and it is assigned to a global
-+   variable. */
++/* Counter indexes an array store and is assigned to a global. */
 +static void
 +toGlobal (void)
 +{
@@ -94,8 +110,7 @@ index 5158285a5..c4cc78cd6 100644
 +    }
 +}
 +
-+/* The counter is the index of a store, and it is assigned to a local
-+   variable. */
++/* Counter indexes an array store and is assigned to a local. */
 +static uint32_t
 +toLocal (void)
 +{
@@ -109,8 +124,7 @@ index 5158285a5..c4cc78cd6 100644
 +    return y;
 +}
 +
-+/* The counter is the index of a store, and it is assigned to a signed
-+   variable. */
++/* Counter indexes an array store and is assigned to a signed local. */
 +static int32_t
 +toSigned (void)
 +{
@@ -124,7 +138,7 @@ index 5158285a5..c4cc78cd6 100644
 +    return y;
 +}
 +
-+/* A parameter is the counter and the index of a store. */
++/* Parameter serves as both loop counter and array store index. */
 +static void
 +fromParameter (uint32_t i)
 +{

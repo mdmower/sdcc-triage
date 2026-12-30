@@ -1,65 +1,81 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 22 Dec 2026 21:36:30 -0800
-Subject: [PATCH] [bugs #4365] Give &p[i] the pointer type of p for a generic,
- near, or pdata pointer p
+Subject: [PATCH] [bugs #4365] Set output class for pointer indexing in
+ decorateType()
 
-For an index of a pointer, decorateType() copies the type of the
-pointer's target and sets the storage class of the copy from the
-pointer type. It did not set the output class. The copy has the output
-class of the pointer variable, and the type of a cast does not have
-one. The address-of operator takes the pointer type from the output
-class when the storage class is not code, xdata, idata, xstack, or
-eeprom. So for a generic, near, or pdata pointer p, &p[i] got a pointer
-type for the memory that holds the variable p, and a near pointer when
-p is a cast.
+In the '[' case of decorateType() in src/SDCCast.c, indexing a pointer
+copies the target type and derives SPEC_SCLS from the pointer type via
+sclsFromPtr(), without updating SPEC_OCLS. The copied type keeps the
+output class of the pointer variable itself, or has no output class when
+the base expression is a cast. When '&' later forms a pointer to the
+indexed element, decorateType() selects the pointer kind from SPEC_OCLS
+whenever SPEC_SCLS is not code, xdata, idata, xstack, or eeprom. For a
+generic, near, or pdata pointer p, "&p[i]" therefore takes the pointer
+kind of the memory space where p is stored (or a near pointer when the
+base is a cast) rather than the pointer type of p.
 
-For mcs51, the code for
+Because decorateType() gives a cast to a generic pointer the operand's
+pointer type whenever the context does not require a generic pointer,
+dereferencing a cast of "&p[i]" skips the generic pointer's
+memory-selector byte on mcs51. In
 
     void f (uint8_t *p)
     {
       *(uint8_t *)(&p[1]) = 0x11;
     }
 
-stored to idata with the small model and to xdata with the large
-model. It did not read the byte of p that selects the memory, because
-decorateType() gives a cast to a generic pointer type the pointer type
-of its operand when the context does not need a generic pointer.
-sizeof (&p[1]) was 1 or 2. For a pointer r to an array, the cast
-(uint8_t *)r[1] got a pointer type for the memory that holds r. As a
-static initializer for a generic pointer, &((uint8_t *)0x1000)[4] got
-the selector byte of idata.
+the store writes to idata under --model-small and --model-large
+--stack-auto, and to xdata under --model-large, regardless of which
+memory p points to. In addition, "sizeof (&p[1])" evaluates to 1 under
+--model-small and 2 under --model-large instead of 3. The missing output
+class affects other forms on mcs51 as well: "*(uint8_t *)(&dp[1])"
+stores to xdata under --model-large when dp is a __data pointer and to
+idata under --model-small when dp is a __pdata pointer; for a pointer r
+to an array, "(uint8_t *)r[1]" takes the pointer kind of the memory
+space where r is stored; and the static generic-pointer initializer
+"&((uint8_t *)0x1000)[4]" gets the idata selector byte 0x40 instead of
+0x00.
 
-The '[' case now calls setOClass(), as the cases for unary '*' and '->'
-do.
+Call setOClass() in the '[' case of decorateType(), matching the unary
+'*' and '->' cases, so the element type gets its output class from the
+pointer type and "&p[i]" keeps the pointer type of p.
 
-For a generic pointer p, a conversion of &p[i] to a pointer type for
-one memory, such as a __xdata pointer, now needs a cast, as a
-conversion of p + i does. The compiler accepted it without a cast when
-the variable p was in that memory. tests/bug-3381.c assigns
-&foo.a[foo.b] to a __xdata pointer, where foo.a is a generic pointer in
-a struct in xdata, and the statement gets the cast.
+As a result, converting "&p[i]" from a generic pointer p to a
+single-memory pointer type such as __xdata or __idata requires a cast,
+matching "p + i": without one, sdcc reports error 47 on assignment,
+error 53 on return, or error 78 for an argument, and "(unsigned
+int)&p[i]" triggers warning 322. Without this fix, sdcc accepts the
+uncast conversion whenever the variable p itself resides in the
+destination memory (a __xdata destination for a default-memory pointer
+under --model-large or a pointer member of an xdata struct, and an
+__idata destination under --model-small).
 
-Adds tests/bug-4365.c.
+Add an explicit "(__xdata char *)" cast in
+support/regression/tests/bug-3381.c, which assigns "&foo.a[foo.b]" for a
+generic pointer member foo.a of an xdata struct to a __xdata pointer.
+Add support/regression/tests/bug-4365.c to test loads and stores through
+casts of "&p[i]" and related indexing forms targeting xdata, idata, and
+code, as well as sizeof on those addresses.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCast.c                       |   3 +
  support/regression/tests/bug-3381.c |   2 +-
- support/regression/tests/bug-4365.c | 248 ++++++++++++++++++++++++++++
- 3 files changed, 252 insertions(+), 1 deletion(-)
+ support/regression/tests/bug-4365.c | 247 ++++++++++++++++++++++++++++
+ 3 files changed, 251 insertions(+), 1 deletion(-)
  create mode 100644 support/regression/tests/bug-4365.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 6bd60ad26..97cfba63e 100644
+index a0270e48c..3bce461f0 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -4918,6 +4918,9 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -4915,6 +4915,9 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
  
        if (IS_PTR (LTYPE (tree)) /* && !IS_LITERAL (TETYPE (tree)) caused bug #2850 */)
          {
-+          /* The copy has the output class of the pointer variable. The
-+             element is in the memory that the pointer type names. */
++          /* Set the element's output class from the pointer type; the copied
++             specifier still carries the output class of the pointer variable. */
 +          setOClass (LTYPE (tree), TETYPE (tree));
            SPEC_SCLS (TETYPE (tree)) = sclsFromPtr (LTYPE (tree));
          }
@@ -79,16 +95,15 @@ index 45d365261..495b05fe3 100644
      foo.b += len;
 diff --git a/support/regression/tests/bug-4365.c b/support/regression/tests/bug-4365.c
 new file mode 100644
-index 000000000..e6f698d3a
+index 000000000..9828ad09c
 --- /dev/null
 +++ b/support/regression/tests/bug-4365.c
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,247 @@
 +/* bug-4365.c
-+   The address of an element that a pointer indexes got a pointer type for the
-+   memory that holds the pointer variable, or a near pointer for a base that
-+   is a cast. It did not get the pointer type of the base. On mcs51, an access
-+   through a cast of that address then used the wrong memory, and sizeof gave
-+   the size of the wrong pointer type.
++   Verify that taking the address of an indexed pointer element preserves the
++   pointer type of the base. The tests exercise loads and stores through casts
++   of &p[i] and related indexing forms targeting xdata, idata, and code, and
++   check sizeof on the resulting pointer types.
 + */
 +
 +#include <testfwk.h>

@@ -1,39 +1,68 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Mon, 9 Nov 2026 22:43:56 -0800
-Subject: [PATCH] [bugs #3836] Use the generic pointer as the common type of a
- generic and a specific pointer
+Subject: [PATCH] [bugs #3836] Prefer generic object pointer in computeType()
 
-computeType took the left operand's type whenever it was a pointer. With
-a pointer into a specific address space on the left and a generic
-pointer on the right, as in '&local != p' on mcs51, the right operand
-then had to be converted implicitly from generic to specific, which is
-an error (129). The same expression with the operands swapped compiled.
+In src/SDCCsymt.c, computeType() determines the common type of binary
+operands and the result type of conditional expressions ("c ? a : b").
+Whenever the left operand is a pointer, computeType() returns the left
+operand's type unconditionally. On mcs51, the address of a local
+variable (such as "&var", whose type sdcc prints as char near*) points
+into one address space, whereas a plain char * is a generic pointer.
+For an expression such as "&var != p", computeType() picks the near
+pointer type; usualBinaryConversions() then converts p implicitly from
+generic to near, and checkPtrCast() rejects that conversion with error
+129 (pointer types incompatible) on ports where GPTRSIZE > FARPTRSIZE.
+Swapping the operands to "p != &var" places the generic pointer on the
+left, so the expression compiles. (This error was reproduced on mcs51
+only.)
 
-Generic pointers can represent specific ones but not the other way
-around, so use the generic type whichever side it is on. Function
-pointers keep the old rule.
+Add a branch in computeType() before the general pointer and array
+rule: when the left operand is a non-generic object pointer and the
+right operand is a generic object pointer, return the right operand's
+type. On ports where a generic pointer can represent every
+single-address-space pointer, widening to the generic type is valid
+while the reverse conversion is not. Keep function pointers on the
+existing left-operand rule.
 
-Re-enables tests/bug-3830.c for mcs51 (it stays disabled for ds390,
-which is not built or tested here) and adds tests/bug-3836.c.
+The new branch applies to every operator that reaches the pointer
+checks in computeType(), including conditional expressions such as
+"c ? xp : g" where xp points into one address space and g is generic.
+One trade-off is code size when a single-address-space pointer on the
+left is compared with a void * on the right: without this change, the
+void * converts to the narrower left-hand type without a diagnostic
+from checkPtrCast() and only the bytes of that type are compared,
+whereas widening to the generic type compares all bytes of the generic
+pointer. In addition, from reading the code (not compiled or tested),
+on the Rabbit ports, tlcs90, and ez80 a far pointer does not fit in a
+generic pointer; returning the generic type for "far == generic" causes
+checkPtrCast() to emit error 129 on the implicit conversion of the far
+pointer.
+
+Enable support/regression/tests/bug-3830.c for mcs51 while keeping the
+ds390 guard, because ds390 was not built or tested (by the code, the
+change applies to ds390 as well). Add
+support/regression/tests/bug-3836.c to compare local-variable addresses
+and __xdata pointers with generic pointers in both operand orders, and
+to test the conditional operator.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCsymt.c                      |  3 ++
  support/regression/tests/bug-3830.c |  4 +-
- support/regression/tests/bug-3836.c | 71 +++++++++++++++++++++++++++++
- 3 files changed, 76 insertions(+), 2 deletions(-)
+ support/regression/tests/bug-3836.c | 70 +++++++++++++++++++++++++++++
+ 3 files changed, 75 insertions(+), 2 deletions(-)
  create mode 100644 support/regression/tests/bug-3836.c
 
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index 05271be1d..c147ebaaa 100644
+index 05271be1d..4cc0d3ef9 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
 @@ -2984,6 +2984,9 @@ computeType (sym_link * type1, sym_link * type2, RESULT_TYPE resultType, int op)
    /* If difference between pointers or arrays then the result is a ptrdiff */
    else if ((op == '-') && (IS_PTR (type1) || IS_ARRAY (type1)) && (IS_PTR (type2) || IS_ARRAY (type2)))
      rType = newPtrDiffLink();
-+  /* of two object pointers, a generic pointer can represent the other one, but not the other way round */
++  /* Prefer a generic object pointer to avoid narrowing it to one space. */
 +  else if (IS_PTR (type1) && !IS_GENPTR (type1) && !IS_FUNCPTR (type1) && IS_GENPTR (type2) && !IS_FUNCPTR (type2))
 +    rType = copyLinkChain (type2);
    /* if one of them is a pointer or array then that prevails */
@@ -63,15 +92,14 @@ index 4c2d14581..774313dc3 100644
  }
 diff --git a/support/regression/tests/bug-3836.c b/support/regression/tests/bug-3836.c
 new file mode 100644
-index 000000000..eb2afffa5
+index 000000000..f76605a62
 --- /dev/null
 +++ b/support/regression/tests/bug-3836.c
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,70 @@
 +/* bug-3836.c
-+   Comparing a pointer into a specific address space with a generic pointer
-+   was rejected (error 129) when the generic pointer was the right operand:
-+   the common type was always taken from the left operand, and a generic
-+   pointer cannot be converted implicitly to a more specific one.
++   Check comparisons (in both operand orders) and conditional expressions
++   that combine a generic pointer with a local-variable address or an
++   __xdata pointer.
 + */
 +
 +#include <testfwk.h>

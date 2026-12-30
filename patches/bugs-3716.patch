@@ -1,13 +1,20 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Mon, 9 Nov 2026 23:21:44 -0800
-Subject: [PATCH] [bugs #3716] mcs51: load the accumulator with 'mov a', not
- 'mov acc'
+Subject: [PATCH] [bugs #3716] mcs51: emit mov a instead of mov acc for @Ri/Rn
+ in aopPut()
 
-aopPut wrote a value read through @Ri or from Rn into an operand that is
-in the accumulator as 'mov acc,@r0', which is a move to the direct
-address of ACC, two bytes and two cycles. 'mov a,@r0' does the same in
-one byte. Only other registers need their direct-address name there.
+In src/mcs51/gen.c, the AOP_ACC case of aopPut() falls through to
+AOP_REG, which handles moves from @Ri or Rn by addressing the
+destination register through dname, its direct-address name. That form
+is needed for other registers because the 8051 lacks "mov Rn,@Ri" and
+"mov Rn,Rm". For the accumulator, however, dname is "acc", so aopPut()
+emits a two-byte, two-cycle move to the direct address of ACC (for
+example, "mov acc,@r0"), even though "mov a,@Ri" and "mov a,Rn" take
+one byte and one cycle.
+
+In this branch of aopPut(), use "a" as the destination operand when
+writing to the accumulator, and reserve dname for other registers.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
@@ -15,7 +22,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  1 file changed, 5 insertions(+), 1 deletion(-)
 
 diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
-index b5dd73667..d8e96de6d 100644
+index d6b4e9932..50bf611eb 100644
 --- a/src/mcs51/gen.c
 +++ b/src/mcs51/gen.c
 @@ -1926,7 +1926,11 @@ aopPut (asmop *aop, const char *s, int offset)
@@ -23,7 +30,7 @@ index b5dd73667..d8e96de6d 100644
                EQ (s, "r4") || EQ (s, "r5") || EQ (s, "r6") || EQ (s, "r7"))
              {
 -              emitcode ("mov", "%s,%s", aop->aopu.aop_reg[offset]->dname, s);
-+              /* The accumulator takes @Ri and Rn directly; 'mov acc,...' would be a byte longer. */
++              /* Use 1-byte mov a; mov acc is a 2-byte direct-address move. */
 +              if (EQ (aop->aopu.aop_reg[offset]->name, "a"))
 +                emitcode ("mov", "a,%s", s);
 +              else

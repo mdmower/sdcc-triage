@@ -1,74 +1,84 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 18 Nov 2026 00:21:45 -0800
-Subject: [PATCH] [bugs #3357] Keep FUNC_HASBODY for a function that is
- declared again
+Subject: [PATCH] [bugs #3357] Preserve function-body flag across
+ redeclarations
 
-addSymChain() replaces the symbol of an earlier declaration at file
-scope with the symbol of the new declaration. Where the earlier symbol
-was the symbol of a definition, the new symbol did not have
-FUNC_HASBODY, and the functions that test the flag treated the function
-as one without a body:
+When a file-scope symbol is redeclared, addSymChain() in src/SDCCsymt.c
+replaces the existing symbol table entry (csym) with the new symbol
+(sym) and copies selected attributes across. Because addSymChain() does
+not copy FUNC_HASBODY, a definition followed by a declaration, such as
 
     int func (int c) { return c; }
     int func (int);
 
-- emitRegularMap() did not add func to the publics unless the
-  translation unit used func after the declaration. For the ports that
-  define the label of a function with one colon, such as mcs51 and
-  stm8, the symbol was then local, and other modules could not call the
-  function.
-- checkFunction() accepted a second definition of func, and the
-  assembler reported the label that is defined twice.
-- createInterruptVect() reported error 74 (function 'main' undefined)
-  for a main() that is declared again after its definition.
+leaves func() in the symbol table without FUNC_HASBODY, breaking three
+front-end checks:
 
-Functions with a declaration before their definition were not affected
-by the first item, because checkFunction() adds the symbol of such a
-definition to the publics.
+- emitRegularMap() in src/SDCCglue.c adds a function to the publics
+  only when FUNC_HASBODY is set or the function is used. Without
+  FUNC_HASBODY, func() gets no .globl directive unless the translation
+  unit uses func() after the redeclaration. On ports whose code
+  generator emits single-colon function labels, such as mcs51 and stm8,
+  the label stays local and cannot be referenced from other translation
+  units. (Functions that also have a declaration before their
+  definition avoid this link failure because checkFunction() adds those
+  definitions to the publics directly.)
+- checkFunction() in src/SDCCsymt.c checks FUNC_HASBODY to reject
+  duplicate definitions. Without the flag, SDCC accepts a second
+  definition after the redeclaration instead of reporting error 65,
+  leaving the assembler to fail on a duplicate label.
+- createInterruptVect() in src/SDCCglue.c checks FUNC_HASBODY on
+  main(). Redeclaring main() after its definition triggers error 74
+  ("function 'main' undefined") when compiling without -c or -S.
 
-addSymChain() now sets FUNC_HASBODY for the new symbol when code was
-generated for the earlier one. Inline definitions for which code is not
-generated do not get the flag, because emitRegularMap() would declare
-their functions global in a module that does not define them.
+Set FUNC_HASBODY on sym in addSymChain() when csym has FUNC_HASBODY set
+and code was generated for csym (csym->generated). Requiring
+csym->generated skips inline definitions for which SDCC does not
+generate code; setting FUNC_HASBODY on such definitions would cause
+emitRegularMap() to emit a .globl directive for a function that the
+module does not define.
 
-Functions that are declared before and after their definition now get
-two .globl lines, one for the symbol that checkFunction() adds to the
-publics and one for the symbol that emitRegularMap() adds.
+One trade-off is that a function declared both before and after its
+definition receives duplicate .globl directives, because checkFunction()
+enters the definition's symbol into the publics and emitRegularMap()
+later enters the replacement symbol.
 
-Adds tests/bug-3357.c, whose function is in fwk/lib/extern1.c, and
-valdiag test bug-3357.c.
+Add a link test in support/regression/tests/bug-3357.c that calls
+bug_3357(), which support/regression/fwk/lib/extern1.c defines and then
+redeclares without calling. Add diagnostic cases in
+support/valdiag/tests/bug-3357.c for duplicate definitions after a
+redeclaration and for valid declarations before and after a single
+definition.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCsymt.c                       |  7 ++++
+ src/SDCCsymt.c                       |  5 +++
  support/regression/fwk/lib/extern1.c | 11 ++++++
  support/regression/tests/bug-3357.c  | 16 +++++++++
- support/valdiag/tests/bug-3357.c     | 52 ++++++++++++++++++++++++++++
- 4 files changed, 86 insertions(+)
+ support/valdiag/tests/bug-3357.c     | 53 ++++++++++++++++++++++++++++
+ 4 files changed, 85 insertions(+)
  create mode 100644 support/regression/tests/bug-3357.c
  create mode 100644 support/valdiag/tests/bug-3357.c
 
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index b2219fd10..c7c108df5 100644
+index a6dca30c8..754d10e2e 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -1798,6 +1798,13 @@ addSymChain (symbol **symHead)
+@@ -1798,6 +1798,11 @@ addSymChain (symbol **symHead)
                sym->nullInitialiserWarningEnabled = csym->nullInitialiserWarningEnabled;
              }
            sym->generated |= csym->generated;
-+          /* sym replaces csym in the symbol table. emitRegularMap () makes functions
-+             public and checkFunction () rejects a second body where FUNC_HASBODY is set,
-+             so sym needs the flag when csym is a definition. Inline definitions for which
-+             code was not generated are excluded, because the module would declare the
-+             function global and not define it. */
++          /* Preserve FUNC_HASBODY on the replacement symbol so later checks still
++             see the definition. Require csym->generated so inline definitions
++             without emitted code are not added to the publics. */
 +          if (csym->generated && IFFUNC_HASBODY (csym->type))
 +            FUNC_HASBODY (sym->type) = true;
  
            if (IS_EXTERN (sym->etype) && IFFUNC_ISINLINE (csym->type))
              {
 diff --git a/support/regression/fwk/lib/extern1.c b/support/regression/fwk/lib/extern1.c
-index c3974972e..01701c90c 100644
+index c3974972e..b509df5a1 100644
 --- a/support/regression/fwk/lib/extern1.c
 +++ b/support/regression/fwk/lib/extern1.c
 @@ -26,3 +26,14 @@ has_undefined_symbol2(void) {
@@ -76,8 +86,8 @@ index c3974972e..01701c90c 100644
  }
  
 +/* needed by tests/bug-3357.c
-+   the declaration has to follow the definition,
-+   and this file must not call the function */
++   Keep the prototype after the definition and do not call bug_3357
++   in this translation unit. */
 +int
 +bug_3357 (int c)
 +{
@@ -88,15 +98,15 @@ index c3974972e..01701c90c 100644
 +
 diff --git a/support/regression/tests/bug-3357.c b/support/regression/tests/bug-3357.c
 new file mode 100644
-index 000000000..ffbd044c7
+index 000000000..e2a70c8b1
 --- /dev/null
 +++ b/support/regression/tests/bug-3357.c
 @@ -0,0 +1,16 @@
 +/* bug-3357.c
-+   Functions that were declared again after their definition, and not called
-+   in their translation unit, did not get a global symbol for some ports, so
-+   other translation units could not call them. bug_3357 is defined in
-+   fwk/lib/extern1.c, and a declaration follows the definition there.
++   Check cross-module linkage for a function that is redeclared after
++   its definition and not called in the defining translation unit.
++   The definition and trailing declaration of bug_3357 are in
++   fwk/lib/extern1.c.
 + */
 +
 +#include <testfwk.h>
@@ -110,15 +120,16 @@ index 000000000..ffbd044c7
 +}
 diff --git a/support/valdiag/tests/bug-3357.c b/support/valdiag/tests/bug-3357.c
 new file mode 100644
-index 000000000..bbedca04e
+index 000000000..847763196
 --- /dev/null
 +++ b/support/valdiag/tests/bug-3357.c
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,53 @@
 +/* bug-3357.c
 +
-+   After a declaration that followed the definition of a function, the symbol
-+   of the function did not record the body, and the compiler accepted a second
-+   definition.
++   Check diagnostics for function redeclarations after a definition.
++   A second definition after a redeclaration must be rejected for both
++   external and static functions, while declarations before and after
++   a single definition are valid.
 + */
 +
 +#ifdef TEST1
@@ -136,7 +147,7 @@ index 000000000..bbedca04e
 +#endif
 +
 +#ifdef TEST2
-+/* Declarations before and after the one definition are valid. */
++/* Surrounding a single definition with declarations produces no diagnostic. */
 +int g (int c);
 +
 +int g (int c)

@@ -1,36 +1,57 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Mon, 21 Dec 2026 20:46:00 -0800
-Subject: [PATCH] [bugs #4352] Accept &* on an array that is reached through a
- pointer to an _Optional type
+Subject: [PATCH] [bugs #4352] Do not cast array operands of '&*' to remove
+ _Optional
 
-The parser replaces &*x with x. When the type that x references has _Optional, the parser adds a cast to the type without the qualifier. For an array, the referenced type is the element type, so the parser added a cast to an array type, and decorateType() gave error 36 for
+In src/SDCC.y, the grammar action for unary_operator cast_expression
+simplifies "&*x" to x and inspects the type chain of x (type). When
+isOptional() finds _Optional on type->next, the action wraps x in a CAST
+to the same type with _Optional removed by removeOptionalQualifier() and
+sets semDeref so later analysis still checks for null-pointer
+dereferences.
+
+Because isOptional() and removeOptionalQualifier() in src/SDCCsymt.c
+look through array types to the element type, an array operand whose
+elements carry _Optional (such as a fixed or flexible array member of an
+_Optional struct, or "&**q" where q points to an array of _Optional
+elements) also satisfies the isOptional() check. The action then emits a
+CAST to an array type, and decorateType() in src/SDCCast.c rejects that
+cast with error 36 ("cast destination type must be scalar or void").
+Valid code such as the following fails to compile:
 
     struct S { char a[1]; };
     char *f (_Optional struct S *p) { if (p) return &*p->a; return 0; }
 
-The parser now adds the cast only for an operand that is not an array. The conversion of an array to a pointer removes _Optional (bug #4005), so an array does not need the cast.
+Guard the cast in src/SDCC.y with "!IS_ARRAY (type)" so array operands
+of '&*' remain uncast. Array-to-pointer conversion already strips
+_Optional from the element type (r16983, bug #4005), so arrays need no
+cast.
 
-Adds tests/bug-4352.c to the regression tests and to the valdiag tests.
+Add support/regression/tests/bug-4352.c covering '&*' on fixed and
+flexible array members, const-qualified structs, pointers to arrays, and
+_Generic type checks, and add support/valdiag/tests/bug-4352.c checking
+null-guarded accesses, unguarded warnings, and the resulting const char
+* type.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCC.y                          |  3 +-
- support/regression/tests/bug-4352.c | 91 +++++++++++++++++++++++++++++
- support/valdiag/tests/bug-4352.c    | 49 ++++++++++++++++
- 3 files changed, 142 insertions(+), 1 deletion(-)
+ support/regression/tests/bug-4352.c | 90 +++++++++++++++++++++++++++++
+ support/valdiag/tests/bug-4352.c    | 48 +++++++++++++++
+ 3 files changed, 140 insertions(+), 1 deletion(-)
  create mode 100644 support/regression/tests/bug-4352.c
  create mode 100644 support/valdiag/tests/bug-4352.c
 
 diff --git a/src/SDCC.y b/src/SDCC.y
-index dd3805c19..d465219c8 100644
+index 9d090222c..a0c53fc5e 100644
 --- a/src/SDCC.y
 +++ b/src/SDCC.y
 @@ -323,11 +323,12 @@ unary_expression
     | unary_operator cast_expression
         {
           // &* is ignored except for removing the _Optional qualifier.
-+         // An array loses the qualifier in its conversion to a pointer.
++         // Arrays cannot be cast; array-to-pointer conversion drops _Optional.
           if ($1 == '&' && IS_AST_OP ($2) && $2->opval.op == '*' && $2->right == NULL)
             {
               $$ = $2->left;
@@ -42,19 +63,18 @@ index dd3805c19..d465219c8 100644
                   removeOptionalQualifier (type->next);
 diff --git a/support/regression/tests/bug-4352.c b/support/regression/tests/bug-4352.c
 new file mode 100644
-index 000000000..7813e1c54
+index 000000000..5fe71f716
 --- /dev/null
 +++ b/support/regression/tests/bug-4352.c
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,90 @@
 +/* bug-4352.c
-+   The operators &* on an array that is reached through a pointer to an
-+   _Optional type got error 36. The parser removes _Optional from the type
-+   of the operand of &* with a cast, and it also did that for an array.
++   Verify that &* works on arrays whose elements carry the _Optional
++   qualifier and yields a pointer without _Optional.
 + */
 +
 +#include <testfwk.h>
 +
-+#ifndef __SDCC // todo, enable for host compilers once there is a way to check for _Optional support.
++#ifndef __SDCC // Host compilers may not support _Optional.
 +#define _Optional
 +#endif
 +
@@ -139,15 +159,14 @@ index 000000000..7813e1c54
 +}
 diff --git a/support/valdiag/tests/bug-4352.c b/support/valdiag/tests/bug-4352.c
 new file mode 100644
-index 000000000..d33147fe5
+index 000000000..069c7601e
 --- /dev/null
 +++ b/support/valdiag/tests/bug-4352.c
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,48 @@
 +/* bug-4352.c
 +
-+   The operators &* on an array that is reached through a pointer to an
-+   _Optional type got error 36. The result is the pointer that the array
-+   converts to, and that conversion removes _Optional.
++   Check diagnostics and result qualification for &* on arrays whose
++   elements carry _Optional.
 + */
 +
 +#ifndef __SDCC
@@ -160,7 +179,7 @@ index 000000000..d33147fe5
 +};
 +
 +#ifdef TEST1
-+/* A null guard makes the access to the member safe. */
++/* Accesses guarded by a null check produce no diagnostic. */
 +char *guarded (_Optional struct s *p)
 +{
 +  if (p)
@@ -177,7 +196,7 @@ index 000000000..d33147fe5
 +#endif
 +
 +#ifdef TEST2
-+/* Without a guard, the access to the member keeps its diagnostic. */
++/* Unguarded member access warns about a possible null dereference. */
 +char *unguarded (_Optional struct s *p)
 +{
 +  return &*p->a; /* WARNING(SDCC) */
@@ -185,7 +204,7 @@ index 000000000..d33147fe5
 +#endif
 +
 +#ifdef TEST3
-+/* The pointer keeps const and does not point to an _Optional type. */
++/* The resulting pointer retains const and drops _Optional. */
 +void qualified (_Optional const struct s *p)
 +{
 +  _Static_assert (_Generic (&*p->a, const char *: 1, default: 0),

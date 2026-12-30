@@ -1,48 +1,68 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 11 Nov 2026 21:57:56 -0800
-Subject: [PATCH] [local #0004] Clear the register parameter flags when
- reg_parm returns 0
+Subject: [PATCH] [local #0004] Clear stale register-parameter flags in
+ processFunc()
 
-addDecl() calls processFunc() each time it adds a part to a type that
-contains a function declarator. When function attributes such as
-__reentrant, __critical, or __using follow the parameter list, the
-first call that has the parameters is made before the return type is
-added. processFunc() passes each parameter to the port's reg_parm()
-and sets SPEC_REGPARM and SPEC_ARGREG when the result is not 0. It did
-not clear them when the result of a later call was 0.
+Each time addDecl() adds a component to a type containing a function
+declarator, it calls processFunc() in src/SDCCsymt.c. When a function
+attribute (__reentrant, __critical, or __using) follows the parameter
+list, the declarator2_function_attributes action in src/SDCC.y triggers
+the first processFunc() call before the return type is attached. For
+each parameter, processFunc() queries the port's reg_parm() callback
+and sets SPEC_REGPARM and SPEC_ARGREG on both the parameter's type and
+the parameter symbol's type when reg_parm() returns a nonzero value,
+but never clears those flags if a later call returns 0.
 
-reg_parm() of mcs51 returns 0 for every parameter of a function that
-returns a struct or union. With a function attribute, the parameters
-that go into registers for other return types were marked before the
-return type was in the type and stayed marked. The front end then
-generated RECEIVE and SEND for parameters that the code generator
-does not pass in registers. For
+On mcs51, _mcs51_regparm() in src/mcs51/main.c returns 0 for every
+parameter of a function returning a struct or union so that registers
+remain free for the hidden result pointer, and aopArg() in
+src/mcs51/gen.c also returns 0 for such parameters. During the first
+processFunc() call, the return type is not yet part of the function
+type, so _mcs51_regparm() returns 1 for a first parameter that is
+neither a struct nor a union and would otherwise go into registers.
+Later calls see the struct or union return type and return 0, yet the
+stale SPEC_REGPARM and SPEC_ARGREG flags stay set. The front end then
+emits RECEIVE and SEND iCodes for a parameter that the mcs51 code
+generator does not pass in registers.
+
+With sdcc -mmcs51, this mismatch causes several failures. For a
+definition such as
 
     struct s f (unsigned char x) __reentrant { ... }
 
-sdcc -mmcs51 stopped with SIGSEGV in genReceive(). When genFunction()
-generated the RECEIVE itself, as it does for a 4-byte parameter that
-is held in registers, the function read registers that callers do not
-load. Direct calls did not pass the argument, and the compiler stopped
-at an assertion in genPcall() for calls through a pointer to this
-function type.
+the compiler crashes with SIGSEGV in genReceive(). When genFunction()
+emits the RECEIVE itself, as happens for a 4-byte parameter held in
+registers (for example, a long parameter in a function returning a
+union), compilation succeeds, but the callee reads registers that
+callers do not load. Direct calls compiled from a declaration do not
+pass the argument, and calls through a pointer to such a function type
+hit an assertion in genPcall().
 
-processFunc() now clears both flags when reg_parm() returns 0, in the
-type of the parameter and in the type of its symbol.
+Clear SPEC_REGPARM and SPEC_ARGREG on both the parameter's type and
+the parameter symbol's type in processFunc() whenever reg_parm()
+returns 0. Although processFunc() is shared across all ports, the
+change only affects parameters marked by an earlier call for which a
+later reg_parm() call returns 0.
+
+Add regression tests in
+support/regression/tests/struct-return-funcattr.c covering struct- and
+union-returning functions with __reentrant and __using (0), a
+two-parameter function, calls compiled from declarations, a call
+through a function pointer, and a pointer-returning control case.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCsymt.c                                |  20 ++-
+ src/SDCCsymt.c                                |  19 ++-
  .../regression/tests/struct-return-funcattr.c | 160 ++++++++++++++++++
- 2 files changed, 178 insertions(+), 2 deletions(-)
+ 2 files changed, 177 insertions(+), 2 deletions(-)
  create mode 100644 support/regression/tests/struct-return-funcattr.c
 
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index c147ebaaa..dcf619693 100644
+index 4cc0d3ef9..17c239bd1 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -4537,9 +4537,25 @@ processFunc (symbol *func, sym_link *funcType)
+@@ -4537,9 +4537,24 @@ processFunc (symbol *func, sym_link *funcType)
                SPEC_ARGREG (val->sym->etype) = argreg;
              }
          }
@@ -50,10 +70,9 @@ index c147ebaaa..dcf619693 100644
 +      else
          {
 -          FUNC_HASSTACKPARM (funcType) = 1;
-+          /* remove the mark of an earlier call. This function is */
-+          /* also called before the return type is in the type, */
-+          /* for example when function attributes are added, and */
-+          /* the port's reg_parm can test the return type */
++          /* Clear flags set by an earlier pass. processFunc() can run before
++             the return type is attached, such as for function attributes, and
++             a port's reg_parm() may inspect the return type. */
 +          if (IS_REGPARM (val->etype))
 +            {
 +              SPEC_REGPARM (val->etype) = 0;
@@ -72,18 +91,18 @@ index c147ebaaa..dcf619693 100644
        /* if this is an internal generated function call */
 diff --git a/support/regression/tests/struct-return-funcattr.c b/support/regression/tests/struct-return-funcattr.c
 new file mode 100644
-index 000000000..c23456741
+index 000000000..d560de1b0
 --- /dev/null
 +++ b/support/regression/tests/struct-return-funcattr.c
 @@ -0,0 +1,160 @@
 +/* struct-return-funcattr.c
-+   Functions that return a struct, have a non-struct first parameter, and
-+   have a function attribute after the parameter list, such as __reentrant
-+   or __using. For mcs51 these parameters are passed on the stack, and the
-+   front end must not keep the register parameter mark that it sets before
-+   the return type is known.
-+   __critical is not tested here, because __critical functions that return
-+   a struct return a wrong value for mcs51 and z80 for another reason.
++   Tests functions that return a struct or union, take a first parameter
++   that is neither a struct nor a union, and have a function attribute
++   (__reentrant or __using) after the parameter list. On mcs51, these
++   parameters are passed on the stack, so register-parameter flags set
++   before the return type is attached must be cleared.
++   __critical is omitted because __critical functions returning a struct
++   return a wrong value on mcs51 and z80 for an unrelated reason.
 + */
 +
 +#include <testfwk.h>
@@ -108,8 +127,8 @@ index 000000000..c23456741
 +  long b;
 +};
 +
-+/* Declared here and defined after the calls, so that the calls are compiled
-+   from the declarations. */
++/* Definitions of late and lateBank follow the test functions so calls
++   in testDeclaration() see only these declarations. */
 +struct s late (unsigned char x) __reentrant;
 +struct s lateBank (unsigned char) USING0;
 +struct s (*fp) (unsigned char x) __reentrant;
@@ -152,8 +171,8 @@ index 000000000..c23456741
 +  return r;
 +}
 +
-+/* The return type is a pointer, which does not change how the parameter
-+   is passed. */
++/* Returning a pointer to a struct does not disable register parameters
++   on mcs51. */
 +struct s *
 +ptr (struct s *p) __reentrant
 +{

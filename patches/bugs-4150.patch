@@ -1,35 +1,41 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Thu, 12 Nov 2026 12:20:24 -0800
-Subject: [PATCH] [bugs #4150] Make the declaration of an if or switch header
- visible in its expression
+Subject: [PATCH] [bugs #4150] Expose C2y if/switch declarations to the header
+ expression
 
-The rule for the header of an if or switch statement that has a
-declaration and an expression (C2y) called addSymChain() after the
-expression had been parsed. The parser actions for typeof and for &*
-call typeofOp(), which resolves the symbols of the operand during the
-parse, and the symbol table did not have the variable at that time. In
+In src/SDCC.y, the "declaration expression" alternative of
+selection_header (for C2y if and switch headers that declare a variable
+before the controlling expression) calls addSymChain() in a single
+action after parsing the expression. The parser actions for typeof and
+'&*' call typeofOp(), which resolves operand symbols during parsing, so
+the declared variable is not yet in the symbol table when the header
+expression is parsed. In
 
     if (unsigned char *p = buf; &*p == buf)
 
-the operand p was undefined, or it was an object named p from an
-enclosing scope.
+if an enclosing scope declares an object named p, the reference silently
+resolves to that outer object; otherwise, sdcc reports error 20
+(undefined identifier).
 
-The rule now calls addSymChain() in an action that follows the
-declaration, as the rule for a for statement does.
+Split the action in selection_header so a mid-rule action immediately
+after declaration processes the declaration and calls addSymChain()
+before expression is parsed, matching the for-statement rule from
+r17259.
 
-Adds tests/bug-4150-headers.c. It also has for statements with typeof
-and with a loop variable that hides a typedef name.
+Add support/regression/tests/bug-4150-headers.c covering C2y if and
+switch headers with '&*', along with for-loop headers using '&*',
+typeof, and a loop variable that shadows a typedef name.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCC.y                                  |   8 +-
- support/regression/tests/bug-4150-headers.c | 108 ++++++++++++++++++++
- 2 files changed, 114 insertions(+), 2 deletions(-)
+ support/regression/tests/bug-4150-headers.c | 107 ++++++++++++++++++++
+ 2 files changed, 113 insertions(+), 2 deletions(-)
  create mode 100644 support/regression/tests/bug-4150-headers.c
 
 diff --git a/src/SDCC.y b/src/SDCC.y
-index ce6730ae6..bc6fc74d9 100644
+index 0aa259479..2e95607a5 100644
 --- a/src/SDCC.y
 +++ b/src/SDCC.y
 @@ -2387,15 +2387,19 @@ else_statement
@@ -44,8 +50,8 @@ index ce6730ae6..bc6fc74d9 100644
                                  if ($1 && IS_TYPEDEF($1->etype))
                                    allocVariables($1);
                                  ignoreTypedefType = 0;
-+                                /* Add the declaration before the expression is parsed. The actions */
-+                                /* for typeof and &* look up their operand during the parse. */
++                                /* Enter the declaration in the symbol table before parsing the
++                                   expression; typeof and &* resolve operands during parsing. */
                                  addSymChain(&$1);
 -                                $$ = newNode(NULLOP, newAst_VALUE(symbolVal($1)), $2);
 +                              }
@@ -56,18 +62,17 @@ index ce6730ae6..bc6fc74d9 100644
                                  if (!options.std_c2y)
 diff --git a/support/regression/tests/bug-4150-headers.c b/support/regression/tests/bug-4150-headers.c
 new file mode 100644
-index 000000000..a2ad1ace5
+index 000000000..6c4e102d8
 --- /dev/null
 +++ b/support/regression/tests/bug-4150-headers.c
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,107 @@
 +/* bug-4150-headers.c
-+   The parser looks up the operand of &* and of typeof during the parse, and
-+   the lexer looks up identifiers to tell typedef names from other
-+   identifiers. The declaration in the first clause of a for statement, or in
-+   the header of an if or switch statement (C2y), has to be in the symbol
-+   table when the expressions of the header are parsed. Otherwise the variable
-+   is undefined there, or an object of the same name from an enclosing scope
-+   is used in its place.
++   Declarations in for-loop headers and C2y if/switch headers must enter the
++   symbol table before the header expressions are parsed. Both typeof and &*
++   resolve their operands during parsing, and the lexer checks the symbol
++   table to distinguish typedef names from ordinary identifiers. If the
++   declared symbol is missing at that point, references to it either fail as
++   undefined or bind to an outer declaration of the same name.
 + */
 +
 +#include <testfwk.h>
@@ -80,7 +85,7 @@ index 000000000..a2ad1ace5
 +
 +static unsigned char buf[3];
 +
-+/* The loop variables of the tests hide these. */
++/* Variables declared in the test headers shadow these file-scope names. */
 +static unsigned char *p = buf + 2;
 +static long i;
 +typedef int T;
@@ -91,8 +96,8 @@ index 000000000..a2ad1ace5
 +  return q + 1;
 +}
 +
-+/* Each loop also ends at n == 10, which bounds it when its condition or
-+   its iteration expression reads the wrong object. */
++/* The n < 10 guard keeps the loops finite if a miscompiled condition or
++   iteration expression reads the wrong variable. */
 +
 +void
 +testCall (void)
@@ -144,7 +149,7 @@ index 000000000..a2ad1ace5
 +{
 +  unsigned char n = 0;
 +
-+  /* T is the loop variable, and (T) does not start a cast. */
++  /* T shadows the typedef, so (T) must parse as an expression, not a cast. */
 +  for (unsigned char T = 0; (T) < 3 && n < 10; T++)
 +    n++;
 +  ASSERT (n == 3);

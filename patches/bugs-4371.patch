@@ -1,26 +1,52 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 22 Dec 2026 23:49:39 -0800
-Subject: [PATCH] [bugs #4371] Give an arithmetic result a type without the
- qualifiers of the operands
+Subject: [PATCH] [bugs #4371] Strip qualifiers from arithmetic results in
+ computeType()
 
-computeType() makes the type of an arithmetic result from a copy of an
-operand's type, and the copy kept the operand's qualifiers. With
+In C, the result of an arithmetic operation is a value with an
+unqualified type. In src/SDCCsymt.c, computeType() constructs the result
+type of an arithmetic operator by copying one of the operand types,
+keeping the operand's type qualifiers on the result.
+
+With
 
     volatile unsigned char c;
     const int a, b;
     typeof (c ? a : b) result = 0;
 
-the object result was const, and an assignment to it got error 33.
-typeof (a + b) and typeof (+a) had the qualifier too.
+the object result gets type const int instead of int, so assigning to
+result fails with error 33 (assignment to a constant variable).
+Expressions such as "typeof (a + b)" and "typeof (+a)" retain the const
+qualifier in the same way, and the __typeof spelling exhibits the same
+fault. ("_Generic ((c ? a : b), int: 1, default: 0)" already selects
+int.)
 
-In C the value of an arithmetic expression does not have a qualified
-type. computeType() now removes the qualifiers from an arithmetic result
-type.
+In computeType(), call removeQualifiers() on the result type whenever
+IS_ARITHMETIC holds, leaving pointer result types and their qualifiers
+unchanged. Apply this source hunk unchanged from
+sdcc-4371-after-4337-v12.patch in comment 1 of bug #4371; although that
+comment lists the patch from comment 11 of bug #4337 as a base, the hunk
+applies directly without the bug #4337 patch, which is not in this tree.
 
-The source change and tests/bug-4371.c are from the patch
-sdcc-4371-after-4337-v12.patch that Christopher Bazley attached to the
-ticket.
+Because removeQualifiers() strips volatile along with const, and
+computeType() runs for evaluated expressions in addition to typeof
+operands, arithmetic results with a volatile operand no longer carry a
+volatile type. On mcs51, dropping volatile from the result changes
+generated code in a few places: after an assignment such as "x = value ^
+v;" with volatile v and non-volatile x, sdcc reuses the value in
+registers instead of reloading x from memory while still reading v the
+same number of times. Unary '~' ("typeof (~a)") and the comma operator
+("typeof ((a, b))") remain outside the scope of this change:
+decorateType() copies the operand's type for "~a" and the right
+operand's type for a comma expression without calling computeType(), so
+both forms still retain const for const int operands.
+
+Add support/regression/tests/bug-4371.c unchanged from
+sdcc-4371-after-4337-v12.patch, declaring objects with typeof of a
+conditional expression on const operands and a sum of const volatile
+operands, verifying with _Generic that a pointer to each object has type
+int *, and checking assignments and resulting values.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
@@ -30,10 +56,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bug-4371.c
 
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index e96825f88..ce1f8fb50 100644
+index 61fdf016a..915f7c8e3 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -3229,6 +3229,10 @@ computeType (sym_link * type1, sym_link * type2, RESULT_TYPE resultType, int op)
+@@ -3225,6 +3225,10 @@ computeType (sym_link * type1, sym_link * type2, RESULT_TYPE resultType, int op)
        SPEC_CONST (reType) = 0;
      }
  

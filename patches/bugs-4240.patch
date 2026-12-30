@@ -1,37 +1,47 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Mon, 9 Nov 2026 23:13:54 -0800
-Subject: [PATCH] [bugs #4240] Do not reverse a loop whose body uses the loop
- variable through a cast
+Subject: [PATCH] [bugs #4240] Reject loop reversal when unlisted ops use the
+ loop variable
 
-isConformingBody() decides whether a for loop may be turned into a
-counting-down loop. It looked for the loop control variable only as a
-direct operand of the operators it lists, so '(uint8_t)i' in the body
-was not found and the iterations ran in reverse order with the wrong
-values of i.
+Loop reversal in src/SDCCast.c turns a counting-up for loop into a
+counting-down loop when the body does not depend on the value of the
+loop control variable. To verify the body, isConformingBody() walks the
+body's AST and checks whether the loop control variable appears as an
+operand of the operators listed in the switch statement. The default
+case accepts every unlisted operator without checking its operands, so a
+direct use of the loop control variable under an unlisted operator goes
+undetected. Both CAST (such as "(uint8_t)i") and IFX (such as "if (i)")
+fall into the default case; reverseLoop() then reverses the loop, and
+the body observes the values of the variable in descending order.
 
-Treat the variable as used when it is a direct operand of any other
-operator as well.
+In the default case of isConformingBody(), return false when the left or
+right operand is the loop control variable itself; larger subexpressions
+are still visited by the recursive calls at the end of the function.
+Placing the check in the default case handles every unlisted operator,
+not only CAST.
 
-Adds tests/bug-4240.c.
+Add support/regression/tests/bug-4240.c covering loops that cast the
+loop control variable (alone, alongside a function call, or to a wider
+type) or use the variable directly as an if condition.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCast.c                       |  6 +++
- support/regression/tests/bug-4240.c | 80 +++++++++++++++++++++++++++++
- 2 files changed, 86 insertions(+)
+ support/regression/tests/bug-4240.c | 79 +++++++++++++++++++++++++++++
+ 2 files changed, 85 insertions(+)
  create mode 100644 support/regression/tests/bug-4240.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 9a3001926..52aff56b0 100644
+index 9a3001926..927394a61 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
 @@ -2939,6 +2939,12 @@ isConformingBody (ast * pbody, symbol * sym, ast * body)
        break;
  
      default:
-+      /* Any other operator that has the loop control variable as a direct operand uses its
-+         value: a cast, for instance. The cases above only know the operators they list. */
++      /* Unlisted operators (such as CAST and IFX) still use the value
++         of a direct operand. */
 +      if (IS_AST_SYM_VALUE (pbody->left) && isSymbolEqual (AST_SYMBOL (pbody->left), sym))
 +        return false;
 +      if (IS_AST_SYM_VALUE (pbody->right) && isSymbolEqual (AST_SYMBOL (pbody->right), sym))
@@ -41,15 +51,14 @@ index 9a3001926..52aff56b0 100644
  
 diff --git a/support/regression/tests/bug-4240.c b/support/regression/tests/bug-4240.c
 new file mode 100644
-index 000000000..94d2fb023
+index 000000000..c1ce62bd5
 --- /dev/null
 +++ b/support/regression/tests/bug-4240.c
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,79 @@
 +/* bug-4240.c
-+   Loop reversal turned a counting-up loop into a counting-down one although
-+   the body used the loop variable: isConformingBody() only looked for the
-+   variable as a direct operand of the operators it lists, so a use through
-+   a cast or as the condition of an if statement went unnoticed.
++   Verify that loop reversal preserves iteration order when a loop body
++   uses the loop control variable through a cast or directly as an if
++   condition.
 + */
 +
 +#include <testfwk.h>

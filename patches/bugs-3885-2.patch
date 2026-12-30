@@ -1,48 +1,72 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Mon, 9 Nov 2026 22:29:23 -0800
-Subject: [PATCH] [bugs #3885] mcs51: keep the stack and the registers intact
- when pushing a struct through a busy pointer register
+Subject: [PATCH] [bugs #3885] mcs51: save busy r0/r1 in B when pushing struct
+ arguments
 
-genPointerPush() pushes a struct argument by value
-(IPUSH_VALUE_AT_ADDRESS) and reads it through r0 or r1. When both
-registers were in use, getFreePtr() saved the register that it chose
-with a push, so that byte was on the stack with the argument bytes.
-Either a pop before the call removed the last argument byte in its
-place, or the byte stayed below the arguments. In that case, each pop
-after the call restored a register from the byte above its own, and
-the stack pointer stayed one byte too high.
+When mcs51 passes a struct argument by value (IPUSH_VALUE_AT_ADDRESS),
+genPointerPush() reads the struct through a pointer and pushes each byte
+onto the stack. If r0 and r1 are both live, getFreePtr() saves the
+chosen register. For IPUSH and PCALL, getFreePtr() saves that register
+in B so the stack layout of the outgoing arguments stays intact, but
+IPUSH_VALUE_AT_ADDRESS is missing from that check and saves the register
+with a stack push instead. That extra byte lands on the stack with the
+argument bytes and causes two failures depending on which call to
+getFreePtr() saves the register:
 
-For IPUSH and PCALL, getFreePtr() saves the register in B. It now does
-that for IPUSH_VALUE_AT_ADDRESS too.
+- When the pointer to the struct lives in a stack slot, aopForSym()
+  calls getFreePtr() to address the slot. After the struct bytes are
+  pushed, genPointerPush() frees the pointer operand with pop enabled,
+  removing the last argument byte instead of the saved register (as
+  reported in bug #4326).
+- When genPointerPush() itself calls getFreePtr() to hold a one-byte
+  pointer to the struct, genPointerPush() frees that register with pop
+  disabled, leaving the saved byte below the arguments. After the call
+  returns, caller register pops read values shifted by one byte and
+  leave the stack pointer off by one byte.
 
-With the register in B, genPointerPush() could need B a second time.
-When the pointer to the struct was in a stack slot, r0 or r1 addressed
-the slot, and the code read the struct through the other register.
-With both in use, getFreePtr() saved the second register in B over the
-first, and the first register got the value of the second back. For a
-generic pointer, the pointer's type byte replaced the register in B.
-An argument of the same call that was in that register was then wrong.
+These failures appear with --stack-auto, where stack-allocated locals
+and parameters increase pressure on r0 and r1.
 
-genPointerPush() now loads a one-byte pointer into the register that
-addresses its slot. For a generic pointer, it restores that register
-before it loads the type byte into B.
+Add IPUSH_VALUE_AT_ADDRESS to the B-register save checks in getFreePtr()
+in src/mcs51/gen.c so a busy r0 or r1 is saved in B rather than pushed
+onto the stack.
 
-The faults occur with --stack-auto, where r0 and r1 are in use more
-often. Re-enables tests/dynamiccstructret.c.in for mcs51 with
---stack-auto, and adds tests/bug-4326.c for the two uses of B.
-Bug #4326 reports the pop before the call.
+Saving the pointer register in B introduces a conflict in
+genPointerPush() when the pointer operand is addressed through r0 or r1
+(IS_AOP_PREG is true, such as for a pointer in a stack slot) and both
+pointer registers are live, because B can hold only one value at a time.
+A second getFreePtr() call for a one-byte pointer would overwrite B with
+the other register, causing both registers to restore the second
+register's value. For a generic pointer, loadDptrFromOperand() loads the
+type byte into B for __gptrget and would overwrite the saved register
+before freeAsmop() restores that register. In either case, a live value
+in the saved register, such as another argument to the same call, would
+be corrupted. Avoid both overwrites in genPointerPush() when IS_AOP_PREG
+holds:
+
+- For a one-byte pointer (POINTER, IPOINTER, or PPOINTER), load the
+  pointer through A into the register that already addresses the pointer
+  operand instead of calling getFreePtr() again.
+- For a generic pointer (GPOINTER), load DPTR without setting B, read
+  the type byte into A, call freeAsmop() to restore the saved register
+  from B, and then move A into B.
+
+Re-enable support/regression/tests/dynamiccstructret.c.in for mcs51 with
+--stack-auto, and add support/regression/tests/bug-4326.c covering
+struct arguments passed through one-byte and generic pointers in stack
+slots while r0 and r1 are both live.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/mcs51/gen.c                               |  35 ++++--
- support/regression/tests/bug-4326.c           | 100 ++++++++++++++++++
- .../regression/tests/dynamiccstructret.c.in   |   2 -
- 3 files changed, 129 insertions(+), 8 deletions(-)
+ src/mcs51/gen.c                               | 34 +++++--
+ support/regression/tests/bug-4326.c           | 97 +++++++++++++++++++
+ .../regression/tests/dynamiccstructret.c.in   |  2 -
+ 3 files changed, 125 insertions(+), 8 deletions(-)
  create mode 100644 support/regression/tests/bug-4326.c
 
 diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
-index 4a7eb1a50..735232260 100644
+index 4a7eb1a50..b5ecddc75 100644
 --- a/src/mcs51/gen.c
 +++ b/src/mcs51/gen.c
 @@ -473,7 +473,7 @@ getFreePtr (iCode * ic, asmop * aop, bool result)
@@ -63,7 +87,7 @@ index 4a7eb1a50..735232260 100644
          {
            MOVB (REG_WITH_INDEX (R1_IDX)->dname);
            R1INB++;
-@@ -3480,10 +3480,33 @@ genPointerPush (iCode *ic)
+@@ -3480,10 +3480,32 @@ genPointerPush (iCode *ic)
    reg_info *preg = 0;
    if (p_type == POINTER || p_type == IPOINTER || p_type == PPOINTER)
      {
@@ -73,10 +97,9 @@ index 4a7eb1a50..735232260 100644
 -      emitcode ("mov", "%s,%s", *l == '@' ? preg->dname : preg->name, l);
 +      if (IS_AOP_PREG (left))
 +        {
-+          /* r0 or r1 addresses the pointer, and getFreePtr can have saved
-+             that register in B. A second call of getFreePtr could save
-+             the other register in B too, so the pointer is loaded into
-+             the register that addresses it. */
++          /* Reuse the register addressing left instead of calling getFreePtr()
++             again. If getFreePtr() saved that register in B, a second call
++             could overwrite B with the other pointer register. */
 +          preg = AOP (left)->aopu.aop_ptr;
 +          MOVA (opGet (left, 0, false, true));
 +          emitcode ("mov", "%s,a", preg->name);
@@ -91,9 +114,9 @@ index 4a7eb1a50..735232260 100644
 +    }
 +  else if (p_type == GPOINTER && IS_AOP_PREG (left))
 +    {
-+      /* getFreePtr can have saved the register that addresses the pointer
-+         in B, so that register is restored before B gets the pointer's
-+         type byte. */
++      /* If getFreePtr() saved the register addressing left in B, freeing
++         left must restore that register before B receives the generic
++         pointer's type byte. */
 +      loadDptrFromOperand (left, false);
 +      MOVA (opGet (left, AOP_SIZE (left) - 1, false, false));
 +      freeAsmop (left, 0, ic, true);
@@ -103,26 +126,24 @@ index 4a7eb1a50..735232260 100644
      {
 diff --git a/support/regression/tests/bug-4326.c b/support/regression/tests/bug-4326.c
 new file mode 100644
-index 000000000..155bc1e8e
+index 000000000..0dbc16a76
 --- /dev/null
 +++ b/support/regression/tests/bug-4326.c
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,97 @@
 +/* bug-4326.c
-+   A struct argument that the mcs51 code generator pushes by reading it
-+   through a pointer in a stack slot, with --stack-auto and with r0 and r1
-+   both in use. The code generator saved one of the two registers in B and
-+   then overwrote B, with the other register or with the type byte of a
-+   generic pointer. The register then got a wrong value back, and the pointer
-+   argument of the same call was wrong.
++   Pass a struct by value through a one-byte or generic pointer in
++   a stack slot while r0 and r1 are both live on mcs51 with
++   --stack-auto, checking that saving a pointer register in B does
++   not corrupt another argument of the same call.
 + */
 +
 +#include <testfwk.h>
 +
-+/* pdk13 and pdk14 lack the memory. With --xstack, the mcs51 code generator
-+   does not push a struct argument that it reads through a pointer. */
++/* pdk13 and pdk14 lack sufficient memory; mcs51 with --xstack does
++   not support pushing a struct argument read through a pointer. */
 +#if !defined(__SDCC_pdk13) && !defined(__SDCC_pdk14) && !defined(__SDCC_USE_XSTACK)
 +
-+/* With --stack-auto, mcs51 has one-byte pointers to objects on the stack. */
++/* On mcs51 with --stack-auto, stack addresses are one-byte __data pointers. */
 +#if defined(__SDCC_mcs51) && defined(__SDCC_STACK_AUTO)
 +#define STACK_PTR __data
 +#else
@@ -162,8 +183,7 @@ index 000000000..155bc1e8e
 +}
 +#endif
 +
-+/* The address of the conditional expression's value is in a stack slot, and
-+   r0 and r1 have the addresses of a.m[2] and r.m[2]. */
++/* Pass a struct through a stack-slot pointer while r0 and r1 hold &a.m[2] and &r.m[2]. */
 +void
 +testNearPointer (void)
 +{
@@ -190,7 +210,7 @@ index 000000000..155bc1e8e
 +#endif
 +}
 +
-+/* The generic pointers g and h of genericPointer() are in stack slots. */
++/* Pass a struct through stack-slot generic pointers in genericPointer(). */
 +void
 +testGenericPointer (void)
 +{

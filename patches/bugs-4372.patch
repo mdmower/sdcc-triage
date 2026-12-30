@@ -1,25 +1,53 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 22 Dec 2026 23:20:34 -0800
-Subject: [PATCH] [bugs #4372] Give a standard integer operand and a _BitInt
- operand of the same width the standard type
+Subject: [PATCH] [bugs #4372] Prefer standard integer type over equal-width
+ _BitInt
 
-For an operand of a standard integer type and a _BitInt operand of the
-same width, computeType() took the type of the right operand. i + n had
-the type _BitInt(16) and n + i the type int with
+In src/SDCCsymt.c, computeType() resolves the common type of two integer
+operands solely by bit width via bitsForType(), choosing the left
+operand's type only when strictly wider and falling back to the right
+operand's type otherwise. Because computeType() never compares
+conversion ranks, pairing a standard integer type with a _BitInt of the
+same width makes the result type depend on operand order, selecting the
+type of whichever operand appears on the right. On a target with 16-bit
+int, with
 
     volatile int i;
     volatile _BitInt(16) n;
 
-In C the standard integer type has the higher conversion rank, so the
-common type is the standard type, and it is unsigned when one of the two
-operands is unsigned. computeMixedBitIntType() now returns this type for
-an int, long, or long long operand and a _BitInt operand with the same
-number of bits.
+_Generic selects _BitInt(16) for "i + n" and int for "n + i". When the
+standard type is on the left, the same mismatch occurs for unsigned int
+with _BitInt(16) and int with unsigned _BitInt(16) (both yielding
+unsigned _BitInt(16) instead of unsigned int), and for long with
+_BitInt(32) (yielding _BitInt(32) instead of long). Because the
+resulting type still matches the expected width and signedness,
+expression values remain right and the mismatch only appears where the
+type itself is inspected, as with _Generic.
 
-The source change and tests/bug-4372.c are from the patch
-sdcc-4372-after-4369.patch that Christopher Bazley attached to the
-ticket.
+Under C23 (6.3.1.1 and 6.3.1.8), a standard integer type outranks a
+_BitInt of equal width, so the usual arithmetic conversions produce the
+standard type, made unsigned if either operand is unsigned. Extend
+computeMixedBitIntType() in src/SDCCsymt.c (introduced by the commit for
+bug #4369 and already called by computeType()) to handle a signed or
+unsigned int, long, or long long paired with an equal-width _BitInt,
+returning that standard integer type and making the result unsigned when
+either operand is unsigned. As in the commit for bug #4369, leave char
+or _Bool paired with an int-width _BitInt unchanged, while shifts
+continue to keep the left operand's type.
+
+Take the source hunk unchanged from sdcc-4372-after-4369.patch in
+comment 1 of bug #4372. Although comment 1 expects the patch from
+comment 11 of bug #4337 in addition to the patch for bug #4369, this
+tree does not include the bug #4337 patch, and the hunk applies after
+the commit for bug #4369 without it.
+
+Add support/regression/tests/bug-4372.c unchanged from
+sdcc-4372-after-4369.patch, testing _Generic result types and runtime
+values for '+' and '?:' in both operand orders with int or unsigned int
+and _BitInt(16) or unsigned _BitInt(16) operands (when INT_MAX ==
+32767), as well as confirming that left shift preserves the left
+operand's _BitInt(16) type.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
@@ -29,10 +57,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bug-4372.c
 
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index 216ea4c89..e96825f88 100644
+index 17e015781..61fdf016a 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -3048,6 +3048,16 @@ computeMixedBitIntType (sym_link *left, sym_link *right)
+@@ -3044,6 +3044,16 @@ computeMixedBitIntType (sym_link *left, sym_link *right)
    if ((IS_CHAR (standard) || IS_BOOL (standard)) && SPEC_BITINTWIDTH (bitInt) < INTSIZE * 8)
      return newIntLink ();
  

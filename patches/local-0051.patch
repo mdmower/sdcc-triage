@@ -1,59 +1,75 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Thu, 3 Dec 2026 14:20:50 -0800
-Subject: [PATCH] [local #0051] mcs51: restore the registers that an interrupt
- routine saves on the external stack
+Subject: [PATCH] [local #0051] mcs51: fix --xstack interrupt register save and
+ restore
 
-With --xstack, interrupt routines that have __using or that call a
-function save PSW, a register bank, bits, DPL, DPH, and B on the
-external stack. saveRBank() writes them and unsaveRBank() reads them.
-r16859 added the parameters for PSW, bits, DPL, DPH, and B to both
-functions, and their code for the external stack had four faults:
+Under --xstack, genFunction() and genEndFunction() in src/mcs51/gen.c
+call saveRBank() and unsaveRBank() to save and restore registers on the
+external stack for interrupt routines that either use a nonzero register
+bank via __using or call a function. Since r16859 added parameters for
+PSW, bits, DPL, DPH, and B to both functions, their options.useXstack
+branches have four bugs:
 
-- saveRBank() did not count B. It reserved one byte too few, and it
-  did not increment r0 after it stored DPH, so B replaced DPH.
-  unsaveRBank() then loaded DPH with the value of DPL, DPL with the
-  value in the slot below it, and PSW with the byte below the first
-  slot, which the routine did not write.
-- unsaveRBank() wrote PSW and then copied r0 to spx. In routines with
-  __using, PSW selected the register bank of the code before the
-  interrupt after that write, so spx got the value of that bank's r0.
-- In routines without __using that call a function, r0 is the pointer
-  to the external stack, and saveRBank() pushes its value first.
-  saveRBank() wrote that value to the slot of r7, did not save r7, and
-  wrote the pointer to the slot of r0. It tested for index 0 of
-  regs8051[], which is r7.
-- In routines without __using that call a function, unsaveRBank()
-  pushed the values of all eight registers on the internal stack and
-  popped one. sdcc stopped with the internal error "stack
-  over/underflow".
+- saveRBank() omits pushB from count, the number of bytes allocated on
+  the external stack. Because saveRBank() decrements count to decide
+  whether to emit "inc r0" after each store, saving B allocates one byte
+  too few and skips "inc r0" after storing DPH, overwriting DPH with B.
+  unsaveRBank() still pops one byte per register, so B is restored
+  accurately, DPH receives the saved DPL, DPL receives the slot below
+  DPL (PSW when nothing else lies between PSW and DPL), and PSW receives
+  the byte below the frame belonging to the interrupted code.
 
-After a routine with __using returned, the code that it had suspended
-continued with other values in DPTR, PSW, and spx.
+- unsaveRBank() emits "mov psw,a" before "mov spx,r0". In an interrupt
+  routine with a nonzero __using bank, restoring PSW switches back to
+  the interrupted code's register bank, so "mov spx,r0" copies that
+  bank's r0 into spx instead of the external stack pointer.
 
-saveRBank() now counts B. Both functions identify r0 by its register
-index. unsaveRBank() copies r0 to spx before it writes PSW. Interrupt
-routines without __using that do not call a function push their
-registers on the internal stack, and their code does not change.
+- In an interrupt routine without a nonzero __using bank that calls a
+  function, r0 of bank 0 holds live state of the interrupted code, so
+  saveRBank() (called with r0free false) pushes r0 onto the internal
+  stack before using r0 as the external stack pointer. When looping over
+  the eight bank registers, saveRBank() checks "i == 0" to pop that
+  saved r0 into A. Because regs8051[0] is r7 rather than r0, the saved
+  r0 lands in r7's slot, r7 is not saved, and the external stack pointer
+  is stored in r0's slot.
 
-Adds tests/interrupt-registers.c.in. The faults occur only with
---xstack, which only the mcs51-xstack-auto variant of the regression
-suite uses. In that variant, tests/critical.c failed because of the
-first two faults, and tests/bug1348008.c did not compile because of
-the fourth.
+- In the same case (r0free false), unsaveRBank() emits "push acc" for
+  all eight bank registers instead of only r0, followed by a single
+  "pop ar0". The seven unmatched pushes counted in _G.stack.pushed trip
+  the wassertl() at the end of genEndFunction(), aborting compilation
+  with "stack over/underflow" and preventing the third bug from
+  affecting compiled output.
+
+Because of these bugs, interrupt routines with a nonzero __using bank
+return with corrupted DPH, DPL, PSW, and spx, while interrupt routines
+without a nonzero __using bank that call a function fail to compile.
+
+Include pushB in count in saveRBank(). Identify r0 via
+"regs8051[i].rIdx == R0_IDX" in both functions so saveRBank() stores the
+saved r0 in r0's slot and unsaveRBank() pushes only r0 onto the internal
+stack when r0free is false. Emit "mov spx,r0" before "mov psw,a" in
+unsaveRBank(). Code compiled without --xstack is unchanged, as are
+interrupt routines without a nonzero __using bank that do not call a
+function, since they save registers on the internal stack.
+
+Add support/regression/tests/interrupt-registers.c.in covering interrupt
+routines with and without __using (2) and with and without a function
+call, verifying that r0-r7, DPTR, B, A, PSW, SP, and spx are preserved
+across the interrupt.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/mcs51/gen.c                               |  10 +-
- .../regression/tests/interrupt-registers.c.in | 144 ++++++++++++++++++
- 2 files changed, 150 insertions(+), 4 deletions(-)
+ .../regression/tests/interrupt-registers.c.in | 145 ++++++++++++++++++
+ 2 files changed, 151 insertions(+), 4 deletions(-)
  create mode 100644 support/regression/tests/interrupt-registers.c.in
 
 diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
-index 4f26a8795..d5f9de71c 100644
+index 3c56c9e12..64eaf1d22 100644
 --- a/src/mcs51/gen.c
 +++ b/src/mcs51/gen.c
-@@ -3638,7 +3638,7 @@ static void
+@@ -3637,7 +3637,7 @@ static void
  saveRBank (int bank, bool r0free, int newBank, bool pushBits, bool pushDpl, bool pushDph, bool pushB)
  {
    int i;
@@ -62,7 +78,7 @@ index 4f26a8795..d5f9de71c 100644
    reg_info *r = NULL;
  
    if (count == 0)
-@@ -3684,7 +3684,7 @@ saveRBank (int bank, bool r0free, int newBank, bool pushBits, bool pushDpl, bool
+@@ -3683,7 +3683,7 @@ saveRBank (int bank, bool r0free, int newBank, bool pushBits, bool pushDpl, bool
          {
            for (i = 0; i < 8; i++)
              {
@@ -71,7 +87,7 @@ index 4f26a8795..d5f9de71c 100644
                  emitpop ("acc");
                else
                  emitcode ("mov", "a,(rbank%d+%d)", bank, regs8051[i].offset);
-@@ -3819,7 +3819,7 @@ unsaveRBank (int bank, bool r0free, bool popPsw, bool popBits, bool popDpl, bool
+@@ -3818,7 +3818,7 @@ unsaveRBank (int bank, bool r0free, bool popPsw, bool popBits, bool popDpl, bool
              {
                emitcode ("dec", "%s", r->name);
                emitcode ("movx", "a,@%s", r->name);
@@ -80,7 +96,7 @@ index 4f26a8795..d5f9de71c 100644
                  emitcode ("mov", "(rbank%d+%d),a", bank, regs8051[i].offset);
                else
                  emitpush ("acc");
-@@ -3831,11 +3831,13 @@ unsaveRBank (int bank, bool r0free, bool popPsw, bool popBits, bool popDpl, bool
+@@ -3830,11 +3830,13 @@ unsaveRBank (int bank, bool r0free, bool popPsw, bool popBits, bool popDpl, bool
          {
            emitcode ("dec", "%s", r->name);
            emitcode ("movx", "a,@%s", r->name);
@@ -88,7 +104,7 @@ index 4f26a8795..d5f9de71c 100644
            _G.stack.xpushed--;
          }
  
-+      /* psw selects the register bank, so r0 is read before psw is written. */
++      /* Copy r0 to spx before restoring PSW, which may switch register banks. */
        emitcode ("mov", "%s,%s", spname, r->name);
 +      if (popPsw)
 +        emitcode ("mov", "psw,a");
@@ -97,13 +113,14 @@ index 4f26a8795..d5f9de71c 100644
      }
 diff --git a/support/regression/tests/interrupt-registers.c.in b/support/regression/tests/interrupt-registers.c.in
 new file mode 100644
-index 000000000..2670d32ea
+index 000000000..bd63f6456
 --- /dev/null
 +++ b/support/regression/tests/interrupt-registers.c.in
-@@ -0,0 +1,144 @@
-+/** An interrupt routine restores the registers of the code that it suspends.
-+    With --xstack the routine saves them on the external stack when it has
-+    __using or calls a function.
+@@ -0,0 +1,145 @@
++/** interrupt-registers.c.in
++    Check that an interrupt routine preserves r0-r7, DPTR, B, A, PSW, SP,
++    and spx across register-bank switches and function calls, including
++    under --xstack.
 +
 +    regbank: 0, 2
 +    call: 0, 1
@@ -130,7 +147,7 @@ index 000000000..2670d32ea
 +__xdata volatile unsigned int isr_product;
 +
 +#if {call}
-+/* Changes each register that a function may change. */
++/* Clobber r0-r7, DPTR, B, A, and the carry flag. */
 +void
 +changeRegisters (void)
 +{
@@ -151,7 +168,7 @@ index 000000000..2670d32ea
 +}
 +#endif
 +
-+/* Timer 2 interrupt routine. The product needs B, and the store needs DPTR. */
++/* Timer 2 ISR; the multiply uses B and the __xdata store uses DPTR. */
 +void
 +T2_isr (void) __interrupt (5) USING
 +{
@@ -163,8 +180,8 @@ index 000000000..2670d32ea
 +#endif
 +}
 +
-+/* Loads each register with a value of its own, requests the interrupt, and
-+   records the registers after the interrupt routine has returned. */
++/* Populate the registers with distinct values, trigger Timer 2, and capture
++   the registers, SP, and spx once the ISR returns. */
 +void
 +interrupted (void)
 +{
@@ -226,7 +243,7 @@ index 000000000..2670d32ea
 +#ifdef __SDCC_USE_XSTACK
 +  ASSERT (spx_after == spx_before);
 +#endif
-+  /* CY, AC, F0, OV, and F1 are set. A has even parity. */
++  /* CY, AC, F0, OV, and F1 are 1; RS1, RS0, and P (parity of 0x24) are 0. */
 +  ASSERT (psw_after == 0xe6);
 +  ASSERT (a_after == 0x24);
 +  ASSERT (b_after == 0x23);

@@ -1,52 +1,74 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Fri, 4 Dec 2026 10:28:56 -0800
-Subject: [PATCH] [local #0038] Add each declarator to the symbol table before
- the next one is parsed
+Subject: [PATCH] [local #0038] Enter declarators into the symbol table at each
+ comma
 
-The parser added the declarators of one declaration to the symbol table
-together, after the end of the declaration. The actions for typeof and
-&*, the constant expression test for the initializers of compound
-literals and constexpr objects, and the lexer look up identifiers
-during the parse. In "int *p = a, *q = &*p;" they did not find p, which
-gave error 20, or they found an object or a typedef name p of an
-enclosing scope, and the generated code read that object.
+In C, an identifier's scope begins at the end of its declarator, so
+subsequent declarators in the same declaration can refer to it. SDCC
+enters all declarators of a declaration into the symbol table only after
+the declaration finishes. Four places look up identifiers while parsing
+is still in progress: the '&*' rewrite in unary_operator cast_expression
+and the typeof_specifier rules (both via typeofOp()), constExprTree()
+for compound-literal and constexpr initializers, and the lexer's
+check_type() for distinguishing typedef names from other identifiers.
+When a later declarator uses one of these constructs on an earlier
+declarator from the same declaration, the lookup either fails with
+error 20 or binds to an outer object or typedef name. For example,
+"int *p = a, *q = &*p;" raises error 20 when no outer p exists and
+silently reads the outer p when one does; in the scope of a typedef T,
+"unsigned char T = 2, n = (T) + 1;" parses "(T) + 1" as a cast.
 
-The rule for init_declarator_list now calls the new function
-beginDeclaratorScope() at each comma. It adds the declarator before the
-comma with prepareDeclarationSymbol() and addSymChain(), and both
-functions skip that declarator at the end of the declaration. Functions
-are added like objects, so the later declarators can name them, as in
-"struct P h (void), c[1] = {h ()}, *q = &*c;". Typedef names are added
-at the end of the declaration as before. A declarator whose identifier
-an earlier declarator of the declaration declares also waits for the
-end, and so do the declarators after it. The declarations of K&R
-parameters have their own list rule, because their declarators are not
-added to the symbol table.
+Add a mid-rule action at each ',' in init_declarator_list in src/SDCC.y
+that calls a new function beginDeclaratorScope() in src/SDCCsymt.c. Have
+beginDeclaratorScope() run prepareDeclarationSymbol() and addSymChain()
+on the declarator preceding the comma and mark the symbol with a new
+isdeclared flag in struct symbol. Skip symbols with isdeclared set in
+both functions so each declarator is processed once. Because
+addSymChain() inspects initializers (for array lengths and
+duplicate-definition checks), beginDeclaratorScope() runs at the comma
+rather than before a declarator's own initializer. Defer two kinds of
+declarators until the end of the declaration: typedef declarations,
+because enclosing declaration rules call allocVariables() on typedef
+names before addSymChain(), and any declarator that repeats a name from
+earlier in the same declaration (along with any declarators following
+it), so that addSymChain() receives both symbols in one chain when
+unlinking the earlier entry at file scope and processes the remaining
+declarators in order. Split K&R parameter lists into a new
+kr_init_declarator_list rule without the action, since kr_declaration
+does not enter parameter declarators into the symbol table at that
+point.
 
-At file scope, extern is the default for a function, and the rule for
-an external declaration sets it for the first declarator before it
-calls addSymChain(). beginDeclaratorScope() now sets it for a function
-that is the first declarator. The rule does not set it again for that
-function, because addSymChain() clears extern for a function that has
-a definition.
+Enter function declarators at the comma just like objects, so subsequent
+declarators in the same declaration can call those functions or use '&*'
+and typeof on the functions and on objects declared after them (for
+example, "struct P h (void), c[1] = {h ()}, *q = &*c;"). At file scope,
+external_declaration sets SPEC_EXTR (default extern) on the first
+declarator of a non-static function declaration before calling
+addSymChain(). Have beginDeclaratorScope() set SPEC_EXTR on such a first
+declarator before calling addSymChain(), and skip that assignment in
+external_declaration when isdeclared is set, so external_declaration
+does not re-set SPEC_EXTR after addSymChain() has cleared the flag to
+match a prior non-extern declaration or definition.
 
-Adds tests/declarator-scope.c to the regression tests and to the
-valdiag tests.
+Add runtime tests for declarator scope across multiple declarators in
+support/regression/tests/declarator-scope.c and diagnostic tests for
+mixed function and object declarations in
+support/valdiag/tests/declarator-scope.c.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCC.y                                  |  27 ++-
- src/SDCCsymt.c                              |  53 +++++
+ src/SDCCsymt.c                              |  52 +++++
  src/SDCCsymt.h                              |   2 +
- support/regression/tests/declarator-scope.c | 222 ++++++++++++++++++++
- support/valdiag/tests/declarator-scope.c    |  93 ++++++++
- 5 files changed, 393 insertions(+), 4 deletions(-)
+ support/regression/tests/declarator-scope.c | 216 ++++++++++++++++++++
+ support/valdiag/tests/declarator-scope.c    |  90 ++++++++
+ 5 files changed, 383 insertions(+), 4 deletions(-)
  create mode 100644 support/regression/tests/declarator-scope.c
  create mode 100644 support/valdiag/tests/declarator-scope.c
 
 diff --git a/src/SDCC.y b/src/SDCC.y
-index 799b59d8c..1ead0b5e2 100644
+index dfbc74080..bf5873970 100644
 --- a/src/SDCC.y
 +++ b/src/SDCC.y
 @@ -143,7 +143,7 @@ static void checkTagKind (symbol *tag, int kind);
@@ -58,39 +80,39 @@ index 799b59d8c..1ead0b5e2 100644
  %type <sym> declaration_after_statement
  %type <sym> declarator2_function_attributes if switch while do for critical
  %type <sym> addressmod
-@@ -598,7 +598,15 @@ declaration_specifiers_
+@@ -598,7 +598,14 @@ declaration_specifiers_
  
  init_declarator_list
     : init_declarator
 -   | init_declarator_list ',' init_declarator      { $3->next = $1; $$ = $3;}
 +   | init_declarator_list ','
 +      {
-+         /* The scope of an identifier includes the declarators that follow its own. The */
-+         /* actions for typeof and &* and the lexer look up identifiers during the parse, */
-+         /* so the declarator is added to the symbol table before the next one is parsed. */
-+         /* $0 is the declaration_specifiers. */
++         /* Enter the completed declarator into the symbol table before parsing the */
++         /* next one, so parse-time lookups (typeof, &*, constant initializers, and */
++         /* lexer typedef checks) find that symbol. $0 holds declaration_specifiers. */
 +         $1 = beginDeclaratorScope ($<lnk>0, $1);
 +      }
 +     init_declarator      { $4->next = $1; $$ = $4;}
     ;
  
  init_declarator
-@@ -2656,8 +2664,13 @@ external_declaration
+@@ -2654,8 +2661,14 @@ external_declaration
                 * default. Thus, if this function isn't
                 * explicitly marked static, mark it
                 * extern.
-+               * beginDeclaratorScope() has set it for a
-+               * function that it added. addSymChain() clears
-+               * extern when the symbol of an earlier
-+               * declaration does not have it, as after a
-+               * definition, so it is not set again.
++               * Skip functions already handled by
++               * beginDeclaratorScope(): that helper
++               * already applied the default extern,
++               * and addSymChain() may since have
++               * cleared extern to match an earlier
++               * non-extern declaration or definition.
                 */
 -              if ($1->etype && IS_SPEC($1->etype) && !SPEC_STAT($1->etype))
 +              if ($1->etype && IS_SPEC($1->etype) && !SPEC_STAT($1->etype) && !$1->isdeclared)
                  {
                    SPEC_EXTR($1->etype) = 1;
                  }
-@@ -3261,7 +3274,7 @@ declaration_list
+@@ -3257,7 +3270,7 @@ declaration_list
  //  void f(x) [[attribute]] int x; {}
  // it would be unclear if the attribute applies to the type of f vs. the declaration of x.
  kr_declaration
@@ -99,11 +121,11 @@ index 799b59d8c..1ead0b5e2 100644
        {
           /* add the specifier list to the id */
           symbol *sym1 = prepareDeclarationSymbol (NULL, $1, $2);
-@@ -3270,6 +3283,12 @@ kr_declaration
+@@ -3266,6 +3279,12 @@ kr_declaration
        }
     ;
  
-+// The declarators of parameters are not added to the symbol table here.
++// K&R parameter declarators are not entered into the symbol table during parsing.
 +kr_init_declarator_list
 +   : init_declarator
 +   | kr_init_declarator_list ',' init_declarator      { $3->next = $1; $$ = $3;}
@@ -113,7 +135,7 @@ index 799b59d8c..1ead0b5e2 100644
     : kr_declaration
       {
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index e7112073f..77a42ef5f 100644
+index 00546aa59..83bc4f240 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
 @@ -1610,6 +1610,9 @@ addSymChain (symbol **symHead)
@@ -126,7 +148,7 @@ index e7112073f..77a42ef5f 100644
        changePointer (sym->type);
        checkTypeSanity (sym->etype, sym->name);
  #if 0
-@@ -6393,6 +6396,9 @@ prepareDeclarationSymbol (attribute *attr, sym_link *declSpecs, symbol *initDecl
+@@ -6388,6 +6391,9 @@ prepareDeclarationSymbol (attribute *attr, sym_link *declSpecs, symbol *initDecl
  
    for (sym1 = sym = reverseSyms (initDeclList); sym != NULL; sym = sym->next)
      {
@@ -136,16 +158,15 @@ index e7112073f..77a42ef5f 100644
        sym_link *lnk = copyLinkChain (declSpecs);
        sym_link *l0 = NULL, *l1 = NULL, *l2 = NULL;
        /* check illegal declaration */
-@@ -6491,3 +6497,50 @@ prepareDeclarationSymbol (attribute *attr, sym_link *declSpecs, symbol *initDecl
+@@ -6486,3 +6492,49 @@ prepareDeclarationSymbol (attribute *attr, sym_link *declSpecs, symbol *initDecl
  
    return sym1;
  }
 +
 +/*-------------------------------------------------------------------*/
-+/* beginDeclaratorScope - add the last declarator of a list that is  */
-+/*                        in reverse order to the symbol table,      */
-+/*                        before the declarators that follow it are  */
-+/*                        parsed                                     */
++/* beginDeclaratorScope - enter the head declarator of a reversed    */
++/*                        init-declarator list into the symbol table */
++/*                        before subsequent declarators are parsed   */
 +/*-------------------------------------------------------------------*/
 +symbol *
 +beginDeclaratorScope (sym_link *declSpecs, symbol *initDeclList)
@@ -154,32 +175,32 @@ index e7112073f..77a42ef5f 100644
 +  symbol *next = sym->next;
 +  symbol *earlier;
 +
-+  /* The rules that use a declaration process typedef names before they call
-+     addSymChain(), so these wait for the end of the declaration. */
++  /* Enclosing declaration rules call allocVariables() on typedef names before
++     addSymChain(), so defer typedefs until the end of the declaration. */
 +  if (IS_TYPEDEF (getSpec (declSpecs)))
 +    return initDeclList;
 +  for (earlier = next; earlier; earlier = earlier->next)
 +    {
-+      /* A declarator after a declarator that waits also waits, so that addSymChain()
-+         gets these declarators in their order. */
++      /* Once an earlier declarator has been deferred, defer this one too so
++         addSymChain() processes the remaining declarators in order. */
 +      if (!earlier->isdeclared)
 +        return initDeclList;
-+      /* addSymChain() takes the first of two declarators of one identifier out of the
-+         list, so it needs both of them in one list. */
++      /* At file scope, when two declarators share a name, addSymChain() unlinks
++         the earlier symbol from the chain, so both symbols must stay in one list. */
 +      if (!strcmp (earlier->name, sym->name))
 +        return initDeclList;
 +    }
 +
 +  sym->next = NULL;
 +  prepareDeclarationSymbol (NULL, declSpecs, sym);
-+  /* The rule for an external declaration sets extern, which is the default for a
-+     function at file scope, for the first declarator before it calls addSymChain().
-+     A first declarator that is added here needs it now. */
++  /* Match external_declaration: apply default extern to a non-static
++     file-scope function when it is the first declarator, before addSymChain()
++     checks it against any earlier declaration. */
 +  if (!sym->level && !next && IS_FUNC (sym->type) && IS_SPEC (sym->etype) && !SPEC_STAT (sym->etype))
 +    SPEC_EXTR (sym->etype) = 1;
 +  addSymChain (&sym);
-+  /* addSymChain() takes a symbol out of the list when it declares an identifier of
-+     this block again. */
++  /* addSymChain() removes sym from the single-element chain when sym
++     redeclares an identifier already declared in this block. */
 +  if (!sym)
 +    return next;
 +  sym->isdeclared = 1;
@@ -188,14 +209,14 @@ index e7112073f..77a42ef5f 100644
 +  return initDeclList;
 +}
 diff --git a/src/SDCCsymt.h b/src/SDCCsymt.h
-index 14770866c..6edbc2f22 100644
+index d986eb515..d1bd73e0e 100644
 --- a/src/SDCCsymt.h
 +++ b/src/SDCCsymt.h
 @@ -342,6 +342,7 @@ typedef struct symbol
    unsigned udChked:1;               /* use def checking has been already done */
    unsigned generated:1;             /* code generated (function symbols only) */
    unsigned isinscope:1;             /* is in scope */
-+  unsigned isdeclared:1;            /* is processed by beginDeclaratorScope () */
++  unsigned isdeclared:1;            /* already entered by beginDeclaratorScope() */
    unsigned anonunionalias:1;        /* promoted out of an anonymous union, but not part of
                                         its first alternative: aliases storage initialized
                                         through that alternative (set in promoteAnonStructs,
@@ -209,22 +230,16 @@ index 14770866c..6edbc2f22 100644
  extern void printFromToType (sym_link *, sym_link *);
 diff --git a/support/regression/tests/declarator-scope.c b/support/regression/tests/declarator-scope.c
 new file mode 100644
-index 000000000..7bd0a8211
+index 000000000..f09ba3bf8
 --- /dev/null
 +++ b/support/regression/tests/declarator-scope.c
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,216 @@
 +/* declarator-scope.c
-+   The scope of an identifier includes the declarators that follow its own in
-+   the same declaration. The parser looks up identifiers before the
-+   declaration ends for the operand of &* and of typeof and for the
-+   initializers of compound literals and of constexpr objects, and the lexer
-+   looks them up to tell typedef names from other identifiers. The earlier
-+   declarators have to be in the symbol table by then. Otherwise the
-+   identifier is undefined there, or an object or a typedef name of an
-+   enclosing scope is used in its place. The array lengths and the
-+   initializers of the declarators after a function can call that function,
-+   and a function among the declarators is in the symbol table for the later
-+   ones like an object.
++   Verify that each declarator in a declaration enters scope before later
++   declarators in the same declaration are parsed. Covers &* and typeof
++   operands, compound-literal and constexpr initializers, shadowing of outer
++   objects, parameters, and typedef names, and declarations that mix
++   functions with objects.
 + */
 +
 +#include <testfwk.h>
@@ -243,7 +258,7 @@ index 000000000..7bd0a8211
 +static int a[4] = {10, 20, 30, 40};
 +static struct s st = {5};
 +
-+/* The declarations in the tests hide these. */
++/* Local declarations in the tests below shadow these outer names. */
 +static long v = 7;
 +typedef int T;
 +
@@ -336,7 +351,7 @@ index 000000000..7bd0a8211
 +testTypedefName (void)
 +{
 +  {
-+    /* T is an object in the second initializer, and (T) does not start a cast. */
++    /* T names the local object in the second initializer, so (T) + 1 is addition rather than a cast. */
 +    unsigned char T = 2, n = (T) + 1;
 +
 +    ASSERT (n == 3);
@@ -379,8 +394,8 @@ index 000000000..7bd0a8211
 +void
 +testFunction (void)
 +{
-+  /* The declarators after a function call it in a brace list, in an array
-+     length, and in an initializer. */
++  /* Later declarators call functions declared earlier in the same declaration
++     within a brace initializer, an array length, and a scalar initializer. */
 +  struct s *getStruct (void), c[1] = {*getStruct ()}, d = {6};
 +  int *p = a + 1, *q = &*p, getInt (void), n[sizeof (getInt ())], k = getInt (), m = 4;
 +
@@ -404,7 +419,7 @@ index 000000000..7bd0a8211
 +  return a + 2;
 +}
 +
-+/* At file scope, extern is the default for the functions. */
++/* File-scope functions default to extern when no storage class is given. */
 +int fileFirst (void), fb[2] = {7, 8}, fileSecond (void), *fq = &*fb;
 +
 +int
@@ -422,8 +437,8 @@ index 000000000..7bd0a8211
 +void
 +testFunctionScope (void)
 +{
-+  /* &* names an object between two functions, an array after a function, and
-+     a call of the function that the declarator before it declares. */
++  /* Apply &* to an object declared between two functions, an array after a
++     function, and a call to a function declared in the previous declarator. */
 +  int getInt (void), *p = a + 1, getTwo (void), *q = &*p, k = getInt () + getTwo ();
 +  struct s *getStruct (void), c[1] = {*getStruct ()}, *sq = &*c;
 +  int *getPointer (void), *r = &*getPointer ();
@@ -437,18 +452,16 @@ index 000000000..7bd0a8211
 +}
 diff --git a/support/valdiag/tests/declarator-scope.c b/support/valdiag/tests/declarator-scope.c
 new file mode 100644
-index 000000000..70e224482
+index 000000000..702ba75d9
 --- /dev/null
 +++ b/support/valdiag/tests/declarator-scope.c
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,90 @@
 +/* declarator-scope.c
 +
-+   A declaration can declare a function and, in the declarators after it,
-+   objects that call the function in an array length or in an initializer.
-+   The function is declared at these calls, so the compiler does not report
-+   an implicit declaration or an undefined identifier. The function and the
-+   objects after it are also declared where the parser looks up an identifier
-+   before the declaration ends, as for the operand of &*.
++   Check that a declaration mixing function and object declarators compiles
++   without diagnostics when later declarators call an earlier function in an
++   initializer or array length, or apply &* to a function call or an earlier
++   object.
 + */
 +
 +struct pair
@@ -456,7 +469,7 @@ index 000000000..70e224482
 +  char x, y;
 +};
 +
-+/* a brace list for an array of structs */
++/* Call earlier function declarators inside brace initializers for struct arrays. */
 +#ifdef TEST1
 +void f (void)
 +{
@@ -468,7 +481,7 @@ index 000000000..70e224482
 +}
 +#endif
 +
-+/* an array length */
++/* Use an earlier function declarator in a block-scope array length. */
 +#ifdef TEST2
 +void f (void)
 +{
@@ -478,13 +491,13 @@ index 000000000..70e224482
 +}
 +#endif
 +
-+/* an array length at file scope */
++/* Use an earlier function declarator in a file-scope array length. */
 +#ifdef TEST3
 +int g (void), a[sizeof (g ())], n = sizeof (g ()), m;
 +#endif
 +
-+/* Warning 378 is disabled by default. Its check reads the initializers of
-+   pointers. */
++/* Enable warning 378 (off by default), which inspects pointer initializers
++   that reference an earlier function declarator. */
 +#ifdef TEST4
 +#ifdef __SDCC
 +#pragma enable_warning 378
@@ -500,9 +513,8 @@ index 000000000..70e224482
 +}
 +#endif
 +
-+/* &* looks up its operand during the parse. The operand is an object between
-+   two functions, an array after a function, or a call of the function that
-+   the declarator before it declares. */
++/* Apply &* during parsing to an object between two functions, an array after
++   a function, and a call to the preceding function declarator. */
 +#ifdef TEST5
 +static int a[4];
 +
@@ -518,8 +530,8 @@ index 000000000..70e224482
 +}
 +#endif
 +
-+/* &* after a function at file scope, where extern is the default for the
-+   function, and with static */
++/* Apply &* after file-scope function declarators, both with default extern
++   and with static. */
 +#ifdef TEST6
 +int g (void), a[4], h (void), *q = &*a;
 +static int s (void), x[2] = {1, 2}, *r = &*x;

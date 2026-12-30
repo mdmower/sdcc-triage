@@ -1,16 +1,21 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 9 Dec 2026 09:44:21 -0800
-Subject: [PATCH] [bugs #4064] Warn when an inline function has assembler code
- and a parameter its C code does not read
+Subject: [PATCH] [bugs #4064] Warn when inline function with asm has parameter
+ unused in C
 
-expandInlineFuncs() replaces the calls of an inline function with the
-function's body. The parameters are variables of the calling function
-there, and the calls do not pass their arguments by the calling
-convention. Assembler code in the body cannot take an argument from a
-register or from the stack at such calls. Where sdcc inlines this mcs51
-function, it stores the value that DPL has in the calling function, and
-not the argument:
+When expandInlineFuncs() in src/SDCCast.c inlines a call, it replaces
+the call with a block containing the callee's body and assigns each
+argument to a local variable in the caller. Because no real call occurs,
+the target's calling convention never runs, so parameter registers and
+parameter storage locations do not receive the arguments. If the
+function's C code never reads a parameter, the optimizer eliminates the
+dead assignment along with the argument computation. Any inline
+assembler in the body that expects to read the argument from a register
+or stack slot therefore sees whatever value happens to be there instead.
+On mcs51, which passes a one-byte first parameter in DPL, inlining the
+following function stores whatever value the caller happens to have in
+DPL rather than the passed argument:
 
     inline void put (unsigned char x)
     {
@@ -20,36 +25,55 @@ not the argument:
       __asm__("movx @dptr, a");
     }
 
-createFunction() now gives warning 385 (W_INLINE_ASM_PARM) for each
-parameter that the C code of such a function does not use, or uses only
-in a cast to void. The warning is for the definitions of functions that
-are inline, do not have variable arguments, and contain assembler code
-of their own. Functions that have assembler code only from the inline
-functions that they call do not get the warning. The generated code
-does not change.
+Add warning 385 (W_INLINE_ASM_PARM in src/SDCCerr.h and src/SDCCerr.c)
+and emit it from createFunction() in src/SDCCast.c for each parameter of
+a non-variadic inline function that contains inline assembler directly
+when the function's C code does not use that parameter outside a cast to
+void. Implement the checks with two helpers in src/SDCCast.c:
+astHasInlineAsm() looks for an INLINEASM node before expandInlineFuncs()
+runs on the body, and astUsesParm() searches for the parameter symbol
+after resolveSymbols() while ignoring "(void)x" casts. Checking
+astHasInlineAsm() before expandInlineFuncs() runs ensures that assembler
+pulled in from called inline functions does not trigger the warning, and
+keeping that check inside the !name->funcTree guard prevents a duplicate
+warning when createExternalDefinition() re-enters createFunction() for a
+later declaration. Any C use other than a cast to void, including
+assigning to the parameter or taking "sizeof x", suppresses the warning.
 
-Adds valdiag/tests/bug-4064.c.
+Leave inlining and generated code unchanged; refusing to inline an
+inline-only definition would break linking because sdcc does not emit
+code for an inline definition that is neither static nor extern. As a
+heuristic that does not inspect the assembler text, the warning also
+fires when the assembler does not rely on the unused parameter, and
+stays silent when C code uses the parameter even if the assembler still
+reads a parameter register.
+
+Add support/valdiag/tests/bug-4064.c covering inline functions that
+should trigger warning 385 (including static inline definitions,
+__asm ... __endasm blocks, shadowed parameter names, and a later extern
+declaration) and negative cases where C code uses the parameter, the
+function is not inlined (non-inline or variadic), or the function has no
+inline assembler directly in its body.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCast.c                    |  62 +++++++-
+ src/SDCCast.c                    |  59 +++++++-
  src/SDCCerr.c                    |   2 +
  src/SDCCerr.h                    |   1 +
- support/valdiag/tests/bug-4064.c | 241 +++++++++++++++++++++++++++++++
- 4 files changed, 305 insertions(+), 1 deletion(-)
+ support/valdiag/tests/bug-4064.c | 238 +++++++++++++++++++++++++++++++
+ 4 files changed, 299 insertions(+), 1 deletion(-)
  create mode 100644 support/valdiag/tests/bug-4064.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index b07ab2481..ca5353d7c 100644
+index b34a81b06..fab64275b 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -8880,6 +8880,48 @@ expandInlineFuncs (ast * tree, ast * block)
+@@ -8877,6 +8877,46 @@ expandInlineFuncs (ast * tree, ast * block)
      }
  }
  
 +/*-----------------------------------------------------------------*/
-+/* astHasInlineAsm - return true if the ast has inline assembler   */
-+/*                   code                                          */
++/* astHasInlineAsm - check whether tree contains an INLINEASM node */
 +/*-----------------------------------------------------------------*/
 +static bool
 +astHasInlineAsm (ast * tree)
@@ -64,9 +88,8 @@ index b07ab2481..ca5353d7c 100644
 +}
 +
 +/*-----------------------------------------------------------------*/
-+/* astUsesParm - return true if the ast uses the parameter. Casts  */
-+/*               of the parameter to void are not uses. The        */
-+/*               symbols of the ast must be resolved.              */
++/* astUsesParm - check whether tree references parm, ignoring void */
++/*               casts; caller must run resolveSymbols() first     */
 +/*-----------------------------------------------------------------*/
 +static bool
 +astUsesParm (ast * tree, symbol * parm)
@@ -92,7 +115,7 @@ index b07ab2481..ca5353d7c 100644
  /*------------------------------------------------------------*/
  /* createFunctionDecl - Handle all of a function declaration  */
  /*                      except for the function body.         */
-@@ -8953,6 +8995,7 @@ createFunction (symbol * name, ast * body)
+@@ -8950,6 +8990,7 @@ createFunction (symbol * name, ast * body)
    int stack = 0;
    sym_link *fetype;
    iCode *piCode = NULL;
@@ -100,27 +123,26 @@ index b07ab2481..ca5353d7c 100644
  
    if (!name)
      return NULL;
-@@ -9002,7 +9045,11 @@ createFunction (symbol * name, ast * body)
+@@ -8999,7 +9040,11 @@ createFunction (symbol * name, ast * body)
    inlineState.count = 0;
-   /* The body from createExternalDefinition() is a copy of funcTree, where the calls of inline functions are expanded already */
+   /* A body from createExternalDefinition() comes from funcTree, where inline calls are already expanded. */
    if (!name->funcTree)
 -    expandInlineFuncs (body, NULL);
 +    {
-+      /* The test is for the function's own assembler code, before expandInlineFuncs() adds the code of other inline functions */
++      /* Check before expandInlineFuncs() so assembler inlined from callees does not trigger the warning. */
 +      asmParms = FUNC_ISINLINE (name->type) && !IFFUNC_HASVARARGS (name->type) && astHasInlineAsm (body);
 +      expandInlineFuncs (body, NULL);
 +    }
  
    gatherImplicitVariables (body, NULL); /* move implicit variables into blocks */
  
-@@ -9025,6 +9072,19 @@ createFunction (symbol * name, ast * body)
+@@ -9022,6 +9067,18 @@ createFunction (symbol * name, ast * body)
    SNPRINTF (name->rname, sizeof (name->rname), "%s%s", port->fun_prefix, name->name);
  
    body = resolveSymbols (body); /* resolve the symbols */
 +
-+  /* Calls that expandInlineFuncs() replaces with the function's body do not pass arguments by
-+     the calling convention. Only assembler code can use parameters that C code does not read,
-+     and that code cannot get the arguments at such calls. */
++  /* Inlined calls bypass the calling convention, so inline assembler cannot read
++     arguments from registers or the stack. Warn on parameters unused in C code. */
 +  if (asmParms)
 +    {
 +      value *args;
@@ -147,34 +169,32 @@ index 7ca247e55..e834506aa 100644
  
  /* -------------------------------------------------------------------------------
 diff --git a/src/SDCCerr.h b/src/SDCCerr.h
-index 3aaa6758c..2c160f8e7 100644
+index 3aaa6758c..669342a2e 100644
 --- a/src/SDCCerr.h
 +++ b/src/SDCCerr.h
 @@ -414,6 +414,7 @@ enum {
    E_VLA_COMPOUND_LITERAL       = 382, // compound literal cannot have variable length array type
    E_VMT_LINKAGE                 = 383, // identifier with linkage cannot have variably modified type
    E_VMT_MEMBER                  = 384, // structure or union member cannot have variably modified type
-+  W_INLINE_ASM_PARM             = 385, // inline function contains assembler code and has a parameter that its C code does not read
++  W_INLINE_ASM_PARM             = 385, // inline function with assembler code has parameter unused in C
    // If you get a merge conflict here, some #pragma disable_warning in support/valdiag and support/regression will likely need to be adapted to the resolution. Check there!
  
    // don't touch this!
 diff --git a/support/valdiag/tests/bug-4064.c b/support/valdiag/tests/bug-4064.c
 new file mode 100644
-index 000000000..ebdd46ef5
+index 000000000..d9dd11d1e
 --- /dev/null
 +++ b/support/valdiag/tests/bug-4064.c
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,238 @@
 +/* bug-4064.c
 +
-+   sdcc replaces the calls of an inline function with the function's body, and
-+   the calling convention does not apply to these calls. Assembler code in the
-+   body then cannot take an argument from a register or from the stack. sdcc
-+   warns about inline functions that contain assembler code and have a
-+   parameter that their C code does not read.
++   Verify that sdcc warns on inline functions containing inline assembler
++   when a parameter is unused in C code (or only cast to void), since
++   inlined calls do not apply the calling convention.
 + */
 +
 +#ifdef TEST1
-+/* The function from the report */
++/* Two void-cast parameters in a called inline function with inline assembler. */
 +inline void gotoxy (unsigned char x, unsigned char y) /* WARNING(SDCC) */
 +{
 +  (void)x;
@@ -189,7 +209,7 @@ index 000000000..ebdd46ef5
 +#endif
 +
 +#ifdef TEST2
-+/* A parameter that the body does not name */
++/* Parameter not referenced anywhere in the body. */
 +#ifdef __SDCC
 +#pragma disable_warning 85
 +#endif
@@ -200,7 +220,7 @@ index 000000000..ebdd46ef5
 +#endif
 +
 +#ifdef TEST3
-+/* C code reads one of the two parameters. */
++/* One parameter used in C code and another only cast to void. */
 +unsigned char g;
 +
 +inline void f (unsigned char x, unsigned char y) /* WARNING(SDCC) */
@@ -212,8 +232,8 @@ index 000000000..ebdd46ef5
 +#endif
 +
 +#ifdef TEST4
-+/* A static function, assembler code in a loop, and the format with __asm and
-+   __endasm */
++/* Static inline function, inline assembler nested in a loop,
++   and __asm/__endasm syntax. */
 +static inline void f1 (unsigned char x) /* WARNING(SDCC) */
 +{
 +  (void)x;
@@ -247,8 +267,8 @@ index 000000000..ebdd46ef5
 +#endif
 +
 +#ifdef TEST5
-+/* A variable of an inner block and a parameter of another inline function
-+   have the name of the parameter. */
++/* A local variable shadowing the parameter and an inlined callee
++   parameter of the same name must not count as uses. */
 +unsigned char g;
 +
 +inline unsigned char twice (unsigned char x)
@@ -269,7 +289,7 @@ index 000000000..ebdd46ef5
 +#endif
 +
 +#ifdef TEST6
-+/* A later declaration with extern generates the external definition. */
++/* Later extern declaration emits the function without a second warning. */
 +inline void f (unsigned char x) /* WARNING(SDCC) */
 +{
 +  (void)x;
@@ -285,7 +305,7 @@ index 000000000..ebdd46ef5
 +#endif
 +
 +#ifdef TEST7
-+/* C code reads the parameter. */
++/* Parameters used in C expressions and control flow; no warning expected. */
 +unsigned char g;
 +unsigned char h (unsigned char);
 +
@@ -371,8 +391,7 @@ index 000000000..ebdd46ef5
 +#endif
 +
 +#ifdef TEST8
-+/* sdcc does not inline functions without inline and functions with variable
-+   arguments. */
++/* Non-inline and variadic functions are not inlined; no warning expected. */
 +void f1 (unsigned char x)
 +{
 +  (void)x;
@@ -387,8 +406,8 @@ index 000000000..ebdd46ef5
 +#endif
 +
 +#ifdef TEST9
-+/* Functions without assembler code of their own, and a function without
-+   parameters */
++/* Inline functions with no parameters, no inline assembler, or inline
++   assembler only from a callee; no warning expected. */
 +inline void wait (void)
 +{
 +  __asm__("nop");

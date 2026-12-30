@@ -1,14 +1,18 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Thu, 12 Nov 2026 14:03:36 -0800
-Subject: [PATCH] [bugs #3701] Accept a second declaration of an identifier
- with linkage in a block
+Subject: [PATCH] [bugs #3701] Allow redeclaring identifiers with linkage at
+ block scope
 
-addSymChain() rejected every declaration that named an identifier of
-the same block again, with error 91 when one of the two declarations
-was extern. C11 6.7 paragraph 3 limits identifiers without linkage to
-one declaration in a scope. Objects that are declared extern and
-functions have linkage, so
+addSymChain() in src/SDCCsymt.c has two bugs that reject valid
+block-scope declarations of identifiers with linkage.
+
+First, whenever the current block already has a symbol with the same
+name and the new symbol is not a parameter, addSymChain() flags an error
+without checking linkage. Under C11 6.7 paragraph 3, the restriction
+against multiple declarations in the same scope applies only to
+identifiers with no linkage. Objects declared extern and functions have
+linkage, so code such as
 
     void f (void)
     {
@@ -16,26 +20,33 @@ functions have linkage, so
       extern const uint8_t * const name_data[];
     }
 
-is valid.
+is valid, yet SDCC rejects the second declaration with error 91.
 
-addSymChain() now treats two such declarations in a block like two
-declarations at file scope. It completes the array length and the
-prototype in both types and compares the types. The symbol of the
-first declaration stays in the symbol table, because resolveSymbols()
-finds the symbol for an expression by level, block, and sequence
-point, and expressions between the two declarations need it.
-addSymChain() takes the symbol of the second declaration out of the
-chain. The actions of the two declaration_list rules now add the chain
-to the list of the block after that call. A second declaration that
-has an initializer gets error 91 as before.
+When both symbols have IS_EXTERN set on their specifier (etype) and the
+second declaration has no initializer, handle the pair through the
+existing file-scope path, which merges array lengths and function
+prototypes and checks compatibility with compareTypeExact(). Because
+prepareDeclarationSymbol() also sets IS_EXTERN on etype for block-scope
+function declarations without a storage-class specifier, the same path
+covers both extern objects and functions. Keep error 91 for
+redeclarations that have an initializer. Keep the first declaration's
+symbol in the symbol table, because resolveSymbols() locates symbols by
+level, block, and sequence point and expressions between the two
+declarations rely on that earlier symbol; unlink the second symbol from
+the chain passed to addSymChain(). Update the two declaration_list rules
+in src/SDCC.y to call addSymChain() before appending a declaration's
+symbol chain to the block list, and refresh $$ from $1 in the first rule
+in case addSymChain() removes the head of the chain.
 
-addSymChain() read the extern flag from the first link of the type
-when it tested for a visible declaration without linkage. That link
-has the flag only when the type does not have a declarator, so a
-block-scope extern declaration of an array, a pointer, or a function
-counted as a declaration without linkage. addSymChain() then compared
-the type of a further extern declaration exactly with the type at file
-scope. For
+Second, when testing whether a declaration with no linkage is visible
+for a block-scope extern declaration, addSymChain() checks
+IS_EXTERN (csym->type) instead of IS_EXTERN (csym->etype). Because
+csym->type is the first link in the type chain, it carries the
+storage-class specifier only when there is no declarator. Any visible
+block-scope extern declaration of an array, pointer, or function is
+therefore misclassified as having no linkage, so addSymChain() compares
+the new declaration against the file-scope declaration with
+compareTypeExact(). In
 
     int a[2];
 
@@ -48,31 +59,34 @@ scope. For
       }
     }
 
-the inner declaration got error 91, and so did a second declaration
-in the block of the first one. The flag is now read from the
-specifier.
+the inner declaration fails with error 91 because "extern int a[];" does
+not match "int a[2];" exactly, and a repeated declaration in the same
+block fails the same way. Read IS_EXTERN from csym->etype instead.
 
-Adds tests/bug-3701.c to the regression suite and to valdiag.
+Add regression tests in support/regression/tests/bug-3701.c and
+diagnostic tests in support/valdiag/tests/bug-3701.c covering repeated
+block-scope extern and function declarations, nested blocks,
+incompatible types, and conflicts with local variables and parameters.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCC.y                          |  10 ++-
- src/SDCCsymt.c                      |  18 ++++-
- support/regression/tests/bug-3701.c | 108 ++++++++++++++++++++++++++++
- support/valdiag/tests/bug-3701.c    |  94 ++++++++++++++++++++++++
- 4 files changed, 225 insertions(+), 5 deletions(-)
+ src/SDCC.y                          |   7 +-
+ src/SDCCsymt.c                      |  22 ++++--
+ support/regression/tests/bug-3701.c | 107 ++++++++++++++++++++++++++++
+ support/valdiag/tests/bug-3701.c    |  93 ++++++++++++++++++++++++
+ 4 files changed, 223 insertions(+), 6 deletions(-)
  create mode 100644 support/regression/tests/bug-3701.c
  create mode 100644 support/valdiag/tests/bug-3701.c
 
 diff --git a/src/SDCC.y b/src/SDCC.y
-index b5c9f17fb..ce6730ae6 100644
+index b5c9f17fb..0aa259479 100644
 --- a/src/SDCC.y
 +++ b/src/SDCC.y
 @@ -3192,6 +3192,9 @@ declaration_list
           werror (E_VLA_OBJECT);
         else*/
           addSymChain(&$1);
-+       /* addSymChain() takes a symbol out of the chain when it declares an identifier of this block again */
++       /* Refresh $$ in case addSymChain() unlinked the head of $1. */
 +       if ($$)
 +         $$ = $1;
       }
@@ -86,24 +100,21 @@ index b5c9f17fb..ce6730ae6 100644
           $$ = $1;
         }
         else {
-+         /* addSymChain() takes a symbol out of the chain when it declares an identifier of this block again */
++         /* Call addSymChain() first, as it may unlink duplicates from $2. */
 +         addSymChain(&$2);
           /* get to the end of the previous decl */
           if ( $1 ) {
             $$ = sym = $1;
-@@ -3217,8 +3223,8 @@ declaration_list
-        ignoreTypedefType = 0;/*printf("2 %s %d %d\n", $1->name, IS_ARRAY ($1->type), DCL_ARRAY_VLA ($1->type));
+@@ -3218,7 +3224,6 @@ declaration_list
         if (IS_ARRAY ($2->type) && DCL_ARRAY_VLA ($2->type))
           werror (E_VLA_OBJECT);
--       else*/
+        else*/
 -         addSymChain(&$2);
-+       else
-+         addSymChain(&$2);*/
       }
     ;
  
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index 0d9d18213..b2219fd10 100644
+index bf0650de3..a6dca30c8 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
 @@ -1635,7 +1635,7 @@ addSymChain (symbol **symHead)
@@ -115,24 +126,28 @@ index 0d9d18213..b2219fd10 100644
  
            long saveLevel = sym->level;
            sym->level = 0;
-@@ -1670,8 +1670,9 @@ addSymChain (symbol **symHead)
+@@ -1668,10 +1668,10 @@ addSymChain (symbol **symHead)
+       /* if already exists in the symbol table on the same level, ignoring sublevels */
+       if ((csym = findSymWithLevel (SymbolTab, sym)) && csym->level / LEVEL_UNIT == sym->level / LEVEL_UNIT)
          {
-           /* if not formal parameter and not in file scope
-              then show symbol redefined error
+-          /* if not formal parameter and not in file scope
+-             then show symbol redefined error
 -             else check if symbols have compatible types */
 -          if (!sym->_isparm && sym->level > 0)
-+             else check if symbols have compatible types.
-+             Identifiers that have linkage can be declared in a block more than once. */
++          /* Reject redefinitions at block scope, except for parameters and
++             redeclarations with linkage that have no initializer; otherwise
++             check that the types are compatible. */
 +          if (!sym->_isparm && sym->level > 0 && !(IS_EXTERN (csym->etype) && IS_EXTERN (sym->etype) && !sym->ival))
              error = 1;
            else
              {
-@@ -1758,6 +1759,17 @@ addSymChain (symbol **symHead)
+@@ -1758,6 +1758,18 @@ addSymChain (symbol **symHead)
                continue;
              }
  
-+          /* In a block, the symbol of the first declaration stays in the symbol table with
-+             the composite type. Take the symbol of this declaration out of the chain. */
++          /* Keep the earlier block-scope symbol in the symbol table with the
++             composite type so expressions between the declarations still find
++             that symbol, and unlink this duplicate from the chain. */
 +          if (!sym->_isparm && sym->level > 0)
 +            {
 +              symPtrPtr = symHead;
@@ -147,14 +162,13 @@ index 0d9d18213..b2219fd10 100644
                if (FUNC_NONBANKED (csym->type) || FUNC_NONBANKED (sym->type))
 diff --git a/support/regression/tests/bug-3701.c b/support/regression/tests/bug-3701.c
 new file mode 100644
-index 000000000..352d728c2
+index 000000000..37d8306b4
 --- /dev/null
 +++ b/support/regression/tests/bug-3701.c
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,107 @@
 +/* bug-3701.c
-+   Identifiers that have linkage could not be declared in a block more than
-+   once. The second declaration of an object or of a function got error 91,
-+   also when a macro declared the object each time it was used.
++   Test repeated block-scope declarations of extern objects, arrays, and
++   functions, including declarations expanded from a macro.
 + */
 +
 +#include <testfwk.h>
@@ -261,15 +275,14 @@ index 000000000..352d728c2
 +}
 diff --git a/support/valdiag/tests/bug-3701.c b/support/valdiag/tests/bug-3701.c
 new file mode 100644
-index 000000000..77199f2cf
+index 000000000..7e0ccab7b
 --- /dev/null
 +++ b/support/valdiag/tests/bug-3701.c
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,93 @@
 +/* bug-3701.c
-+
-+   Identifiers that have linkage can be declared in a block more than once.
-+   The types have to be compatible, and identifiers without linkage cannot
-+   be declared again.
++   Verify diagnostics for repeated block-scope declarations of identifiers
++   with linkage, incompatible redeclarations, and conflicts with local
++   variables or parameters.
 + */
 +
 +#ifdef TEST1

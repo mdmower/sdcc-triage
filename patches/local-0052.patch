@@ -1,43 +1,52 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Thu, 3 Dec 2026 21:17:10 -0800
-Subject: [PATCH] [local #0052] ucsim: wait for console input with select()
- while the simulation is stopped
+Subject: [PATCH] [local #0052] ucsim: block on console input with select()
+ while stopped
 
-While the simulation is stopped and the program has run for more than
-2 s, cl_app::run_nogo() called loop_delay() when no console had input.
-loop_delay() sleeps for 100 ms, and input that arrived on a console
-did not end the sleep. A program that sent one command at a time
-through a pipe or a socket and waited for each answer got 10 answers
-per second.
+While a ucsim simulation is stopped and the simulator process has been
+running for more than 2 s, cl_app::run_nogo() in
+sim/ucsim/src/core/utils.src/app.cc calls loop_delay() whenever
+commander->input_avail() returns false. Because loop_delay() sleeps
+unconditionally via msleep(100), incoming console commands sit unread
+until the sleep finishes, adding up to 100 ms of latency per command.
+A client sending commands one at a time over a pipe and waiting for
+each reply is limited to 10 commands per second after the first 2 s.
 
-run_nogo() now calls cl_commander::wait_input(), which calls
-wait_inputs() with the input files of the active consoles. In fuio.cc,
-wait_inputs() calls select() on those files with a timeout of 100 ms.
-The wait ends when input arrives, and without input the loop keeps its
-rate of 10 passes per second.
+Replace the loop_delay() call in cl_app::run_nogo() with a new
+cl_commander::wait_input() method, which calls
+wait_inputs(active_inputs, 100). On POSIX systems
+(sim/ucsim/src/core/utils.src/fuio.cc), implement wait_inputs() with
+select() over the entries in the active list of type F_CHAR, F_SOCKET,
+F_LISTENER, or F_PIPE (the same types polled by cl_io::check_dev()),
+bounded by the msec timeout. Console input then wakes select()
+immediately, while an idle simulator still loops at 10 iterations per
+second.
 
-select() also reports files on which read() fails as readable, for
-example the standard input that nohup opens for writing only.
-cl_io::check_dev() records the failure in read_failed, and
-wait_inputs() leaves those files out, so that the loop does not run
-without a wait.
+Because select() also marks a descriptor readable when read() on that
+descriptor fails (for instance, a write-only standard input created by
+nohup), waiting on such a descriptor would return immediately on every
+iteration and spin the CPU. Record whether pick() failed in a new
+cl_io::read_failed flag inside cl_io::check_dev(), and omit entries with
+read_failed set or a negative file_id from the select() set in
+wait_inputs().
 
-In fwio.cc, wait_inputs() sleeps for the whole time, so ucsim for
-Windows waits 100 ms as before. The branch of cl_app::run() for an
-application without a simulator calls loop_delay() as before.
+On Windows (sim/ucsim/src/core/utils.src/fwio.cc), implement
+wait_inputs() by calling msleep(msec), preserving the existing 100 ms
+delay. Leave the loop_delay() call in the no-simulator branch of
+cl_app::run() unchanged.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  sim/ucsim/src/core/cmd.src/newcmdcl.h      |  1 +
- sim/ucsim/src/core/cmd.src/newcmdposix.cc  | 10 +++++
+ sim/ucsim/src/core/cmd.src/newcmdposix.cc  |  9 +++++
  sim/ucsim/src/core/cmd.src/newcmdposixcl.h |  1 +
  sim/ucsim/src/core/utils.src/app.cc        |  2 +-
  sim/ucsim/src/core/utils.src/fiocl.h       |  1 +
  sim/ucsim/src/core/utils.src/fuio.cc       | 45 +++++++++++++++++++++-
  sim/ucsim/src/core/utils.src/fuiocl.h      |  2 +
  sim/ucsim/src/core/utils.src/fwio.cc       |  8 ++++
- 8 files changed, 68 insertions(+), 2 deletions(-)
+ 8 files changed, 67 insertions(+), 2 deletions(-)
 
 diff --git a/sim/ucsim/src/core/cmd.src/newcmdcl.h b/sim/ucsim/src/core/cmd.src/newcmdcl.h
 index c3f17e156..a51f04f5a 100644
@@ -52,16 +61,15 @@ index c3f17e156..a51f04f5a 100644
  };
  
 diff --git a/sim/ucsim/src/core/cmd.src/newcmdposix.cc b/sim/ucsim/src/core/cmd.src/newcmdposix.cc
-index 66d0f76e2..5995ea55b 100644
+index 66d0f76e2..56aacb554 100644
 --- a/sim/ucsim/src/core/cmd.src/newcmdposix.cc
 +++ b/sim/ucsim/src/core/cmd.src/newcmdposix.cc
-@@ -575,6 +575,16 @@ cl_commander::input_avail(void)
+@@ -575,6 +575,15 @@ cl_commander::input_avail(void)
    return ret;
  }
  
-+/* The main loop waits here while the simulation is stopped, until
-+   input arrives on a console and for 100 ms at most. Call it after
-+   input_avail() returned false. */
++// Wait up to 100 ms for console input while the simulation is stopped.
++// Call only after input_avail() returns false.
 +
 +void
 +cl_commander::wait_input(void)
@@ -110,7 +118,7 @@ index 86d93ac6a..9caf46fe3 100644
  extern void msleep(int msec);
  extern void loop_delay();
 diff --git a/sim/ucsim/src/core/utils.src/fuio.cc b/sim/ucsim/src/core/utils.src/fuio.cc
-index 644d46c79..b0a775a90 100644
+index 644d46c79..1e9efa39f 100644
 --- a/sim/ucsim/src/core/utils.src/fuio.cc
 +++ b/sim/ucsim/src/core/utils.src/fuio.cc
 @@ -89,14 +89,17 @@ void deb(const char *format, ...)
@@ -144,9 +152,9 @@ index 644d46c79..b0a775a90 100644
    return ret;
  }
  
-+/* Wait until input arrives on one of the files in the list, msec at
-+   most. Call it after check_inputs() returned false, because data that
-+   a file has already buffered does not end the wait. */
++// Block in select() for up to msec milliseconds until an active descriptor
++// becomes readable. Call only after check_inputs() returns false, since
++// already-buffered input will not wake select().
 +
 +void
 +wait_inputs(class cl_list *active, int msec)
@@ -166,8 +174,8 @@ index 644d46c79..b0a775a90 100644
 +	  case F_SOCKET:
 +	  case F_LISTENER:
 +	  case F_PIPE:
-+	    // Files on which read() fails are always readable for
-+	    // select(), and the wait would end at once.
++	    // Skip descriptors where read() failed; select() still marks
++	    // them readable and would return immediately without waiting.
 +	    if (fio->file_id >= 0 && !fio->read_failed)
 +	      {
 +		FD_SET(fio->file_id, &s);
@@ -188,7 +196,7 @@ index 644d46c79..b0a775a90 100644
  msleep(int msec)
  {
 diff --git a/sim/ucsim/src/core/utils.src/fuiocl.h b/sim/ucsim/src/core/utils.src/fuiocl.h
-index c488ee638..a9555da6a 100644
+index c488ee638..5e658faf7 100644
 --- a/sim/ucsim/src/core/utils.src/fuiocl.h
 +++ b/sim/ucsim/src/core/utils.src/fuiocl.h
 @@ -43,6 +43,8 @@ class cl_io: public cl_f
@@ -196,19 +204,19 @@ index c488ee638..a9555da6a 100644
   protected:
    struct termios saved_attributes;
 + public:
-+  bool read_failed; // check_dev() could not read the file
++  bool read_failed; // true if the last read in check_dev() failed
   public:
    virtual enum file_type determine_type(void);
    virtual int close(void);
 diff --git a/sim/ucsim/src/core/utils.src/fwio.cc b/sim/ucsim/src/core/utils.src/fwio.cc
-index 23b5db2d6..12d947fcd 100644
+index 23b5db2d6..886eb8844 100644
 --- a/sim/ucsim/src/core/utils.src/fwio.cc
 +++ b/sim/ucsim/src/core/utils.src/fwio.cc
 @@ -670,6 +670,14 @@ msleep(int msec)
    Sleep(msec);
  }
  
-+/* Input on the files does not end the wait. */
++// Sleep for the full timeout without waking on input.
 +
 +void
 +wait_inputs(class cl_list *active, int msec)

@@ -1,60 +1,81 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 22 Dec 2026 23:55:45 -0800
-Subject: [PATCH] [bugs #4368] Evaluate the first operand of a conditional
- expression with equal second and third operands
+Subject: [PATCH] [bugs #4368] Do not fold ?: on side effects or unevaluated
+ type queries
 
-decorateType() replaced a conditional expression by its second operand
-when the second and the third operand were equal. In a condition it did
-the same when they were two constants of the same truth value. The
-program then did not evaluate the first operand:
+In src/SDCCast.c, the '?' case of decorateType() replaces a conditional
+expression with its second operand whenever isAstEqual() finds the
+second and third operands equal. In a boolean context (resultType is
+RESULT_TYPE_IFX or RESULT_TYPE_BOOL), an earlier block first sets the
+two arms equal if both are literals with the same truth value, so that
+the equal-arm check folds those expressions as well. Neither path checks
+the first operand for side effects or checks reduceTypeAllowed.
 
-    g () ? 42 : 42          did not call g ()
-    k++ ? 7 : 7             did not increment k
-    if (g () ? 1 : 2)       did not call g ()
+Because the first operand is discarded, its side effects never run:
 
-and it did not read a volatile first operand. The expression also had
-the type of the second operand, so _Generic selected _Bool for
-c ? b : b with a _Bool b.
+    g () ? 42 : 42      /* g () is not called */
+    k++ ? 7 : 7         /* k is not incremented */
+    if (g () ? 1 : 2)   /* g () is not called */
+    c ? 42 : 42         /* volatile c is not read */
 
-decorateType() now replaces the expression only when the first operand
-does not have a side effect and the program evaluates the expression.
-With a side effect in the first operand, and for the operand of sizeof,
-_Generic, and typeof, it keeps the conditional expression, which has the
-type that computeType() gives the two operands.
+Replacing the conditional tree with one of its arms also loses the
+operator's type conversions, so the expression keeps the arm's own type.
+For example, _Generic selects _Bool for "c ? b : b" (with _Bool b) and
+unsigned char for "c ? uc : uc" (with unsigned char uc), where C
+requires int.
 
-The two old blocks are removed as in the patch
-sdcc-4368-after-4337-v12.patch that Christopher Bazley attached to the
-ticket. That patch keeps the conditional expression in every case. Then
-return c ? (void *)0 : (void *)0; gets warning 110, and c ? x : x gets
-the code of both branches. The new block prevents both.
+Remove both unconditional replacement blocks by applying the hunk from
+sdcc-4368-after-4337-v12.patch in comment 1 of bug #4368 unchanged.
+Before the boolean-literal simplification block, add a guarded fold that
+replaces the conditional tree with one arm in the same two cases only
+when reduceTypeAllowed is true and hasSEFcalls() reports no side effects
+(calls, assignments, '++', '--', or volatile objects) in the first
+operand. Otherwise, keep the conditional tree with the type that
+computeType() produces for the two arms.
 
-The test of the patch expects the type int for c ? b : b, which needs
-the patch for bug #4337, and that patch is not in this tree.
-tests/bug-4368-2.c tests the evaluation and the types that do not
-depend on it.
+Keeping the conditional tree unconditionally in this tree, as the
+ticket's hunk does alone, causes two regressions:
+support/valdiag/tests/bug-4126.c fails with warning 110 (conditional
+flow changed by optimizer) on "return condition ? (void *)0 : (void
+*)0;" and on its two variants with one 0, and sdcc emits the comparison
+and both branches even for a side-effect-free condition such as "return
+k > 2 ? r : r;". The guarded fold avoids both problems while preserving
+side effects and leaving the tree intact for sizeof, _Generic, and
+typeof, where reduceTypeAllowed is false. When the first operand has a
+side effect and the arms are equal constants (such as "g () ? 42 : 42"),
+sdcc still prints warning 110, as with the ticket's hunk alone.
+
+Giving "c ? b : b" or "c ? uc : uc" the promoted type int also requires
+the patch in comment 11 of bug #4337, which is not in this tree. Omit
+bug-4368.c from sdcc-4368-after-4337-v12.patch because two of its
+assertions expect type int for "condition () ? b : b".
+
+Add support/regression/tests/bug-4368-2.c to test evaluation of the
+first operand when the arms are equal or are two constants of the same
+truth value in a condition, and to check sizeof and _Generic results
+that do not depend on bug #4337 (including that two _Bool arms do not
+have type _Bool).
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCast.c                         |  49 +++++++-----
- support/regression/tests/bug-4368-2.c | 111 ++++++++++++++++++++++++++
- 2 files changed, 142 insertions(+), 18 deletions(-)
+ src/SDCCast.c                         |  47 ++++++-----
+ support/regression/tests/bug-4368-2.c | 112 ++++++++++++++++++++++++++
+ 2 files changed, 141 insertions(+), 18 deletions(-)
  create mode 100644 support/regression/tests/bug-4368-2.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index c5d38c189..3f962a99c 100644
+index 4e5d55c3d..bb02f3ef8 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -6876,6 +6876,35 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -6869,6 +6869,33 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
  
        tree->right = decorateType (tree->right, resultTypeProp, reduceTypeAllowed);
  
-+      /* The value does not depend on a first operand without a side effect
-+         when the second and the third operand are equal, or when they are
-+         two constants of the same truth value in a condition. Then the
-+         operand replaces the tree. The operand's type can differ from the
-+         type of the conditional expression, so the tree stays for the
-+         operand of sizeof, _Generic, and typeof. */
++      /* Fold to one arm when the condition has no side effects and either both
++         arms match or both are constants with the same truth value in a boolean
++         context. Require reduceTypeAllowed so unevaluated type queries (sizeof,
++         _Generic, typeof) keep the conditional expression's type. */
 +      if (reduceTypeAllowed && !hasSEFcalls (tree->left))
 +        {
 +          ast *heir = NULL;
@@ -81,7 +102,7 @@ index c5d38c189..3f962a99c 100644
        if (IS_AST_LIT_VALUE (tree->right->left) && IS_AST_LIT_VALUE (tree->right->right) &&
            ((resultType == RESULT_TYPE_IFX) || (resultType == RESULT_TYPE_BOOL)))
          {
-@@ -6896,26 +6925,10 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -6889,26 +6916,10 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
                tree->right = NULL;
                return decorateType (tree, resultTypeProp, reduceTypeAllowed);
              }
@@ -112,15 +133,16 @@ index c5d38c189..3f962a99c 100644
        return tree;
 diff --git a/support/regression/tests/bug-4368-2.c b/support/regression/tests/bug-4368-2.c
 new file mode 100644
-index 000000000..29b9266b7
+index 000000000..8ef405f37
 --- /dev/null
 +++ b/support/regression/tests/bug-4368-2.c
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,112 @@
 +/* bug-4368-2.c
-+   A conditional expression with equal second and third operands did not
-+   evaluate its first operand. In a condition, one with two constants of the
-+   same truth value did not evaluate it either. The type of the expression
-+   was the type of the operand, so two _Bool operands gave a _Bool.
++   Check that a conditional expression evaluates its first operand when the
++   second and third operands are equal, or when they are constants with the
++   same truth value in a condition, and that sizeof and _Generic see the
++   conditional expression's type rather than the arm's type (so two _Bool
++   arms do not have type _Bool).
 + */
 +
 +#include <testfwk.h>
@@ -169,7 +191,7 @@ index 000000000..29b9266b7
 +  ASSERT ((--k ? uc : uc) == 200);
 +  ASSERT (k == 3);
 +
-+  /* a first operand without a side effect */
++  /* Check volatile and side-effect-free first operands. */
 +  ASSERT ((vc ? k : k) == 3);
 +  ASSERT ((k > 2 ? uc : uc) == 200);
 +  ASSERT ((k ? 6 : 6) == 6);
@@ -181,7 +203,7 @@ index 000000000..29b9266b7
 +  int r = 0;
 +
 +  calls = 0;
-+  /* two constants of the same truth value */
++  /* Check conditions with two constant arms of the same truth value. */
 +  if (cond () ? 7 : 9)
 +    r = 1;
 +  ASSERT (r == 1);

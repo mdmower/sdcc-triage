@@ -1,14 +1,46 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 23 Dec 2026 07:00:39 -0800
-Subject: [PATCH] [local #0098] Promote the bit-field operand of unary minus
- and ~
+Subject: [PATCH] [local #0098] Promote bit-fields in unary '-' and '~'
+ expressions
 
-For a bit-field operand of 9 bits or more, unary minus and ~ gave the
-result the type of the bit-field. addCast() does not cast a bit-field
-that has the size of int, so the operand was not promoted. For an
-unsigned bit-field the result was never negative, ~ changed only the
-bits of the bit-field, and sizeof (~bf.w15) got error 364.
+Under C integer promotion rules (C11 6.3.1.1), unary '-' and '~' promote
+a bit-field narrower than int or a signed bit-field of int width to int,
+and an unsigned bit-field of int width to unsigned int. In shared
+front-end code used by all ports, SDCC instead evaluates both operators
+in the bit-field's type. First, addCast() in src/SDCCast.c, which
+decorateType() calls to promote operands, returns an operand unchanged
+whenever getSize (tree->etype) >= INTSIZE. On a port with a 16-bit int,
+any bit-field of 9 to 16 bits has that size and is never promoted. For
+'~', decorateType() then copies the bit-field type onto the operator
+node with COPYTYPE, and ast2iCode() in src/SDCCicode.c computes ~x as
+x ^ mask using an all-ones mask built by valCastLiteral() in the
+operand's type; because the operand still has a bit-field type, the mask
+covers only the bit-field's width and flips only the bit-field's bits.
+For unary '-', although computeType() assigns the AST node an integer
+type, geniCodeUnaryMinus() types the UNARYMINUS iCode result from the
+operand's type.
+
+Second, even when a cast is present, geniCodeCastChecked() (called by
+geniCodeCast() in src/SDCCicode.c) omits casts where compareType()
+returns 1, which holds whenever a bit-field and the target integer type
+have the same size and signedness. The iCode operand therefore keeps its
+bit-field type for signed bit-fields of 9 to 15 bits cast to int
+(including explicit casts such as "~(int) bf.s9") and for bit-fields
+narrower than 8 bits that addCast() casts to char for an 8-bit result.
+Keeping a bit-field type on a UNARYMINUS result also misleads
+geniCodeLogic(): when comparing against a constant, geniCodeLogic()
+tests the constant against the range of the operand's type and therefore
+folds "-bf.min9 > 255" to 0 on a signed 9-bit bit-field holding -256,
+even though the expression evaluates to 1.
+
+With an int or wider result on a 16-bit int target, the fault affects
+bit-fields of 9 bits or more (bit-fields of at most 8 bits produce the
+right result, as does unary '-' on a signed bit-field when the negated
+value fits in the bit-field's range). For bit-fields narrower than 8
+bits, '~' fails when the result has 8 bits. Unary '+' and '!' are
+unaffected. On mcs51 (with default options, --model-large, or
+--model-large --stack-auto):
 
     volatile struct { unsigned w15 : 15; signed s9 : 9; unsigned a : 3; } bf = {20000, -3, 5};
     long l = -bf.w15;                   /* 45536, and -20000 is correct */
@@ -16,46 +48,62 @@ bits of the bit-field, and sizeof (~bf.w15) got error 364.
     long n = ~bf.s9;                    /* -510, and 2 is correct */
     unsigned char c = ~bf.a;            /* 2, and 250 is correct */
 
-decorateType() now casts such an operand to int, or to unsigned int for
-an unsigned bit-field of int width.
+In addition, "-bf.w15 < 0" and "~bf.w15 < 0" evaluate to 0 (with warning
+94), "sizeof (~bf.w15)" fails with error 364 ("sizeof applied to
+bit-field"), and _Generic fails to select int for "~bf.w15" or unsigned
+int for '~' of an unsigned int-width bit-field.
 
-geniCodeCast() omits a cast from a bit-field to an integer type of that
-size and signedness, so the operand of the iCode can still have the type
-of the bit-field. The mask for ~ was made for that type. So ~ of a
-signed bit-field of 9 to 15 bits changed only the bits of the bit-field,
-and so did ~ of a bit-field of less than 8 bits when the result has 8
-bits. The result of unary minus had that type, so the compiler replaced
--bf.s9 > 255 by 0, and the expression is 1 for the value -256. The mask
-and the result of unary minus now have the type of the expression.
+Add promoteBitfield() in src/SDCCast.c to wrap any V_BITFIELD operand in
+a CAST node to int, or to unsigned int when the operand is an unsigned
+V_BITFIELD whose SPEC_BLEN equals INTSIZE * 8. Call promoteBitfield() on
+the result of addCast() in decorateType() for unary '-' and '~'. Leave
+addCast() itself unchanged because binary operators and shifts also call
+it; operands that addCast() has already cast to char for an 8-bit result
+are no longer V_BITFIELD and pass through promoteBitfield() untouched.
+In src/SDCCicode.c, pass tree->ftype as a second parameter resType to
+geniCodeUnaryMinus() and use resType for the UNARYMINUS result when the
+operand still has a V_BITFIELD type. In the '~' case of ast2iCode(),
+build the all-ones mask with valCastLiteral() from tree->ftype instead
+of operandType (left). Both iCode changes ensure the expression's type
+is used even when geniCodeCastChecked() omits the cast.
+promoteBitfield() checks only V_BITFIELD, leaving _BitInt bit-fields
+(V_BITINTBITFIELD) outside this commit; unary '-' and '~' on _BitInt
+bit-fields of 9 bits or more remain broken, though building the '~' mask
+from tree->ftype does change '~' on _BitInt bit-fields narrower than 8
+bits.
 
-Adds regression test bitfield-unary.c.
+Add support/regression/tests/bitfield-unary.c covering unary '-' and '~'
+on signed and unsigned bit-fields of 1 to 15 bits and of int width (with
+long, int, and 8-bit results, in conditions, and assigned back to the
+bit-field), _Generic and sizeof checks, and unary '+' and '!' as
+controls. The _Generic check for unary '+' on an unsigned int-width
+bit-field ("+bf.full") requires the commit for local #0088.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCast.c                             |  26 ++-
+ src/SDCCast.c                             |  25 ++-
  src/SDCCicode.c                           |  15 +-
- support/regression/tests/bitfield-unary.c | 223 ++++++++++++++++++++++
- 3 files changed, 259 insertions(+), 5 deletions(-)
+ support/regression/tests/bitfield-unary.c | 222 ++++++++++++++++++++++
+ 3 files changed, 257 insertions(+), 5 deletions(-)
  create mode 100644 support/regression/tests/bitfield-unary.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 97cfba63e..814491779 100644
+index 3bce461f0..6ff1fbcac 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -3555,6 +3555,28 @@ addCast (ast * tree, RESULT_TYPE resultType, bool promote)
+@@ -3554,6 +3554,27 @@ addCast (ast * tree, RESULT_TYPE resultType, bool promote)
    return decorateType (tree, resultType, true);
  }
  
 +/*-----------------------------------------------------------------*/
-+/* promoteBitfield - casts a bit-field operand of a unary operator */
-+/*                   to int or unsigned int                        */
++/* promoteBitfield - promotes a bit-field to int or unsigned int   */
 +/*-----------------------------------------------------------------*/
 +static ast *
 +promoteBitfield (ast * tree)
 +{
 +  sym_link *newlink;
 +
-+  /* addCast() does not promote a bit-field that has the size of int */
++  /* Only promote operands left as V_BITFIELD by addCast() (size INTSIZE). */
 +  if (SPEC_NOUN (tree->etype) != V_BITFIELD)
 +    return tree;
 +
@@ -71,7 +119,7 @@ index 97cfba63e..814491779 100644
  /*-----------------------------------------------------------------*/
  /* resultTypePropagate - decides if resultType can be propagated   */
  /*-----------------------------------------------------------------*/
-@@ -5804,7 +5826,7 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -5800,7 +5821,7 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
                TETYPE (tree) = TTYPE (tree) = tree->opval.val->type;
                return tree;
              }
@@ -80,7 +128,7 @@ index 97cfba63e..814491779 100644
            TETYPE (tree) = getSpec (TTYPE (tree) = computeType (LTYPE (tree), NULL, resultType, tree->opval.op));
            TRVAL (tree) = LRVAL (tree) = 1;
            return tree;
-@@ -5997,7 +6019,7 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -5992,7 +6013,7 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
            tree->opval.val = constBoolVal (1, reduceTypeAllowed);
          }
        else
@@ -90,10 +138,10 @@ index 97cfba63e..814491779 100644
        COPYTYPE (TTYPE (tree), TETYPE (tree), LTYPE (tree));
        return tree;
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index fe9d6afb5..f37e63473 100644
+index 10b59a113..9ccb18a98 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
-@@ -3275,7 +3275,7 @@ geniCodeDerefPtr (operand *op, int lvl)
+@@ -3276,7 +3276,7 @@ geniCodeDerefPtr (operand *op, int lvl)
  /* geniCodeUnaryMinus - does a unary minus of the operand          */
  /*-----------------------------------------------------------------*/
  operand *
@@ -102,20 +150,20 @@ index fe9d6afb5..f37e63473 100644
  {
    iCode *ic;
    sym_link *optype = operandType (op);
-@@ -3283,6 +3283,12 @@ geniCodeUnaryMinus (operand * op)
+@@ -3284,6 +3284,12 @@ geniCodeUnaryMinus (operand * op)
    if (IS_LITERAL (optype))
      return operandFromLit (-floatFromVal (OP_VALUE (op)));
  
-+  /* The operand keeps the type of a bit-field when geniCodeCast() omits
-+     the cast to an integer type of that size and signedness. The result
-+     can have a value that the bit-field cannot have. */
++  /* An operand stays V_BITFIELD when geniCodeCastChecked() omits a cast to
++     an integer type of the same size and signedness. Use resType so the
++     negated result is not restricted to the bit-field's range. */
 +  if (IS_SPEC (optype) && SPEC_NOUN (optype) == V_BITFIELD)
 +    optype = resType;
 +
    ic = newiCode (UNARYMINUS, op, NULL);
    IC_RESULT (ic) = newiTempOperand (optype, 0);
    ADDTOCHAIN (ic);
-@@ -5060,7 +5066,7 @@ ast2iCode (ast * tree, int lvl)
+@@ -5054,7 +5060,7 @@ ast2iCode (ast * tree, int lvl)
          return geniCodeSubtract (geniCodeRValue (left, false),
                                   geniCodeRValue (right, false), getResultTypeFromType (tree->ftype));
        else
@@ -124,29 +172,28 @@ index fe9d6afb5..f37e63473 100644
  
      case '+':
        if (right)
-@@ -5105,7 +5111,10 @@ ast2iCode (ast * tree, int lvl)
+@@ -5098,7 +5104,10 @@ ast2iCode (ast * tree, int lvl)
  #endif
  
      case '~':
 -      return geniCodeBitwise (geniCodeRValue (left, false), operandFromValue (valCastLiteral (operandType (left), ~0ull, ~0ull), false), '^', tree->ftype);
-+      /* The operand keeps the type of a bit-field when geniCodeCast() omits
-+         the cast to an integer type of that size and signedness. The mask
-+         has the type of the result. */
++      /* Build the XOR mask from tree->ftype rather than operandType (left):
++         geniCodeCastChecked() omits casts to an integer type of the same size
++         and signedness, leaving left typed as a bit-field. */
 +      return geniCodeBitwise (geniCodeRValue (left, false), operandFromValue (valCastLiteral (tree->ftype, ~0ull, ~0ull), false), '^', tree->ftype);
  
      case '!':
        {
 diff --git a/support/regression/tests/bitfield-unary.c b/support/regression/tests/bitfield-unary.c
 new file mode 100644
-index 000000000..e08dc0191
+index 000000000..40b74d06e
 --- /dev/null
 +++ b/support/regression/tests/bitfield-unary.c
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,222 @@
 +/* bitfield-unary.c
-+   Unary minus and ~ with a bit-field operand. C promotes a bit-field that
-+   is narrower than int to int, so the result can be negative, and it can
-+   have a value that the bit-field cannot have. A bit-field of int width
-+   is promoted to int or unsigned int.
++   Tests unary '-' and '~' on bit-field operands under C integer promotions.
++   Bit-fields narrower than int promote to int, and int-width bit-fields
++   promote to int or unsigned int.
 + */
 +
 +#include <testfwk.h>
@@ -222,7 +269,7 @@ index 000000000..e08dc0191
 +  ASSERT ((long) -bf.full == (long) -ufull);
 +  ASSERT ((long) -bf.sfull == 2L);
 +
-+  /* The bit-field of 9 bits cannot have the value 256. */
++  /* Negating -256 yields 256, beyond a 9-bit signed bit-field's range. */
 +  ASSERT (-bf.min9 > 255);
 +  ASSERT (-bf.min9 == 256);
 +  ASSERT ((long) -bf.min9 == 256L);
@@ -249,7 +296,7 @@ index 000000000..e08dc0191
 +  ASSERT (-~bf.w15 == 20001);
 +  ASSERT (~-bf.w15 == 19999);
 +
-+  /* The complement of an int is not 0 for a value from 0 to INT_MAX. */
++  /* After promotion to int, ~0x7fff is non-zero (not 0 as in 15 bits). */
 +  ASSERT (~bf.m15);
 +  ASSERT (!~bf.m15 == 0);
 +  c = ~bf.m15 ? 1 : 0;
@@ -273,7 +320,7 @@ index 000000000..e08dc0191
 +  ASSERT ((long) ~bf.sfull == 1L);
 +}
 +
-+/* The compiler can do the operation in 8 bits for a result of 8 bits. */
++/* Narrow bit-fields evaluated for 8-bit char results and widened to long. */
 +void
 +testChar (void)
 +{
@@ -307,7 +354,7 @@ index 000000000..e08dc0191
 +  ASSERT ((long) -bf.one == -1L);
 +}
 +
-+/* An assignment stores the low bits of the result in the bit-field. */
++/* Unary '-' and '~' results stored back into the bit-field. */
 +void
 +testAssign (void)
 +{
@@ -330,7 +377,7 @@ index 000000000..e08dc0191
 +  ASSERT (bf.a == 5);
 +}
 +
-+/* Unary plus and ! */
++/* Unary '+' and '!' on bit-field operands. */
 +void
 +testPlusNot (void)
 +{

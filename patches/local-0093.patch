@@ -1,71 +1,98 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 23 Dec 2026 06:21:42 -0800
-Subject: [PATCH] [local #0093] Emit the string literals that const objects at
- absolute addresses name
+Subject: [PATCH] [local #0093] Emit string literals for c_abs and integer
+ initializers
 
-emitMaps() emitted statsg, and then it printed the data of c_abs, the
-map of the const objects that have an absolute address and an
-initializer. When that data is printed, stringToSymbol() makes the
-symbol of a string literal and adds it to statsg, and statsg was not
-emitted after that. With
+In src/SDCCglue.c, emitMaps() emits statsg before c_abs. The statsg map
+holds static const data and string-literal symbols in statsg->syms,
+whereas c_abs holds initialized const objects placed at an __at absolute
+address in code memory. Because stringToSymbol() creates each string
+literal's __str_N symbol and adds the symbol to statsg->syms only when
+the initializer is printed, string literals referenced solely by c_abs
+objects are added after emitStaticSeg() has already emitted statsg. With
 
     const char * const __at (0x3000) p = "abc";
 
-the data of p had the label of the string, the assembly did not define
-the label, and the linker reported an undefined global. A pointer in a
-struct or in an array, a cast of the literal, the address of an
-element, and an integer with the address of the literal had the same
-fault. It occurred on mcs51 in every model, on stm8, and on z80.
+the emitted data references __str_0, the assembly omits the label's
+definition, and the linker fails with an undefined global error. The
+same fault occurs on mcs51 (in the small, medium, large, and huge memory
+models and with --stack-auto), stm8, and z80 for pointer members of
+structs, pointer-array elements, casts of string literals,
+string-element addresses, and integers initialized with a string
+literal's address (provided no function in the file shares the literal).
 
-emitMaps() now prints the data of c_abs to a buffer before it emits
-statsg, and it appends the buffer at the place where it printed the
-data before. The order of the areas and of the .globl lines in the
-assembly stays the same. After it prints the data, it deletes from
-statsg the string literals that the data does not name, which
-initialize char arrays. noInit is set while the data is printed, so
-that a string literal that flushStatics() emitted on z80 is not added
-to statsg a second time.
-
-In a file with such an object, the numbers of the string labels can
-differ from before, because the strings of c_abs get their symbols
-first.
-
-The commit also has a condition in printIvalType() for an integer that
-is initialized with the address of an element of a string literal:
+A second fault affects printIvalType() when an integer is initialized
+with the address of a string-literal element, with or without __at:
 
     const unsigned long u = (unsigned long) &"abc"[1];
 
-Since the commit for bug #4382 the value has the symbol of the string.
-printIvalType() printed the label, did not enter the string in ccpStr,
-and on mcs51 printed 0x00 for the third byte, where a cast of a generic
-pointer to code memory has the tag 0x80. It now handles this value as
-it handles the string literal, for the integer types other than _Bool.
+Since the commit for bug #4382, initPointer() returns a value carrying
+the string literal's symbol in val->sym. Unlike a direct string-literal
+initializer, which sets strlit, the initPointer() path leaves strlit
+false. Consequently, printIvalType() prints the string's label without
+adding the string's name to ccpStr (leaving the label undefined at link
+time) and, on mcs51 where generic pointers carry a third tag byte, emits
+0x00 instead of the code-space tag GPTYPE_CODE (0x80) produced by
+runtime casts.
+
+In emitMaps(), render c_abs into a separate buffer before emitting
+statsg so that stringToSymbol() populates statsg->syms in time, then
+append the buffered output at the original c_abs position. Save publics
+around the buffered pass and merge the c_abs public symbols at the end,
+keeping area and .globl order unchanged. Increment noInit during the
+buffered pass so existing string literals that flushStatics() may
+already have emitted on z80 are not re-added to statsg->syms, while
+stringToSymbol() still adds new string literals. After the pass, remove
+from statsg->syms any symbols recorded in strSym whose names do not
+appear in the buffer (char-array initializers emitted inline), ignoring
+prefix matches such as __str_1 inside __str_10. In files containing a
+c_abs object with a string initializer, __str_N label numbers can change
+because c_abs strings receive symbols first.
+
+In printIvalType(), set strlit when the value returned by initPointer()
+carries a string-literal symbol (val->sym->isstrlit) and the target type
+is a non-boolean integer, so the existing string-literal path records
+the string in ccpStr and writes GPTYPE_CODE (0x80) as the tag byte when
+GPTRSIZE > FARPTRSIZE (as on mcs51). Because _Bool is excluded,
+
+    const _Bool p = (_Bool) &"abc"[1];
+
+still references an undefined label instead of emitting 1 on mcs51,
+stm8, and z80. Leave the separate pic14 and pic16 glue code untouched.
+
+Add support/regression/tests/strlit-ptr-absolute.c covering
+absolute-address pointers to char and void (via a cast), a
+string-element address, a struct with a char array and a pointer, a
+pointer array, a literal shared between absolute and linker-placed
+pointers, and integer initializers taking literal and element addresses
+(with and without __at), plus placement checks on mcs51, stm8, and z80.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCglue.c                                | 46 ++++++++-
- .../regression/tests/strlit-ptr-absolute.c    | 97 +++++++++++++++++++
- 2 files changed, 142 insertions(+), 1 deletion(-)
+ src/SDCCglue.c                                | 47 ++++++++-
+ .../regression/tests/strlit-ptr-absolute.c    | 95 +++++++++++++++++++
+ 2 files changed, 141 insertions(+), 1 deletion(-)
  create mode 100644 support/regression/tests/strlit-ptr-absolute.c
 
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index b5f0343a9..5d37e66bc 100644
+index b09ac27be..7c2f3f84f 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
-@@ -1058,6 +1058,11 @@ printIvalType (symbol * sym, sym_link * type, initList * ilist, struct dbuf_s *o
+@@ -1057,6 +1057,12 @@ printIvalType (symbol * sym, sym_link * type, initList * ilist, struct dbuf_s *o
        if (strlit ? IS_INTEGRAL (type) : !!(val = initPointer (ilist, type, 0)))
          {
            int i, size = getSize (type), le = port->little_endian, top = (options.model == MODEL_FLAT24) ? 3 : 2;;
 +
-+          /* for an address in a string literal, an integer gets the tag, and
-+             the string is emitted, as for the literal itself */
++          /* Treat a string-literal address from initPointer() like a direct literal
++             for non-boolean integers to include the tag byte and register the
++             string for emission. */
 +          if (val->sym && val->sym->isstrlit && IS_INTEGRAL (type) && !IS_BOOLEAN (type))
 +            strlit = true;
            dbuf_tprintf (oBuf, "\t!db ");
            for (i = (le ? 0 : size - 1); le ? (i < size) : (i > -1); i += (le ? 1 : -1))
              {
-@@ -2459,6 +2464,9 @@ emitMaps (void)
+@@ -2457,6 +2463,9 @@ emitMaps (void)
    namedspacemap *nm;
    int publicsfr = TARGET_IS_MCS51 || TARGET_PDK_LIKE;      /* Ideally, this should be true for all  */
                                                             /* ports but let's be conservative - EEP */
@@ -75,15 +102,15 @@ index b5f0343a9..5d37e66bc 100644
  
    inInitMode++;
    /* no special considerations for the following
-@@ -2494,6 +2502,39 @@ emitMaps (void)
+@@ -2492,6 +2501,39 @@ emitMaps (void)
    emitRegularMap (home, true, false);
    emitRegularMap (code, true, false);
  
-+  /* The c_abs data is printed ahead of statsg, so that statsg has the
-+     string literals that the data names. In the output, the data and its
-+     public symbols stay behind those of the other maps. stringToSymbol()
-+     adds a new string literal to statsg. With noInit, an earlier one is not
-+     added again, because flushStatics() can have emitted it */
++  /* Render c_abs into a buffer before emitting statsg so stringToSymbol()
++     adds new string literals to statsg->syms in time. Deferring the buffer
++     and c_abs publics preserves area and .globl order. Setting noInit
++     prevents re-adding earlier literals that flushStatics() may already
++     have emitted, while stringToSymbol() still adds new literals. */
 +  wassert (dbuf_init (&cabsBuf, 4096));
 +  otherPublics = publics;
 +  publics = NULL;
@@ -93,15 +120,15 @@ index b5f0343a9..5d37e66bc 100644
 +  --noInit;
 +  cabsPublics = publics;
 +  publics = otherPublics;
-+  /* delete the string literals that the data does not name, which
-+     initialize char arrays */
++  /* Drop newly created string-literal symbols not referenced in cabsBuf
++     (such as char-array initializers emitted inline). */
 +  for (ps = setFirstItem (statsg->syms); ps; ps = setNextItem (statsg->syms))
 +    if (isinSet (strSym, ps))
 +      {
 +        const char *named = dbuf_c_str (&cabsBuf);
 +        size_t len = strlen (ps->name);
 +
-+        /* the name __str_10 is not the name __str_1 */
++        /* Skip prefix matches such as __str_1 inside __str_10. */
 +        while ((named = strstr (named, ps->name)) && isdigit ((unsigned char) named[len]))
 +          named += len;
 +        if (!named)
@@ -115,7 +142,7 @@ index b5f0343a9..5d37e66bc 100644
    if (options.const_seg)
      dbuf_tprintf (&code->oBuf, "\t!area\n", options.const_seg);
    emitStaticSeg (statsg, &code->oBuf);
-@@ -2509,7 +2550,10 @@ emitMaps (void)
+@@ -2507,7 +2549,10 @@ emitMaps (void)
        emitStaticSeg (initializer, &code->oBuf);
      }
    dbuf_tprintf (&code->oBuf, "\t!area\n", c_abs->sname);
@@ -129,22 +156,21 @@ index b5f0343a9..5d37e66bc 100644
  
 diff --git a/support/regression/tests/strlit-ptr-absolute.c b/support/regression/tests/strlit-ptr-absolute.c
 new file mode 100644
-index 000000000..fb93ae03e
+index 000000000..c56dd3d45
 --- /dev/null
 +++ b/support/regression/tests/strlit-ptr-absolute.c
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,95 @@
 +/** strlit-ptr-absolute.c
-+    A const pointer at an absolute address in code memory has a string
-+    literal as its initializer, and an integer has the address of an
-+    element of a string literal as its initializer. sdcc emits each string
-+    that the data names.
++    Test string-literal initializers in absolute-address const objects
++    in code memory, and integer initializers taking the address of a
++    string literal or one of its elements.
 + */
 +
 +#include <testfwk.h>
 +
 +#include <stdint.h>
 +
-+/* the ports that get the objects at absolute addresses */
++/* Place test objects at absolute addresses on mcs51, z80, and stm8. */
 +#if defined (__SDCC_mcs51) || defined (__SDCC_z80)
 +# define ADDRESS(x) (0xCA ## x)
 +# define AT(x) __at (ADDRESS (x))
@@ -167,16 +193,15 @@ index 000000000..fb93ae03e
 +const rec_t AT (18) absRec = { "HI", "JK" };
 +const char * const AT (40) absArr[2] = { "UV", "WX" };
 +
-+/* one literal for an object at an absolute address and an object that the
-+   linker places */
++/* Share a string literal across absolute and linker-placed pointers. */
 +const char * const AT (28) absSame = "same";
 +const char * const relSame = "same";
 +
-+/* integers with the address of an element of a string literal */
++/* Initialize integers with addresses of string-literal elements. */
 +const uintptr_t elemInt = (uintptr_t) &"LMN"[1];
 +const uintptr_t AT (30) absElemInt = (uintptr_t) &"OPQ"[2];
 +
-+/* an integer with the address of a string literal */
++/* Initialize an absolute-address integer with a string-literal address. */
 +const uintptr_t AT (38) absInt = (uintptr_t) "RST";
 +
 +#define STR(u) ((const char *) (u))

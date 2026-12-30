@@ -1,40 +1,62 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Thu, 12 Nov 2026 02:38:24 -0800
-Subject: [PATCH] [bugs #3973] Initialize an integer with the label of a string
- literal
+Subject: [PATCH] [bugs #3973] Emit string literal addresses in integer data
+ initializers
 
-For a string literal, constExprValue() returns a value that is flagged
-as a literal, has the name of the string, and has the compiler's own
-pointer to the characters as its number. list2val() removes a cast, so
-printIvalType() received this value for an integer that is initialized
-by data with a cast of a string literal, and it printed the number. The
-integer got bytes of a host address, and these bytes differ from one
-run of the compiler to the next. When only integers referred to a
-literal, the string was not emitted. A float got the number as its
-value, and printIvalBitFields() put bits of the number into a
-bit-field. The fault occurred on mcs51, stm8, and z80.
+When an object with static storage is initialized as data from a cast of
+a string literal, such as
 
-printIvalType() now prints the address of the string by name, in the
-loop that prints the address of an object, and enters the string in
-ccpStr so that emitStaticSeg() emits it. On ports that tag generic
-pointers, the byte above the address is the tag for code memory. The
-code that mcs51 generates for the same cast stores this tag. A bool
-gets the value 1, because the address is not a null pointer. A float
-and a bit-field cannot hold an address. Such an initializer is now
-error 2 (Initializer element is not a constant expression).
+    const uintptr_t c = (uintptr_t)"AAA";
+
+constExprValue() in src/SDCCast.c returns a value with storage class
+S_LITERAL whose name holds the string's assembly label, yet the value's
+numeric union fields overlap the host pointer to the characters in
+compiler memory. list2val() in src/SDCCval.c strips the cast and returns
+that value. In src/SDCCglue.c, printIvalType() and printIvalBitFields()
+then treat the value as a numeric constant: integers receive bytes from
+that host address, which changes between runs, float objects receive the
+host address as their numeric value, and bit-fields receive bits of that
+address. In addition, when only integers refer to a string literal, the
+literal is omitted from the assembly because only printIvalCharPtr()
+registers strings in ccpStr for emitStaticSeg(). This fault occurs on
+mcs51, stm8, and z80.
+
+In printIvalType(), detect string literal values via IS_LITERAL and
+val->sym->isstrlit. Convert _Bool initializers to true with
+constBoolVal(), since a string literal's address is never null. For
+other integral types, emit the string's label in the existing
+initPointer() address loop and register the string in ccpStr and
+statsg->syms, matching printIvalCharPtr(), so emitStaticSeg() outputs
+the literal. Under GPTRSIZE > FARPTRSIZE (mcs51 among the tested ports),
+write GPTYPE_CODE in the byte above the address bytes so the initialized
+data matches the code mcs51 generates for the same cast; stm8 and z80
+zero-fill the upper bytes. Reject string literal initializers for float
+in printIvalType() and for bit-fields in printIvalBitFields() with
+E_CONST_EXPECTED (error 2, "Initializer element is not a constant
+expression"), matching how printIvalBitFields() rejects object
+addresses. Only direct casts of a string literal are handled;
+expressions using '&' or an offset, and the separate copies of these
+functions in src/pic14/glue.c, remain unchanged.
+
+Add support/regression/tests/bug-3973.c testing the struct from the
+ticket (whose const void * member relies on the commit for local #0001),
+integers that are the sole references to their string literals, wider
+and narrower integer widths, and _Bool. Add
+support/valdiag/tests/bug-3973.c checking that bit-field and float
+initializers produce an error while integer initializers compile.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCglue.c                      |  37 +++++++++-
- support/regression/tests/bug-3973.c | 102 ++++++++++++++++++++++++++++
- support/valdiag/tests/bug-3973.c    |  29 ++++++++
- 3 files changed, 165 insertions(+), 3 deletions(-)
+ src/SDCCglue.c                      |  36 +++++++++-
+ support/regression/tests/bug-3973.c | 101 ++++++++++++++++++++++++++++
+ support/valdiag/tests/bug-3973.c    |  27 ++++++++
+ 3 files changed, 161 insertions(+), 3 deletions(-)
  create mode 100644 support/regression/tests/bug-3973.c
  create mode 100644 support/valdiag/tests/bug-3973.c
 
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index f21785ea8..f813f69d9 100644
+index 6d75a323e..cc8f116db 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
 @@ -855,6 +855,7 @@ printIvalType (symbol * sym, sym_link * type, initList * ilist, struct dbuf_s *o
@@ -45,21 +67,20 @@ index f21785ea8..f813f69d9 100644
  
    if (IS_CONSTEXPR (sym->etype) && !SPEC_IMPLICIT_CONSTEXPR (sym->etype))
      {
-@@ -867,9 +868,22 @@ printIvalType (symbol * sym, sym_link * type, initList * ilist, struct dbuf_s *o
+@@ -867,9 +868,21 @@ printIvalType (symbol * sym, sym_link * type, initList * ilist, struct dbuf_s *o
    if (ilist && (ilist->type == INIT_DEEP))
      ilist = ilist->init.deep;
  
 -  if (!(val = list2val (ilist, false)))
 +  val = list2val (ilist, false);
 +
-+  /* The value of a string literal is flagged as a literal and has the name
-+     of the string, but its number is the compiler's own pointer to the
-+     characters. An integer gets the address of the string, by name. */
++  /* String literal values carry S_LITERAL, but their numeric union holds
++     a host pointer rather than a target constant. */
 +  strlit = val && IS_LITERAL (val->etype) && val->sym && val->sym->isstrlit;
 +  if (strlit && IS_BOOLEAN (type))
      {
 -      if (!!(val = initPointer (ilist, type, 0)))
-+      /* this address is not a null pointer */
++      /* A string literal's address is never null. */
 +      val = constBoolVal (true, false);
 +      strlit = false;
 +    }
@@ -70,23 +91,23 @@ index f21785ea8..f813f69d9 100644
          {
            int i, size = getSize (type), le = port->little_endian, top = (options.model == MODEL_FLAT24) ? 3 : 2;;
            dbuf_tprintf (oBuf, "\t!db ");
-@@ -885,6 +899,9 @@ printIvalType (symbol * sym, sym_link * type, initList * ilist, struct dbuf_s *o
+@@ -885,6 +898,9 @@ printIvalType (symbol * sym, sym_link * type, initList * ilist, struct dbuf_s *o
                    dbuf_printf (oBuf, "(%s >> %d)", val->name, i * 8);
                  else
                    dbuf_printf (oBuf, "#0x00");
 +              else if (i == top && strlit && GPTRSIZE > FARPTRSIZE)
-+                /* generic pointers have a tag, and a cast of one to an integer keeps it */
++                /* Include the code-space tag byte, matching runtime casts. */
 +                dbuf_printf (oBuf, "#0x%02x", GPTYPE_CODE);
                else
                  dbuf_printf (oBuf, "#0x00");
                if (i == (le ? (size - 1) : 0))
-@@ -892,6 +909,19 @@ printIvalType (symbol * sym, sym_link * type, initList * ilist, struct dbuf_s *o
+@@ -892,6 +908,19 @@ printIvalType (symbol * sym, sym_link * type, initList * ilist, struct dbuf_s *o
                else
                  dbuf_printf (oBuf, ", ");
              }
 +          if (strlit)
 +            {
-+              /* the string has to be emitted, as in printIvalCharPtr() */
++              /* Register the string for emission, matching printIvalCharPtr(). */
 +              char *p;
 +
 +              if (!!(p = (char *) malloc (strlen (val->sym->name) + 1)))
@@ -100,25 +121,24 @@ index f21785ea8..f813f69d9 100644
            return;
          }
        else
-@@ -1018,7 +1048,8 @@ printIvalBitFields (symbol *root, symbol **sym, initList **ilist, struct dbuf_s
+@@ -1018,7 +1047,8 @@ printIvalBitFields (symbol *root, symbol **sym, initList **ilist, struct dbuf_s
              }
            value *val = list2val (lilist, true);
  
 -          if (val && val->etype && SPEC_SCLS (val->etype) != S_LITERAL)
-+          /* the value of a string literal is flagged as a literal, but it is an address */
++          /* String literals carry S_LITERAL but represent an address. */
 +          if (val && val->etype && (SPEC_SCLS (val->etype) != S_LITERAL || val->sym && val->sym->isstrlit))
              {
                werrorfl (lilist->filename, lilist->lineno, E_CONST_EXPECTED);
                val = constCharVal (0);
 diff --git a/support/regression/tests/bug-3973.c b/support/regression/tests/bug-3973.c
 new file mode 100644
-index 000000000..4932ef0e2
+index 000000000..73d5a33e2
 --- /dev/null
 +++ b/support/regression/tests/bug-3973.c
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,101 @@
 +/** bug-3973.c
-+    An integer in initialized data got bytes of the compiler's own address
-+    of a string literal when a cast of the literal initialized it.
++    Test static-storage integers initialized with casts of string literals.
 + */
 +
 +#include <testfwk.h>
@@ -133,10 +153,10 @@ index 000000000..4932ef0e2
 +  uintptr_t c;
 +};
 +
-+/* the object of the ticket */
++/* Initialize pointer and integer struct members from the same literal. */
 +const struct my_data_t my_data2 = { "AAA", "AAA", (uintptr_t)"AAA" };
 +
-+/* only an integer refers to each of these literals */
++/* These string literals are referenced only by integer initializers. */
 +uintptr_t var = (uintptr_t)"BC";
 +const uintptr_t cst = (uintptr_t)"DE";
 +const uintptr_t arr[2] = { (uintptr_t)"FG", (uintptr_t)"HI" };
@@ -144,14 +164,14 @@ index 000000000..4932ef0e2
 +const uintptr_t wide = (uintptr_t)L"LM";
 +
 +#ifdef __SDCC
-+/* an integer that is wider than a pointer on some ports */
++/* Initialize an integer wider than a pointer on some ports. */
 +const unsigned long wider = (unsigned long)"NO";
-+/* the address of a string literal is not a null pointer */
++/* A string literal address converts to true for _Bool. */
 +const _Bool nonNull = (_Bool)"PQ";
 +#endif
 +
 +#ifdef __SDCC_mcs51
-+/* an integer that is narrower than a generic pointer */
++/* Initialize an integer narrower than an mcs51 generic pointer. */
 +const unsigned int narrower = (unsigned int)"RS";
 +#endif
 +
@@ -207,7 +227,7 @@ index 000000000..4932ef0e2
 +#ifdef __SDCC
 +  ASSERT (STR ((uintptr_t) wider)[0] == 'N');
 +  ASSERT (STR ((uintptr_t) wider)[1] == 'O');
-+  /* the bytes above the pointer are zero */
++  /* Bytes above the width of uintptr_t must be zero. */
 +  ASSERT ((unsigned long) (uintptr_t) wider == wider);
 +
 +  ASSERT (nonNull);
@@ -220,17 +240,15 @@ index 000000000..4932ef0e2
 +}
 diff --git a/support/valdiag/tests/bug-3973.c b/support/valdiag/tests/bug-3973.c
 new file mode 100644
-index 000000000..6860929cb
+index 000000000..170da0f10
 --- /dev/null
 +++ b/support/valdiag/tests/bug-3973.c
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,27 @@
 +/* bug-3973.c
 +
-+   A bit-field that is initialized by data with a cast of a string literal
-+   got bits of the compiler's own address of the literal, and a float got
-+   that address as its value. Neither can hold an address, so these
-+   initializers are errors. An integer that is not a bit-field takes the
-+   address.
++   Check static data initializers that cast a string literal. Bit-fields
++   and float objects cannot hold an address and must be rejected, while
++   plain integer objects accept the literal's address.
 + */
 +
 +#include <stdint.h>

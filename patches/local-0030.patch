@@ -1,16 +1,20 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 25 Nov 2026 18:40:51 -0800
-Subject: [PATCH] [local #0030] Use one symbol for an object that a block
- declares extern
+Subject: [PATCH] [local #0030] Resolve block-scope extern objects to a single
+ symbol
 
-Each declaration of an object with extern in a block got a symbol of its
-own, also when the file declared the object at file scope or an
-enclosing block declared it. resolveSymbols() replaced each identifier
-by the symbol of the declaration that is visible where the identifier
-is used, so one function could access an object through two symbols.
-The operands of the intermediate code then had different keys, and the
-optimizer treated them as different objects.
+In src/SDCCsymt.c, addSymChain() enters a separate symbol in SymbolTab
+at the block's nesting level for each block-scope extern object
+declaration, alongside any file-scope or enclosing block declaration of
+the same object. In src/SDCCast.c, resolveSymbols() then binds each
+identifier to whichever declaration is visible at that point, so a
+single function can access one object through multiple symbols. Because
+operandFromSymbol() assigns each symbol its own iCode operand key and
+src/SDCCcse.c compares operands by key, common subexpression elimination
+treats accesses through different declarations as unrelated objects.
+
+For example, in
 
     int counter;
 
@@ -24,29 +28,43 @@ optimizer treated them as different objects.
       return counter;
     }
 
-f() returned 5. Common subexpression elimination kept the value 5 for
-the symbol of the declaration at file scope after the store through the
-symbol of the block declaration. Other functions lost a store, or
-evaluated a condition with the value from before a store.
+common subexpression elimination keeps the value 5 for the file-scope
+symbol across the increment through the block-scope symbol, so f()
+returns 5 while counter holds 6. In other functions, CSE drops a store
+or folds a condition using a stale value. The same fault occurs for
+file-scope static objects, objects declared extern at file scope, and
+objects declared extern in both a function body and a nested block with
+no preceding file-scope declaration.
 
-resolveSymbols() now replaces the symbol of such a block declaration by
-the symbol that the new function findSymWithLinkage() returns. That is
-the symbol of the declaration at file scope, or the symbol of the first
-declaration with extern in a block of the function when the file does
-not declare the object before the function. Block declarations of
-functions keep their symbols. When resolveSymbols() is called again for
-a tree, it does not search for the symbol of a block declaration with
-its level and block, because those are the level and block of the
-declaration and the search can find another symbol.
+Add IS_BLOCK_EXTERN in src/SDCCsymt.h to match block-scope extern object
+declarations (excluding functions), and add findSymWithLinkage() in
+src/SDCCsymt.c to locate the canonical symbol for such an object: the
+file-scope object declaration if one exists in SymbolTab, or otherwise
+the first block-scope extern declaration in the current function. In
+resolveSymbols(), replace any resolved IS_BLOCK_EXTERN symbol with the
+result of findSymWithLinkage() so all expressions in the function share
+one symbol for the object, and set isref on the replaced block-scope
+symbol first so used block declarations do not trigger warning 85
+(W_NO_REFERENCE) while unused block declarations still warn. When
+resolveSymbols() runs again on an AST that already holds an
+IS_BLOCK_EXTERN symbol from an earlier pass, keep that symbol rather
+than calling findSymWithLevel(), because the symbol's level and block
+belong to its own declaration and a fresh lookup could match another
+symbol such as a local variable of the same name.
 
-Expressions in the block now have the type and the storage class of
-that first declaration. A block declaration that leaves out the address
-space of the declaration at file scope accesses the object in that
-address space. An array that the block declares without a length has
-the length of the first declaration, and sizeof does not get error 176
-for it. In the other direction, addSymChain() copies the array length
-of the block declaration to a first declaration that does not have one,
-so that sizeof is accepted as before in
+Because expressions inside the block take the type and storage class of
+the canonical declaration, a block declaration that omits an explicit
+address space uses the file-scope declaration's address space (for
+example, reading xdata rather than internal data on mcs51 under
+--model-small when the file-scope object is __xdata). As before, SDCC
+emits no diagnostic when a block declaration's storage class differs
+from the earlier declaration. For arrays, a block declaration with
+unspecified length inherits the length from the earlier declaration, so
+sizeof compiles inside the block instead of failing with error 176. In
+the reverse case, copy a constant array length from the block
+declaration to the canonical declaration in addSymChain() when the
+canonical declaration lacks a length, so sizeof remains valid in cases
+such as
 
     extern int a[];
 
@@ -56,26 +74,30 @@ so that sizeof is accepted as before in
       return sizeof (a);
     }
 
-The length stays in the type after the block.
+As a trade-off, that copied length persists on the earlier declaration
+after the block ends (whereas ISO C leaves the file-scope type
+incomplete outside the block), so a later function can apply sizeof to
+the array and a later file-scope "int a[];" defines 3 elements without
+warning 336.
 
-The symbol of a block declaration that expressions use through another
-symbol counts as referenced, so the declaration does not get warning 85.
-
-Adds tests/block-extern.c to the regression suite and to valdiag.
+Add regression tests for block-only and file-scope extern object
+declarations in support/regression/tests/block-extern.c, and add
+diagnostic tests for array sizeof, used declarations, and warning 85 on
+unused declarations in support/valdiag/tests/block-extern.c.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCast.c                           |  21 +-
  src/SDCCsymt.c                          |  41 ++-
  src/SDCCsymt.h                          |   3 +
- support/regression/tests/block-extern.c | 379 ++++++++++++++++++++++++
- support/valdiag/tests/block-extern.c    |  48 +++
+ support/regression/tests/block-extern.c | 378 ++++++++++++++++++++++++
+ support/valdiag/tests/block-extern.c    |  49 +++
  5 files changed, 490 insertions(+), 2 deletions(-)
  create mode 100644 support/regression/tests/block-extern.c
  create mode 100644 support/valdiag/tests/block-extern.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 4e23f6709..c61bf1236 100644
+index 934be1c15..4dc7e6343 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
 @@ -735,7 +735,17 @@ resolveSymbols (ast *tree)
@@ -85,9 +107,9 @@ index 4e23f6709..c61bf1236 100644
 -      symbol *csym = sym->inlineStatic ? sym->inlineStatic : findSymWithLevel (SymbolTab, sym);
 +      symbol *csym;
 +
-+      /* The symbol of an object that a block declares extern is here from an earlier
-+         call. It has the level and block of its declaration, and a search with those
-+         can find another symbol. */
++      /* Keep a block-scope extern symbol resolved in an earlier pass; looking
++         it up again with its declaration's level and block could match a
++         different symbol. */
 +      if (sym->inlineStatic)
 +        csym = sym->inlineStatic;
 +      else if (IS_BLOCK_EXTERN (sym))
@@ -101,9 +123,9 @@ index 4e23f6709..c61bf1236 100644
        else if (sym->inlineStatic && sym != csym)
          csym->allocreq = 1;
  
-+      /* The declarations of an object with extern in blocks and its declaration at file
-+         scope declare one object. All expressions of a function use one symbol for it,
-+         because the optimizer treats operands with different symbols as different objects. */
++      /* Redirect block-scope extern references to one canonical symbol so
++         the optimizer sees one object; mark the block declaration
++         referenced first so it does not trigger W_NO_REFERENCE. */
 +      if (csym && IS_BLOCK_EXTERN (csym))
 +        {
 +          csym->isref = 1;
@@ -114,7 +136,7 @@ index 4e23f6709..c61bf1236 100644
        if (csym && tree->opval.val->sym != csym)
          {
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index ea34dc07f..baf2d02ba 100644
+index 8237ccd58..0f28813dd 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
 @@ -336,6 +336,33 @@ findSymWithBlock (bucket ** stab, symbol * sym, int block, long level)
@@ -122,17 +144,17 @@ index ea34dc07f..baf2d02ba 100644
  }
  
 +/*-----------------------------------------------------------------*/
-+/* findSymWithLinkage - finds the symbol that expressions use for  */
-+/*                      an object that a block declares extern     */
++/* findSymWithLinkage - finds the canonical symbol for a           */
++/*                      block-scope extern object                  */
 +/*-----------------------------------------------------------------*/
 +symbol *
 +findSymWithLinkage (symbol *sym)
 +{
 +  bucket *bp;
 +
-+  /* The symbol of the declaration at file scope, otherwise the symbol of the first
-+     declaration in a block of the function. addSym() adds symbols at the head of the
-+     list, so the last match is the first declaration. */
++  /* Prefer the file-scope object declaration if present; otherwise keep
++     the earliest block-scope extern declaration in this function
++     (addSym() prepends to the bucket, so the last match is the first). */
 +  for (bp = SymbolTab[hashKey (sym->name)]; bp; bp = bp->next)
 +    {
 +      symbol *csym = bp->sym;
@@ -159,8 +181,8 @@ index ea34dc07f..baf2d02ba 100644
 +            {
 +              addSym (SymbolTabE, sym, sym->name, sym->level, sym->block, false);
 +
-+              /* Expressions in the scope of this declaration use the symbol of an earlier
-+                 declaration of the object, which gets the array length from this one. */
++              /* Expressions in this block resolve to csym, so propagate a known
++                 array length from sym when csym has an incomplete array type. */
 +              csym = findSymWithLinkage (sym);
 +              if (IS_ARRAY (csym->type) && IS_ARRAY (sym->type) &&
 +                DCL_ARRAY_LENGTH_TYPE (csym->type) == ARRAY_LENGTH_UNKNOWN && DCL_ARRAY_LENGTH_TYPE (sym->type) == ARRAY_LENGTH_KNOWN_CONST)
@@ -173,14 +195,14 @@ index ea34dc07f..baf2d02ba 100644
          }
        else if (!sym->level) // File-scope object. Check if it was declared at block scope before.
 diff --git a/src/SDCCsymt.h b/src/SDCCsymt.h
-index 0a4f9d34a..14770866c 100644
+index 0a4f9d34a..d986eb515 100644
 --- a/src/SDCCsymt.h
 +++ b/src/SDCCsymt.h
 @@ -644,6 +644,8 @@ extern sym_link *validateLink (sym_link * l,
  
  /* symbol check macros */
  #define IS_AUTO(x)       (x->level && !IS_STATIC(x->etype) && !IS_EXTERN(x->etype))
-+/* an object that a block declares extern */
++/* Matches a block-scope extern object symbol, excluding functions. */
 +#define IS_BLOCK_EXTERN(x) (x->level && IS_EXTERN(x->etype) && !IS_FUNC(x->type))
  
  /* forward declaration for the global vars */
@@ -195,15 +217,14 @@ index 0a4f9d34a..14770866c 100644
  void checkQualifiers (symbol *sym, sym_link *type, bool check_vla_unspec, bool decay);
 diff --git a/support/regression/tests/block-extern.c b/support/regression/tests/block-extern.c
 new file mode 100644
-index 000000000..4dfd56105
+index 000000000..c5604f8d9
 --- /dev/null
 +++ b/support/regression/tests/block-extern.c
-@@ -0,0 +1,379 @@
+@@ -0,0 +1,378 @@
 +/* block-extern.c
-+   Objects that a block declares with extern got a symbol for each
-+   declaration. In a function that accessed an object through two
-+   declarations, a store through one of them did not replace the value that
-+   the optimizer kept for the other one, and later reads got that value.
++   Verify that accesses to the same object through multiple declarations
++   in a function, where at least one is a block-scope extern declaration,
++   share the same underlying object and observe each other's updates.
 + */
 +
 +#include <testfwk.h>
@@ -216,7 +237,7 @@ index 000000000..4dfd56105
 +  uint8_t b;
 +};
 +
-+/* The functions of this part come before the declarations at file scope. */
++/* Functions below precede the file-scope definitions. */
 +
 +static uint8_t
 +bodyAndNested (void)
@@ -291,7 +312,7 @@ index 000000000..4dfd56105
 +  return late;
 +}
 +
-+/* A local variable has the name of the object. */
++/* Block-scope extern shadows a local variable of the same name. */
 +static uint8_t
 +localName (void)
 +{
@@ -327,7 +348,7 @@ index 000000000..4dfd56105
 +  return late;
 +}
 +
-+/* The declaration in the nested block gives the length of the array. */
++/* Nested block completes an incomplete block-scope extern array. */
 +static uint8_t
 +arrayLength (void)
 +{
@@ -347,7 +368,7 @@ index 000000000..4dfd56105
 +uint8_t late;
 +uint8_t bytes[3];
 +
-+/* The functions of this part come after the declarations at file scope. */
++/* Functions below follow the file-scope declarations. */
 +
 +uint8_t early;
 +int word;
@@ -526,7 +547,7 @@ index 000000000..4dfd56105
 +  return record.b + table[1];
 +}
 +
-+/* The declaration at file scope does not give the length of the array. */
++/* Nested block completes an incomplete file-scope extern array. */
 +static uint8_t
 +completed (void)
 +{
@@ -580,16 +601,17 @@ index 000000000..4dfd56105
 +}
 diff --git a/support/valdiag/tests/block-extern.c b/support/valdiag/tests/block-extern.c
 new file mode 100644
-index 000000000..579b14ac0
+index 000000000..43fc4de1d
 --- /dev/null
 +++ b/support/valdiag/tests/block-extern.c
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,49 @@
 +/* block-extern.c
 +
-+   A declaration with extern in a block declares the object of the
-+   declaration at file scope. The array has the length of the declaration at
-+   file scope in the block too, and the warning for a variable without a
-+   reference is for block declarations that the function does not use.
++   Diagnostics for block-scope extern object declarations: sizeof on an
++   unsized block-scope redeclaration of a sized file-scope array compiles,
++   used block-scope redeclarations emit no diagnostics, and unused
++   block-scope declarations still trigger the unreferenced-variable
++   warning.
 + */
 +
 +#ifdef TEST1

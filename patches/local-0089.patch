@@ -1,57 +1,111 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 23 Dec 2026 01:05:35 -0800
-Subject: [PATCH] [local #0089] Give a wide loop counter a 16-bit type only
- when its bound is known to fit
+Subject: [PATCH] [local #0089] Check bound and increment before narrowing loop
+ counters
 
-optimizeOpWidth() gives a loop counter that is wider than 16 bits an
-unsigned 16-bit type when an array access in the loop has the counter as
-its index, and it converts the bound of the loop to the new type. The
-bound did not have a check, and the conversion kept only its low 16
-bits. The array access does not limit the bound.
+In src/SDCCopt.c, the wide loop counter optimization in
+optimizeOpWidth() narrows an unsigned loop counter wider than 16 bits
+to an unsigned 16-bit type (or an 8-bit type for a squaring
+multiplication) when an array access in the loop body indexes by the
+counter. Alongside changing the counter's type, optimizeOpWidth() casts
+the loop bound (IC_RIGHT (ic) of the '<' comparison) to the narrowed
+type via prependCast(), without checking whether the bound fits in that
+type. Truncating a bound of 65536 or more to its low 16 bits changes
+the comparison result (for example, 65536 becomes 0 and 65540 becomes
+4), causing loops to terminate early or not execute at all with no
+diagnostic. An array access in the loop body does not constrain the
+bound to 16 bits: a pointer access can reach the end of a 16-bit
+address space (bound 65536), an offset in an index expression such as
+"p[i + offset]" can wrap so counter values above 65535 still index a
+small array, and the loop body can overwrite a variable bound.
 
-- An access through a pointer can reach the last byte of the address
-  space. A loop over xdata from 0xfff0 to 0xffff has the bound 65536.
-  The converted bound was 0, and sdcc removed the loop.
-- An offset in the index can wrap, as in buf[i + offset] for a counter
-  from 65530 to 65539.
-- The loop body can change a variable that is the bound.
+For example, on mcs51, a loop reading the last 16 bytes of xdata:
 
-The counter gets the new type only if the bound is a constant below
-65536, or a temporary with one definition that assigns such a constant
-or a value that is converted from an unsigned type of at most 16 bits.
-Where the block chooses an 8-bit counter, the limits are 256 and 8 bits.
-A loop with a 32-bit variable as its bound keeps its wide counter.
+    for (uint32_t a = 0xfff0UL; a < 0x10000UL; a++)
+      {
+        sum += *(const uint8_t __xdata *) a;
+        count++;
+      }
 
-The other definition of the counter also has to be the increment in the
-loop body. With a first value and a bound that fit, the counter is below
-the bound in the loop body, and the increment gives at most the bound.
-For a loop that does not have an increment, an increment after the loop
-was done in 16 bits too, and a counter of 65535 became 0.
+truncates the bound 0x10000UL to 0, making the loop condition always
+false so sdcc eliminates the loop completely (emitting a single ret).
 
-The test loop-counter-bound.c has a constant and a 32-bit parameter
-above 65535 as the bound with an index that wraps, a bound that the loop
-body changes, an increment after the loop, and a bound that is converted
-from an unsigned 16-bit type. For mcs51 it also reads the last 16 bytes
-of xdata.
+A second fault affects the loop increment. optimizeOpWidth() treats any
+"counter + 1" iCode anywhere in the function as the loop increment
+(inc) and narrows IC_RESULT (inc) to the new type. The definition loop
+added by the commit for local #0087 skips inc and any assignment
+copying IC_RESULT (inc) to the counter because the increment does not
+supply an initial value. When a loop has no increment in its body and
+the function increments the counter after the loop instead:
+
+    for (i = first; i < 4; )
+      buf[i] = 4;
+    i++;
+    last = i;
+
+setting a uint16_t parameter first to 65535 satisfies the initial-value
+check from local #0087 while skipping the loop body; on mcs51 with the
+default options or with --model-large --stack-auto (with the commits
+for bug #4290, local #0085, and local #0087 applied), "i++" is computed
+in 16 bits and wraps i to 0 instead of 65536.
+
+Add operandFitsUnsigned() in src/SDCCopt.c to test whether an operand
+is known from its iCode to be below 2^bits. operandFitsUnsigned()
+accepts a literal below 2^bits or a single-definition temporary
+(IS_ITEMP with one definition in OP_DEFS) whose defining iCode passes
+defFitsUnsigned() from the commit for local #0087 (literals below
+2^bits or CAST iCodes from an unsigned integer type no wider than bits,
+tracing copies through single-definition temporaries for up to four
+iCodes in all). In optimizeOpWidth(), check IC_RIGHT (ic) with
+operandFitsUnsigned(), using 8 bits when mul is set and 16 bits
+otherwise, and skip narrowing if the bound fails. In the definition
+loop, skip inc and any assignment copying IC_RESULT (inc) to the
+counter only when both inc and the definition itself lie inside the
+loop body according to isInLoopBody() (from the commit for local
+#0085), recording the match in incinbody. Any increment definition
+outside the loop body falls through to defFitsUnsigned() and is
+rejected; require incinbody to be true before narrowing. Once every
+initial value and the bound fit in the target width, the loop
+comparison keeps the counter strictly below the bound inside the body,
+so an in-body increment yields at most the bound without wrapping.
+
+Proving that an array access constrains a variable bound would require
+checking that the access targets a declared array, that the bound does
+not change in the loop, and that any index offset does not wrap.
+Because optimizeOpWidth() does not perform that analysis, loops whose
+bound is a variable or parameter wider than the target width (wider
+than 16 bits, or wider than 8 bits when mul is set) keep their wide
+counter, producing larger and slower code. For example, the unsigned
+long variant of loop8() in support/regression/tests/loop.c.in keeps a
+32-bit counter instead of narrowing to 8 bits, while loops with
+constant bounds within the target width still qualify for narrowing.
+
+Add support/regression/tests/loop-counter-bound.c with cases for a
+constant bound and a 32-bit parameter bound above 65535 with a wrapping
+index offset, a variable bound modified in the loop body, a counter
+incremented only after the loop, a bound widened from uint16_t, and
+(on mcs51) loops reading the last 16 bytes of xdata up to 0x10000 with
+both a constant and a 32-bit parameter bound.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCopt.c                                 |  36 +++-
- support/regression/tests/loop-counter-bound.c | 173 ++++++++++++++++++
- 2 files changed, 206 insertions(+), 3 deletions(-)
+ src/SDCCopt.c                                 |  40 ++++-
+ support/regression/tests/loop-counter-bound.c | 166 ++++++++++++++++++
+ 2 files changed, 203 insertions(+), 3 deletions(-)
  create mode 100644 support/regression/tests/loop-counter-bound.c
 
 diff --git a/src/SDCCopt.c b/src/SDCCopt.c
-index cd2eecfa6..1e2031421 100644
+index cb0357fa3..e172e2837 100644
 --- a/src/SDCCopt.c
 +++ b/src/SDCCopt.c
-@@ -2569,6 +2569,21 @@ defFitsUnsigned (const iCode *ic, unsigned int bits)
+@@ -2569,6 +2569,22 @@ defFitsUnsigned (const iCode *ic, unsigned int bits)
    return false;
  }
  
 +/*-----------------------------------------------------------------*/
-+/* operandFitsUnsigned - check if op is known to be below 2^bits   */
++/* operandFitsUnsigned - return true if op is known to fit in an   */
++/* unsigned type of width bits.                                    */
 +/*-----------------------------------------------------------------*/
 +static bool
 +operandFitsUnsigned (operand *op, unsigned int bits)
@@ -68,8 +122,8 @@ index cd2eecfa6..1e2031421 100644
  /*-----------------------------------------------------------------*/
  /* optimizeOpWidth - reduce operation width.                       */
  /* Wide arithmetic operations where the result is cast to narrow   */
-@@ -2738,19 +2753,34 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
-              known to fit the new type. */
+@@ -2736,19 +2752,37 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
+              fit in the narrower type. */
            const bitVect *defs;
            bool fits = true;
 +          bool incinbody = false;
@@ -81,8 +135,9 @@ index cd2eecfa6..1e2031421 100644
  
 -              if (dic && (dic == inc || dic->op == '=' && !POINTER_SET (dic) && isOperandEqual (IC_RIGHT (dic), IC_RESULT (inc))))
 -                continue;
-+              /* The increment has to be in the loop body, where the comparison has limited the counter before it.
-+                 An increment at another place adds 1 to a value that can be the largest value of the new type. */
++              /* Only an increment inside the loop body is guarded by the loop
++                 comparison. An increment elsewhere can execute when the counter
++                 already holds the maximum value of the narrower type and wrap. */
 +              if (dic && (dic == inc || dic->op == '=' && !POINTER_SET (dic) && isOperandEqual (IC_RIGHT (dic), IC_RESULT (inc))) &&
 +                  isInLoopBody (inc, ebbs[i + 1], label) && isInLoopBody (dic, ebbs[i + 1], label))
 +                {
@@ -97,25 +152,26 @@ index cd2eecfa6..1e2031421 100644
 +          if (!fits || !incinbody)
 +            continue;
 +
-+          /* The comparison gets the new type too, and its result is the same only if the bound fits the new type.
-+             The array access does not limit the bound. An access through a pointer can reach the last byte of the
-+             address space, where the bound is 65536, an offset in the index can wrap, and the loop body can change
-+             a variable that is the bound. With a first value and a bound that fit, the counter stays below the bound
-+             in the loop body, and the increment gives at most the bound. */
++          /* The loop comparison is narrowed as well, so the bound must fit in
++             the target width to preserve the condition. An array access alone
++             does not constrain the bound: a pointer can walk to the end of the
++             address space (bound 65536), an index offset can wrap, or the loop
++             body can modify a variable bound. Once the initial values and bound
++             fit, the counter stays below the bound in the body and the in-body
++             increment reaches at most the bound. */
 +          if (!operandFitsUnsigned (IC_RIGHT (ic), mul ? 8 : 16))
              continue;
  
            newcountertype = mul ? newCharLink () : newIntLink ();
 diff --git a/support/regression/tests/loop-counter-bound.c b/support/regression/tests/loop-counter-bound.c
 new file mode 100644
-index 000000000..cbe054e19
+index 000000000..c357993aa
 --- /dev/null
 +++ b/support/regression/tests/loop-counter-bound.c
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,166 @@
 +/* loop-counter-bound.c
-+   A loop counter that is wider than 16 bits gets a 16-bit type only when
-+   the loop limits the counter to 16 bits. The bound has to be known to be
-+   below 65536, and the increment has to be in the loop body.
++   Tests that narrowing a wide loop counter requires a loop bound
++   known to be below 65536 and an increment inside the loop body.
 + */
 +
 +#include <testfwk.h>
@@ -136,8 +192,7 @@ index 000000000..cbe054e19
 +        buf[k] = UNCHANGED;
 +}
 +
-+/* The bound is a constant above 65535. The sum of the counter and the
-+   offset wraps, and it is an index from 0 to 9. */
++/* Constant bound above 65535 with an index offset wrapping to 0..9. */
 +static void
 +constantBound (uint8_t *p)
 +{
@@ -145,8 +200,7 @@ index 000000000..cbe054e19
 +        p[i + offset] = 1;
 +}
 +
-+/* The bound is a 32-bit parameter, and the first value is converted from
-+   an unsigned 16-bit type. */
++/* Wide uint32_t parameter bound with a uint16_t initial value. */
 +static void
 +variableBound (uint8_t *p, uint16_t first, uint32_t n)
 +{
@@ -154,7 +208,7 @@ index 000000000..cbe054e19
 +        p[i + offset] = 2;
 +}
 +
-+/* The loop body changes the variable that is the bound. */
++/* Variable bound modified inside the loop body. */
 +static void
 +boundChanges (void)
 +{
@@ -165,8 +219,7 @@ index 000000000..cbe054e19
 +    }
 +}
 +
-+/* The loop does not have an increment, and the increment of the counter
-+   is after the loop. The call does not execute the loop. */
++/* No in-body increment; counter is incremented after the skipped loop. */
 +static void
 +incrementAfterLoop (uint16_t first)
 +{
@@ -178,8 +231,7 @@ index 000000000..cbe054e19
 +    last = i;
 +}
 +
-+/* The bound is converted from an unsigned 16-bit type. Each value of this
-+   type is below 65536. */
++/* Loop bound widened from uint16_t, always below 65536. */
 +static void
 +narrowBound (uint16_t n)
 +{
@@ -191,8 +243,7 @@ index 000000000..cbe054e19
 +static uint8_t sum;
 +static uint32_t count;
 +
-+/* The loop reads the last 16 bytes of xdata, and the bound is the end of
-+   the address space. */
++/* Constant bound 0x10000 reading the last 16 bytes of xdata. */
 +static void
 +lastBytes (void)
 +{
@@ -203,8 +254,7 @@ index 000000000..cbe054e19
 +    }
 +}
 +
-+/* The loop reads the same bytes through a pointer to address 0, and the
-+   bound is a 32-bit parameter. */
++/* Last 16 xdata bytes through a pointer to address 0 with a uint32_t bound. */
 +static void
 +lastBytesOf (const uint8_t __xdata *p, uint16_t first, uint32_t n)
 +{

@@ -1,44 +1,84 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 10 Nov 2026 07:50:44 -0800
-Subject: [PATCH] [bugs #3121] Honor designators anywhere in the initializer
- list of an object initialized by code
+Subject: [PATCH] [bugs #3121] Reorder designated initializer lists in
+ createIval()
 
-createIvalStruct() took designated initializers only ahead of the first
-one without a designator. Behind it they were assigned to the members in
-order, or were rejected with error 69. Several initializers for parts of
-one member each zeroed the rest of it again, and one for a part of a
-member that an expression initializes ({1, .t = x, .t.l = 41}, the
-example of C defect report 413) was dropped with warning 147.
+For objects initialized by generated code (such as automatic structs and
+arrays), createIvalStruct() and createIvalArray() in src/SDCCast.c
+handle initializer lists that checkInitialiserDesignators() has not
+already resolved. Since r17435 for bug #2948,
+checkInitialiserDesignators() resolves lists for types containing
+anonymous structs or unions, as well as automatic lists where a
+designator updates part of a member initialized as a whole. For
+unresolved struct lists, createIvalStruct() inspects designators only up
+to the first undesignated initializer and initializes a whole member for
+each designated entry. Any remaining entries are assigned sequentially
+to members with their designators ignored, so a later designator can
+trigger errors (such as errors 47 and 35 on mcs51 for "{1, .q = 3, 4}"
+or "{1, .n.y = 3, 4, 5}" on a struct with a nested struct member) or
+allow an excess entry past the last member without a warning (as with
+"{1, .c = 3, 4}" on a three-member struct). Multiple designators
+targeting parts of the same member (such as ".p.b = 2, .p.c = 3") also
+overwrite the rest of that member with zero on each entry. In
+createIvalArray(), element stores are emitted in list order, using a bit
+vector added in r17238 for bug #4266 to zero omitted elements of
+automatic arrays afterward.
 
-Such lists are now ordered with reorderIlistFull(), as printIval() does
-for static storage. designatedIlist() turns the result into the form
-createIvalStruct() handles. createIvalArray() walks it and zeroes the
-holes, which replaces the bit vector that recorded the elements with an
-initializer. Initializers for a part of an object that an expression
-initialized as a whole are applied afterwards as stores to that part
-only (createIvalPart).
+Extend reorderIlistFull() in src/SDCCval.c with a parts out-parameter
+and add a wrapper, reorderIlistCode(), that calls reorderIlistFull()
+with skipaliases set to true. Like reorderIlistIval() for static storage
+in printIval(), reorderIlistCode() returns entries in member or element
+order, inserts INIT_HOLE entries for omitted slots, and merges
+multi-step designators for the same member into a nested list. Collect
+any multi-step initializer targeting part of a slot already initialized
+as a whole by an expression (such as ".t.l = 41" after ".t = x") in
+*parts with its designation intact instead of placing it in the returned
+list.
 
-The reordered list does not have an initializer behind the last member,
-so createIvalStruct() cannot diagnose it. reorderIlistFull() gives
-warning 147 for such an initializer when the list is for
-createIvalStruct().
+Add designatedIlist() in src/SDCCast.c for createIvalStruct() to
+normalize lists that do not already consist of leading designators for
+distinct members followed by undesignated entries, converting the output
+of reorderIlistCode() into one designated entry per initialized member.
+In createIvalArray(), reorder lists containing designators with
+reorderIlistCode(), emit zero stores for INIT_HOLE entries in local
+arrays, and skip INIT_HOLE entries for non-local storage, replacing the
+bit vector from r17238. Add createIvalPart() in src/SDCCast.c and call
+it after the main stores in createIvalStruct() and createIvalArray() to
+store each entry of parts into its designated subobject only, leaving
+the rest of the expression-initialized object intact (C11 6.7.9p19,
+matching trunk's handling of resolved lists since r17435).
 
-Adds tests/bug-3121.c to the regression tests and to the valdiag tests.
+Because the reordered list omits initializers past the last member,
+createIvalStruct() can no longer issue warning 147
+(W_EXCESS_INITIALIZERS) for them. Emit warning 147 in reorderIlistFull()
+for each excess struct initializer when parts is non-NULL, reporting the
+initializer's line and the member name from the preceding initializer;
+undesignated lists keep their existing diagnostic. Two cases remain
+unchanged in this commit: a list such as "{.b = 2, .a = 1, 5}" still
+assigns 5 to the next uninitialized member (c) rather than b (C11
+6.7.9p17), and for a union initialized by code, createIvalStruct() still
+initializes only the first entry's member and ignores later entries for
+other members.
+
+Add regression tests in support/regression/tests/bug-3121.c covering
+designated initializers for automatic and global structs, unions, and
+arrays, and add excess-initializer diagnostic tests for automatic
+structs in support/valdiag/tests/bug-3121.c.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCast.c                       | 149 +++++++++++++++-----
  src/SDCCval.c                       |  64 ++++++++-
  src/SDCCval.h                       |   1 +
- support/regression/tests/bug-3121.c | 210 ++++++++++++++++++++++++++++
- support/valdiag/tests/bug-3121.c    |  69 +++++++++
- 5 files changed, 454 insertions(+), 39 deletions(-)
+ support/regression/tests/bug-3121.c | 203 ++++++++++++++++++++++++++++
+ support/valdiag/tests/bug-3121.c    |  67 +++++++++
+ 5 files changed, 445 insertions(+), 39 deletions(-)
  create mode 100644 support/regression/tests/bug-3121.c
  create mode 100644 support/valdiag/tests/bug-3121.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 4fc19e9ca..893786b3e 100644
+index 42e9a66f4..e7594f03b 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
 @@ -1323,6 +1323,87 @@ findStructField (symbol *fields, symbol *target)
@@ -46,9 +86,9 @@ index 4fc19e9ca..893786b3e 100644
  }
  
 +/*-----------------------------------------------------------------*/
-+/* createIvalPart - generates the initial value for the part DESIG */
-+/*   names of SYM, which has its initial value otherwise. Nothing  */
-+/*   but that part changes (C11 6.7.9p19).                         */
++/* createIvalPart - initialize only the subobject of SYM named by  */
++/*   DESIG, leaving the rest of the already-initialized object     */
++/*   intact (C11 6.7.9p19).                                        */
 +/*-----------------------------------------------------------------*/
 +static ast *
 +createIvalPart (ast *sym, sym_link *type, designation *desig, initList *ilist, ast *wid, ast *rootValue)
@@ -82,12 +122,12 @@ index 4fc19e9ca..893786b3e 100644
 +}
 +
 +/*-----------------------------------------------------------------*/
-+/* designatedIlist - createIvalStruct() takes the designated       */
-+/*   initializers of a list first, each for a member of its own,   */
-+/*   and gives the ones behind them to the members that follow the */
-+/*   last one designated. Any other list with designators is       */
-+/*   brought into that form here: one designated initializer for   */
-+/*   each member that has any. PARTS is as for reorderIlistCode(). */
++/* designatedIlist - normalize an initializer list for             */
++/*   createIvalStruct(), which handles leading designators for     */
++/*   distinct members followed by positional entries. Any other    */
++/*   list with designators is reordered via reorderIlistCode()     */
++/*   into one designated entry per initialized member, collecting  */
++/*   subobject overrides in PARTS.                                 */
 +/*-----------------------------------------------------------------*/
 +static initList *
 +designatedIlist (sym_link *type, initList *ilist, initList **parts)
@@ -101,7 +141,7 @@ index 4fc19e9ca..893786b3e 100644
 +      if (iloop->designation->type == DESIGNATOR_STRUCT && jloop->designation->type == DESIGNATOR_STRUCT &&
 +          !strcmp (iloop->designation->designator.tag->name, jloop->designation->designator.tag->name))
 +        asis = false;
-+  /* a union takes one initializer, the others are surplus as they were */
++  /* Unions take only one initializer; let createIvalStruct() handle the rest. */
 +  for (; iloop && SPEC_STRUCT (type)->type != UNION; iloop = iloop->next)
 +    if (iloop->designation)
 +      asis = false;
@@ -166,9 +206,9 @@ index 4fc19e9ca..893786b3e 100644
 -      bitVect *initialised = NULL;
 -      int firstGap = 0;
 -      bool fillingGaps = false;
-+      /* With designators, take the initializers in the order of the elements,
-+         all those for one element together, and a hole for an element that
-+         has none: it is zeroed like the ones behind the last initializer. */
++      /* Reorder designated lists into element order so nested designators
++         for the same element are merged and omitted slots become INIT_HOLE
++         entries that the loop below can zero. */
 +      for (elem = iloop; elem && !elem->designation; elem = elem->next)
 +        ;
 +      if (elem)
@@ -226,7 +266,7 @@ index 4fc19e9ca..893786b3e 100644
 +          elem = iloop;
 +          if (iloop && iloop->type == INIT_HOLE)
 +            {
-+              /* static storage is zero as it is */
++              /* Static storage is already zero-initialized. */
 +              if (!AST_SYMBOL (rootValue)->islocal)
 +                {
 +                  idx++;
@@ -252,17 +292,17 @@ index 4fc19e9ca..893786b3e 100644
  
    /* if we have not been given a size  */
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index 90a2d4cb7..ac14466f5 100644
+index 90a2d4cb7..62cfbc5cc 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
 @@ -1050,12 +1050,17 @@ nextInitSlot (sym_link * type, int slot)
  /*   union through one alternative and walks past the members       */
  /*   promoted out of the others, the way printIvalStruct() does, so */
  /*   that they consume no initializer of their own.                 */
-+/*   PARTS, unless NULL, takes the initializers for a part of an    */
-+/*   object that an expression initializes as a whole, as in        */
-+/*   {.t = x, .t.l = 1}. They keep their designation and are not in */
-+/*   the list returned.                                             */
++/*   If PARTS is non-NULL, multi-step initializers targeting part   */
++/*   of an expression-initialized slot (e.g. {.t = x, .t.l = 1})    */
++/*   are collected in *PARTS with their designations intact rather  */
++/*   than placed in the returned list.                              */
  /*------------------------------------------------------------------*/
 -static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipaliases)
 +static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipaliases, initList ** parts)
@@ -271,7 +311,7 @@ index 90a2d4cb7..ac14466f5 100644
 +  initList *iloop, *nlist, **nlistArray, **partArray = NULL;
    symbol *sflds;
    int size=0, idx;
-+  int last = 0;                 /* the slot of the initializer ahead of iloop */
++  int last = 0;                 /* slot index of the previous initializer */
  
    if (!IS_AGGREGATE (type) || (ilist && ilist->designatorsChecked == INITIALISER_RESOLVED))
      return ilist;
@@ -291,8 +331,8 @@ index 90a2d4cb7..ac14466f5 100644
 +              last = idx;
 +              if (partArray && nlistArray[idx] && nlistArray[idx]->type == INIT_NODE)
 +                {
-+                  /* The expression stays the initializer of the object;
-+                     this one changes a part of it (C11 6.7.9p19). */
++                  /* Keep the whole-object expression and record this
++                     subobject override to apply afterward (C11 6.7.9p19). */
 +                  initList **eol, *part;
 +
 +                  if (iloop->type == INIT_NODE)
@@ -316,7 +356,7 @@ index 90a2d4cb7..ac14466f5 100644
            if (idx >= size)
 -            continue;
 +            {
-+              /* createIvalStruct() does not get this one to diagnose it */
++              /* Warn here because createIvalStruct() will not see dropped entries. */
 +              if (partArray && size && IS_STRUCT (type))
 +                werrorfl (iloop->filename, iloop->lineno, W_EXCESS_INITIALIZERS, "struct",
 +                          findStructFieldAt (type, last)->name);
@@ -331,7 +371,7 @@ index 90a2d4cb7..ac14466f5 100644
          }
      }
  
-+  /* hand over the parts, which are for different objects from slot to slot */
++  /* Append each slot's subobject overrides to *parts; slots are disjoint. */
 +  for (idx = 0; partArray && idx < size; idx++)
 +    {
 +      while (*parts)
@@ -360,10 +400,10 @@ index 90a2d4cb7..ac14466f5 100644
 +}
 +
 +/*------------------------------------------------------------------*/
-+/* reorderIlistCode - the same, for createIval(), which initializes */
-+/*   by code and so can also change a part of an object that an     */
-+/*   expression initialized as a whole. Those initializers are      */
-+/*   added to PARTS, to be applied after the list returned.         */
++/* reorderIlistCode - like reorderIlistIval(), for createIval().    */
++/*   Because initialization runs as code, subobject overrides on    */
++/*   expression-initialized slots are collected in *PARTS to be     */
++/*   emitted after the reordered list.                              */
 +/*------------------------------------------------------------------*/
 +initList *reorderIlistCode (sym_link * type, initList * ilist, initList ** parts)
 +{
@@ -385,22 +425,15 @@ index 995fb0568..796a6b35b 100644
  value *constFixed16x16Val (const char *);
 diff --git a/support/regression/tests/bug-3121.c b/support/regression/tests/bug-3121.c
 new file mode 100644
-index 000000000..67f187255
+index 000000000..34ea56071
 --- /dev/null
 +++ b/support/regression/tests/bug-3121.c
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,203 @@
 +/* bug-3121.c
-+   In the initializer list of a struct that is initialized by code, as one
-+   with automatic storage is, a designator was honoured ahead of the first
-+   initializer without one only. Behind it, initializers went to the members
-+   in order whatever they designated, or were rejected ("initialization needs
-+   curly braces"). Each of several initializers for parts of one member or
-+   element zeroed the rest of it again, and one for a part of a member that an
-+   expression had initialized was dropped. In an array, elements ahead of a
-+   designated one were left uninitialized, and zeroed after all when their
-+   initializer came later in the list.
-+
-+   The first case is the one of the ticket, the example of C defect report 413.
++   Designated initializers for automatic and global structs, unions, and
++   arrays, including designators after positional entries, multi-step
++   nested designators, omitted elements, and subobject overrides after a
++   whole-member expression initializer (the example from C DR 413).
 + */
 +
 +#include <testfwk.h>
@@ -435,7 +468,7 @@ index 000000000..67f187255
 +	long n;
 +};
 +
-+/* comment 5 of the ticket */
++/* Struct with an anonymous union. */
 +struct B {
 +	char a;
 +	union {
@@ -452,8 +485,8 @@ index 000000000..67f187255
 +char gv[4] = {[2] = 4, 5, [0] = 3};
 +const struct B cb = {.c = 42};
 +
-+/* Each of these is called twice and leaves a pattern in its variables, so
-+   that a part the initializer does not reach is not zero by accident. */
++/* Call each helper twice and fill its local objects with 0x5a before
++   returning so omitted members do not appear zero by chance. */
 +
 +static void
 +checkOverride (void)
@@ -461,7 +494,7 @@ index 000000000..67f187255
 +	struct S l = {1, .t = x, .t.l = 41, };
 +
 +	ASSERT (l.i == 1);
-+#ifdef __SDCC /* GCC initializes t anew for its second initializer */
++#ifdef __SDCC /* GCC zeroes l.t.k when .t.l overrides part of t */
 +	ASSERT (l.t.k == 42);
 +#endif
 +	ASSERT (l.t.l == 41);
@@ -541,7 +574,7 @@ index 000000000..67f187255
 +
 +	ASSERT (w[0].a == 0);
 +	ASSERT (w[0].c == 0);
-+#ifdef __SDCC /* as above */
++#ifdef __SDCC /* GCC zeroes w[1].a and w[1].c when [1].b overrides part of w[1] */
 +	ASSERT (w[1].a == 7);
 +	ASSERT (w[1].c == 9);
 +#endif
@@ -601,15 +634,14 @@ index 000000000..67f187255
 +}
 diff --git a/support/valdiag/tests/bug-3121.c b/support/valdiag/tests/bug-3121.c
 new file mode 100644
-index 000000000..2cd179d41
+index 000000000..6cabbf944
 --- /dev/null
 +++ b/support/valdiag/tests/bug-3121.c
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,67 @@
 +/* bug-3121.c
 +
-+   An initializer behind the last member of a struct is in excess. The
-+   compiler gives a warning for it when code initializes the struct, with
-+   designators anywhere in the list and without designators.
++   Verify that excess initializers after the last member of an automatic
++   struct produce a warning, whether or not the list uses designators.
 + */
 +
 +struct s
@@ -629,8 +661,7 @@ index 000000000..2cd179d41
 +  unsigned char q;
 +};
 +
-+/* a designator behind an initializer without one, and more initializers
-+   than members */
++/* Designator after a positional entry, with more entries than members. */
 +#ifdef TEST1
 +void f (void)
 +{
@@ -639,7 +670,7 @@ index 000000000..2cd179d41
 +}
 +#endif
 +
-+/* the same with as many initializers as members */
++/* Same total count as members, with one entry past the last member. */
 +#ifdef TEST2
 +void f (void)
 +{
@@ -648,7 +679,7 @@ index 000000000..2cd179d41
 +}
 +#endif
 +
-+/* a designator for a member of a member */
++/* Nested designator after a positional entry, with an excess entry. */
 +#ifdef TEST3
 +void f (void)
 +{
@@ -657,7 +688,7 @@ index 000000000..2cd179d41
 +}
 +#endif
 +
-+/* designators ahead of the initializers without one */
++/* Leading designator followed by positional entries past the end. */
 +#ifdef TEST4
 +void f (void)
 +{
@@ -666,7 +697,7 @@ index 000000000..2cd179d41
 +}
 +#endif
 +
-+/* no designator */
++/* Positional initializers only, with one excess entry. */
 +#ifdef TEST5
 +void f (void)
 +{

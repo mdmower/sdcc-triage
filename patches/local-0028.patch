@@ -1,40 +1,64 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 25 Nov 2026 13:57:33 -0800
-Subject: [PATCH] [local #0028] Take the size of void as 1 in pointer
- arithmetic and in sizeof
+Subject: [PATCH] [local #0028] Treat void as size 1 in pointer arithmetic and
+ sizeof
 
-The front end took the size of void as 0. The addition and the
-subtraction of an integer left a pointer to void unchanged, and so did
-+=, -=, ++, and --, each with warning 178 (size of void is zero):
+In SDCC's front end, getSize() returns 0 for void. Pointer arithmetic on
+a void * ('+', '-', '+=', '-=', '++', '--') multiplies the integer
+operand by that size, so the pointer never advances and SDCC emits
+warning 178 (W_SIZEOF_VOID, "size of void is zero"). In a byte copy loop
+such as:
 
-    void *p;
+    void copy (void *to, const void *from, unsigned char k)
+    {
+      while (k--)
+        *(unsigned char *) to++ = *(const unsigned char *) from++;
+    }
 
-    p = p + 2;      /* p kept its value */
-    p++;            /* p kept its value */
+every iteration copies only the first byte. Both sizeof (void) and
+sizeof applied to a void expression evaluate to 0 with no diagnostic,
+because both sizeof paths exempt void from error 176
+(E_SIZEOF_INCOMPLETE_TYPE). When valForCastAggr() folds a
+static-storage-duration initializer such as
+"void *q = (void *) &obj + 3;" (as under mcs51 --model-large), it also
+scales the constant offset by getSize() without warning and emits
+"(_obj + 0)".
 
-sizeof (void) and sizeof of an expression of type void were 0, and the
-compiler did not give a diagnostic. ISO C does not allow these
-constructs (C11 6.5.6 and 6.5.3.4). GNU C takes the size of void as 1
-for them, and sources that are written for GCC rely on that.
+ISO C forbids both arithmetic on pointers to void (C11 6.5.6) and sizeof
+on void (C11 6.5.3.4). Upstream SDCC intentionally uses size 0 with
+warning 178 for void pointer arithmetic (r16829 for bug #4056; see also
+bug #4085). GNU C instead defines the size of void as 1 for both
+constructs, and code written for GCC relies on that size.
 
-The size is now 1 in these places:
+Change SDCC's behavior from upstream's size of 0 to match GNU C's size
+of 1 while keeping warning 178 (rather than an error) in all standard
+modes (--std-cXX and --std-sdccXX). Leave getSize() returning 0 for
+void, and treat void as size 1 with warning 178 at these nine front-end
+sites:
 
 - geniCodeAdd(), geniCodeSubtract(), geniCodePostInc(),
-  geniCodePreInc(), geniCodePostDec(), and geniCodePreDec() for the
-  arithmetic.
-- valForCastAggr() for the initializer of an object with static
-  storage duration, as in void *q = (void *) &obj + 3. The value of
-  this initializer was the address of obj, and the compiler did not
-  give a warning.
-- The SIZEOF case of decorateType() and sizeofOp() for sizeof.
+  geniCodePreInc(), geniCodePostDec(), and geniCodePreDec() in
+  src/SDCCicode.c for pointer arithmetic (compound '+=' and '-=' go
+  through geniCodeAdd() and geniCodeSubtract()).
+- The SIZEOF case of decorateType() and sizeofOp() in src/SDCCast.c for
+  sizeof on void expressions and types, adding warning 178 to both.
+- valForCastAggr() in src/SDCCval.c for static-storage-duration
+  pointer-offset initializers, also adding warning 178.
 
-Each of these functions raises warning 178, and the text of the warning
-is now "size of void is taken as 1". The difference of two pointers to
-void already was the number of bytes, and it does not change.
+Update the text of warning 178 in src/SDCCerr.c (and the matching
+comment in src/SDCCerr.h) to "size of void is taken as 1". Keep warning
+number 178 and W_SIZEOF_VOID unchanged so existing
+"#pragma disable_warning 178" directives and
+support/valdiag/tests/bug-4056.c continue to work. Leave subtraction of
+two void * pointers unchanged; that operation already yields the byte
+difference without a warning.
 
-Adds tests/void-size.c to the regression tests and to the valdiag
-tests.
+Add regression coverage in support/regression/tests/void-size.c (void *
+arithmetic, static initializers, pointer differences, sizeof on void,
+and mcs51 __xdata and __idata void pointers) and diagnostic checks in
+support/valdiag/tests/void-size.c. Update the warning 178 comment in
+support/regression/tests/bug-2710.c.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
@@ -44,24 +68,24 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  src/SDCCicode.c                      |  40 +++-
  src/SDCCval.c                        |  10 +-
  support/regression/tests/bug-2710.c  |   2 +-
- support/regression/tests/void-size.c | 272 +++++++++++++++++++++++++++
- support/valdiag/tests/void-size.c    |  43 +++++
- 8 files changed, 371 insertions(+), 17 deletions(-)
+ support/regression/tests/void-size.c | 271 +++++++++++++++++++++++++++
+ support/valdiag/tests/void-size.c    |  42 +++++
+ 8 files changed, 369 insertions(+), 17 deletions(-)
  create mode 100644 support/regression/tests/void-size.c
  create mode 100644 support/valdiag/tests/void-size.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index bbd23835d..d20811ab7 100644
+index cf5bf5f56..ddd379cde 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -6577,11 +6577,16 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -6573,11 +6573,16 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
          struct dbuf_s dbuf;
          int size = getSize (tree->right->ftype);
  
 +        if (IS_VOID (tree->right->ftype))
 +          {
 +            werrorfl (tree->filename, tree->lineno, W_SIZEOF_VOID);
-+            size = 1; /* the size of void in GNU C */
++            size = 1; /* GNU C treats void as size 1 */
 +          }
          dbuf_init (&dbuf, 128);
          dbuf_printf (&dbuf, "%d", size);
@@ -72,7 +96,7 @@ index bbd23835d..d20811ab7 100644
            werrorfl (tree->filename, tree->lineno, E_SIZEOF_INCOMPLETE_TYPE);
          if (IS_BITFIELD (tree->right->ftype))
            werror (E_SIZEOF_BITFLD);
-@@ -7349,11 +7354,17 @@ sizeofOp (sym_link *type)
+@@ -7345,11 +7350,17 @@ sizeofOp (sym_link *type)
    checkTypeSanity (type, "(sizeof)");
  
    /* get the size and convert it to character  */
@@ -80,7 +104,7 @@ index bbd23835d..d20811ab7 100644
 +  if (IS_VOID (type))
 +    {
 +      werror (W_SIZEOF_VOID);
-+      size = 1; /* the size of void in GNU C */
++      size = 1; /* GNU C treats void as size 1 */
 +    }
    dbuf_init (&dbuf, 128);
 -  dbuf_printf (&dbuf, "%d", size = getSize (type));
@@ -119,7 +143,7 @@ index 565c47e15..3aaa6758c 100644
    W_COMPLEMENT                  = 180, /* ~bit can give unexpected results */
    E_SHADOWREGS_NO_ISR           = 181, /* shadowregs keyword following non-ISR function */
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index acdafd092..0ec3b9c34 100644
+index c95187429..541fdc84d 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
 @@ -2431,18 +2431,23 @@ geniCodeSubtract (operand * left, operand * right, RESULT_TYPE resultType)
@@ -137,7 +161,7 @@ index acdafd092..0ec3b9c34 100644
 -            werror (W_SIZEOF_VOID);
 +            {
 +              werror (W_SIZEOF_VOID);
-+              nBytes = 1; /* the size of void in GNU C */
++              nBytes = 1; /* GNU C treats void as size 1 */
 +            }
          }
  
@@ -165,7 +189,7 @@ index acdafd092..0ec3b9c34 100644
 -            werror (W_SIZEOF_VOID);
 +            {
 +              werror (W_SIZEOF_VOID);
-+              nBytes = 1; /* the size of void in GNU C */
++              nBytes = 1; /* GNU C treats void as size 1 */
 +            }
          }
        // there is no need to multiply with 1
@@ -186,7 +210,7 @@ index acdafd092..0ec3b9c34 100644
 -        werror (W_SIZEOF_VOID);
 +        {
 +          werror (W_SIZEOF_VOID);
-+          size = 1; /* the size of void in GNU C */
++          size = 1; /* GNU C treats void as size 1 */
 +        }
      }
    recordPointerCheck (srcOp, NULL, POINTER_ARITHMETIC);
@@ -198,7 +222,7 @@ index acdafd092..0ec3b9c34 100644
 -        werror (W_SIZEOF_VOID);
 +        {
 +          werror (W_SIZEOF_VOID);
-+          size = 1; /* the size of void in GNU C */
++          size = 1; /* GNU C treats void as size 1 */
 +        }
      }
    recordPointerCheck (rop, NULL, POINTER_ARITHMETIC);
@@ -210,7 +234,7 @@ index acdafd092..0ec3b9c34 100644
 -        werror (W_SIZEOF_VOID);
 +        {
 +          werror (W_SIZEOF_VOID);
-+          size = 1; /* the size of void in GNU C */
++          size = 1; /* GNU C treats void as size 1 */
 +        }
      }
    recordPointerCheck (srcOp, NULL, POINTER_ARITHMETIC);
@@ -222,13 +246,13 @@ index acdafd092..0ec3b9c34 100644
 -        werror (W_SIZEOF_VOID);
 +        {
 +          werror (W_SIZEOF_VOID);
-+          size = 1; /* the size of void in GNU C */
++          size = 1; /* GNU C treats void as size 1 */
 +        }
      }
    recordPointerCheck (rop, NULL, POINTER_ARITHMETIC);
  
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index 49111c9de..8bd86b565 100644
+index 9a0b7f916..4ba676d5f 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
 @@ -4126,16 +4126,24 @@ value *
@@ -246,7 +270,7 @@ index 49111c9de..8bd86b565 100644
 +  if (IS_VOID (type->next))
 +    {
 +      werror (W_SIZEOF_VOID);
-+      size = 1; /* the size of void in GNU C */
++      size = 1; /* GNU C treats void as size 1 */
 +    }
 +
    val = newValue ();
@@ -258,7 +282,7 @@ index 49111c9de..8bd86b565 100644
    val->type = type;
    val->etype = getSpec (val->type);
 diff --git a/support/regression/tests/bug-2710.c b/support/regression/tests/bug-2710.c
-index 2b470e9ee..f28b51e3d 100644
+index 2b470e9ee..e7409a30b 100644
 --- a/support/regression/tests/bug-2710.c
 +++ b/support/regression/tests/bug-2710.c
 @@ -4,7 +4,7 @@
@@ -266,27 +290,27 @@ index 2b470e9ee..f28b51e3d 100644
  */
  
 -/* suppress warning W_SIZEOF_VOID, sizeof(void) == 0 */
-+/* suppress warning W_SIZEOF_VOID, arithmetic on a pointer to void */
++/* suppress warning W_SIZEOF_VOID, void pointer arithmetic */
  #pragma disable_warning 178
  
  /* Suppress the warning for comparing incompatible unsigned char and void targets. */
 diff --git a/support/regression/tests/void-size.c b/support/regression/tests/void-size.c
 new file mode 100644
-index 000000000..09faf76f6
+index 000000000..be1c7a858
 --- /dev/null
 +++ b/support/regression/tests/void-size.c
-@@ -0,0 +1,272 @@
-+/** void-size.c
-+    The size of void is 1 in arithmetic on a pointer to void and in
-+    sizeof, as in GNU C.
-+ */
+@@ -0,0 +1,271 @@
++/* void-size.c
++
++   Test void pointer arithmetic and sizeof on void using GNU C's size of 1.
++*/
 +
 +#include <testfwk.h>
 +
 +#ifdef __SDCC
-+/* SDCC gives warning 178 where it takes the size of void as 1 */
++/* Suppress warning 178 (W_SIZEOF_VOID) for void pointer arithmetic and sizeof. */
 +#pragma disable_warning 178
-+/* warning 88 is for the cast of a literal to a generic pointer */
++/* Suppress warning 88 (W_LITERAL_GENERIC) for casting literals to void *. */
 +#pragma disable_warning 88
 +#endif
 +
@@ -305,7 +329,7 @@ index 000000000..09faf76f6
 +static unsigned char cn;
 +static unsigned int in;
 +
-+/* arithmetic in the initializers of objects at file scope */
++/* File-scope initializers apply pointer arithmetic to a void *. */
 +static void *initAdd = (void *) &buf + 3;
 +static void *initSub = (void *) &buf - 2;
 +
@@ -318,7 +342,7 @@ index 000000000..09faf76f6
 +
 +void vf (void);
 +
-+/* the offset of p in buf */
++/* Return the byte offset of pointer p within buf. */
 +#define OFF(p) ((unsigned char) ((unsigned char *) (p) - buf))
 +
 +void
@@ -414,8 +438,7 @@ index 000000000..09faf76f6
 +  ASSERT (OFF (automatic (&buf[1], 3, 2)) == 3);
 +}
 +
-+/* the pointer is a member of a structure, and the object that another
-+   pointer points to */
++/* Operate on a void * member via struct, struct pointer, and void **. */
 +void
 +testIndirect (void)
 +{
@@ -510,7 +533,7 @@ index 000000000..09faf76f6
 +  ASSERT (12 / (sizeof (void) + 1) == 6);
 +}
 +
-+/* pointers of one and two bytes */
++/* Test mcs51 __xdata (2-byte) and __idata (1-byte) void * arithmetic. */
 +void
 +testAddressSpace (void)
 +{
@@ -550,15 +573,14 @@ index 000000000..09faf76f6
 +}
 diff --git a/support/valdiag/tests/void-size.c b/support/valdiag/tests/void-size.c
 new file mode 100644
-index 000000000..5eee97a11
+index 000000000..04b4799d8
 --- /dev/null
 +++ b/support/valdiag/tests/void-size.c
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,42 @@
 +/* void-size.c
 +
-+   The size of void is 1 in sizeof and in arithmetic on a pointer to
-+   void, as in GNU C. The compiler gives a warning for each of these
-+   expressions.
++   Verify that sizeof on void and arithmetic on void * (including static
++   initializers) emit a warning when void is treated as size 1.
 + */
 +
 +#ifdef TEST1

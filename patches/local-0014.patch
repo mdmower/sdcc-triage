@@ -1,55 +1,71 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 17 Nov 2026 20:40:26 -0800
-Subject: [PATCH] [local #0014] Read a volatile right operand of an assignment
- once
+Subject: [PATCH] [local #0014] Avoid re-reading volatile right operands of
+ assignments
 
-An expression that refers to a volatile object is evaluated strictly
-according to the rules of the abstract machine (C11 6.7.3), which
-evaluates the right operand of an assignment once. geniCodeAssign
-returns the right operand as the value of the assignment. For a volatile
-object, that operand is the symbol itself, so each use of the value read
-the object again:
+Under C11 6.7.3, expressions referencing volatile objects must strictly
+follow the abstract machine, which evaluates the right operand of an
+assignment once. In src/SDCCicode.c, geniCodeAssign() returns the right
+operand as the value of the assignment (except for bit-fields and bits,
+where it returns the left operand). Because geniCodeRValue() returns the
+symbol operand directly for a volatile symbol outside far space rather
+than loading it into an iTemp, each consumer of the assignment's value
+reads the volatile object again:
 
     volatile unsigned char status;
     unsigned char c;
 
     if ((c = status) & 0x80)    /* status was read twice */
 
-The object was read again for integers of every width, for pointers, and
-for float, where the left operand is volatile, a local variable, or an
-object that is accessed through a pointer. Two cases were not affected.
-For a global left operand that is not volatile, geniCodeAssign copies
-the right operand to an iTemp. For a right operand in far space,
-geniCodeRValue reads the object to an iTemp.
+This fault affects 8-, 16-, and 32-bit integers, float, and pointers
+when the left operand is volatile, a local variable, or accessed through
+a pointer (observed on mcs51, stm8, and z80). Non-volatile global left
+operands already avoid the extra read because geniCodeAssign() copies
+the right operand to an iTemp for them (bug #1369874). Right operands in
+far space are already loaded into an iTemp by geniCodeRValue(), and
+right operands accessed through a pointer variable are also read only
+once. On mcs51 with --model-large, volatile objects in xdata are
+therefore read once, while __sfr, __sfr16, __data, __idata, and __pdata
+objects are still read again.
 
-ast2iCode now copies a volatile right operand to an iTemp before the
-assignment, and the iTemp is the value of the assignment. It does not
-make the copy for an assignment that is a statement, because the value
-of a statement is not used.
+In the '=' case of ast2iCode(), when isOperandVolatile() reports a
+non-iTemp volatile right operand, the left operand is not a bit-field or
+bit, and the assignment's value may be used, copy the right operand into
+a new iTemp before calling geniCodeAssign(). Strip volatile and _Atomic
+from the iTemp's type as checkTypes() does so that geniCodeAssign()
+stores from and returns a non-volatile temporary. To keep code
+generation unchanged for standalone assignment statements, record the
+current statement node in a static pointer unusedValue when descending
+into NULLOP and BLOCK subtrees and into the statement of a LABEL node,
+and skip the copy when tree equals unusedValue. Because unusedValue
+tracks statements only, assignments discarded by a comma operator or a
+cast to void still get the temporary copy.
 
-Adds tests/assignment-volatile.c.
+Add support/regression/tests/assignment-volatile.c to verify assignment
+results with volatile right operands across all ports and, on stm8, to
+count reads through the uCsim simulator interface.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCicode.c                               |  36 +++-
+ src/SDCCicode.c                               |  34 ++-
  .../regression/tests/assignment-volatile.c    | 202 ++++++++++++++++++
- 2 files changed, 237 insertions(+), 1 deletion(-)
+ 2 files changed, 235 insertions(+), 1 deletion(-)
  create mode 100644 support/regression/tests/assignment-volatile.c
 
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index 9485fdb84..3c7fd55f8 100644
+index c571b3034..10589841a 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
 @@ -47,6 +47,7 @@ int inlinedActive = 0;
  
  symbol *returnLabel;            /* function return label */
  symbol *entryLabel;             /* function entry  label */
-+static const ast *unusedValue;  /* tree whose value is not used */
++static const ast *unusedValue;  /* AST node whose value is discarded */
  
  /*-----------------------------------------------------------------*/
  /* forward definition of some functions */
-@@ -4724,10 +4725,12 @@ ast2iCode (ast * tree, int lvl)
+@@ -4725,10 +4726,12 @@ ast2iCode (ast * tree, int lvl)
        int oldInlinedActive = inlinedActive;
        if (tree->inlined)
          inlinedActive = 1;
@@ -62,17 +78,15 @@ index 9485fdb84..3c7fd55f8 100644
        if (tree->right && tree->right->type == EX_VALUE)
          geniCodeDummyRead (ast2iCode (tree->right, lvl + 1));
        else
-@@ -5047,6 +5050,34 @@ ast2iCode (ast * tree, int lvl)
+@@ -5046,6 +5049,32 @@ ast2iCode (ast * tree, int lvl)
                  return geniCodeCast (type, right, true);
                }
            }
 +
-+        /* geniCodeAssign() returns the right operand as the value of
-+           the assignment, and each use of that value would read a
-+           volatile right operand again. The value is therefore a copy
-+           that precedes the assignment. The copy is not made for an
-+           assignment that is a statement, because its value is not
-+           used. */
++        /* geniCodeAssign() returns the right operand as the assignment's value
++           (except for bit-fields and bits), so a volatile right operand would
++           be re-read on every use. Load it into an iTemp beforehand unless this
++           assignment is a statement with a discarded value. */
 +        if (tree != unusedValue && !IS_BITVAR (tree->ftype) && isOperandVolatile (right, false))
 +          {
 +            iCode *ic = newiCode ('=', NULL, right);
@@ -81,7 +95,7 @@ index 9485fdb84..3c7fd55f8 100644
 +            IC_RESULT (ic) = right = newiTempOperand (operandType (right), 0);
 +            ADDTOCHAIN (ic);
 +
-+            /* iTemps are not volatile, see checkTypes() */
++            /* Do not propagate volatile or _Atomic onto the new iTemp (see checkTypes()). */
 +            type = operandType (right);
 +            if (IS_DECL (type))
 +              {
@@ -97,7 +111,7 @@ index 9485fdb84..3c7fd55f8 100644
          return geniCodeAssign (left, right, 0, 1);
        }
      case MUL_ASSIGN:
-@@ -5138,7 +5169,10 @@ ast2iCode (ast * tree, int lvl)
+@@ -5137,7 +5166,10 @@ ast2iCode (ast * tree, int lvl)
            return NULL;
          }
        else
@@ -111,25 +125,25 @@ index 9485fdb84..3c7fd55f8 100644
        geniCodeGoto (OP_SYMBOL (ast2iCode (tree->left, lvl + 1)));
 diff --git a/support/regression/tests/assignment-volatile.c b/support/regression/tests/assignment-volatile.c
 new file mode 100644
-index 000000000..480d92f8b
+index 000000000..2c0b3d84e
 --- /dev/null
 +++ b/support/regression/tests/assignment-volatile.c
 @@ -0,0 +1,202 @@
 +/** assignment-volatile.c
-+    A volatile right operand of an assignment is read once, also when the
-+    value of the assignment is used.
++    Verify that a volatile right operand of an assignment is evaluated
++    only once even when the assignment's value is used.
 + */
 +
 +#include <testfwk.h>
 +
 +#include <stdint.h>
 +
-+/* right operands */
++/* Volatile objects read on the right-hand side. */
 +volatile uint8_t v8 = 200;
 +volatile uint16_t v16 = 50000u;
 +volatile uint32_t v32 = 0x89abcdeful;
 +
-+/* left operands */
++/* Volatile objects written on the left-hand side. */
 +volatile uint8_t w8;
 +volatile uint16_t w16;
 +volatile uint32_t w32;
@@ -193,12 +207,11 @@ index 000000000..480d92f8b
 +}
 +
 +#ifdef __SDCC_stm8
-+/* The regression tests for stm8 run in uCsim, which has its simulator
-+   interface at 0x7fff. After the command 'I' with the parameter 'p', the
-+   interface answers with the bytes 2, 1, and 4, and each read of the
-+   interface gives the next byte. The byte that follows an expression
-+   shows how many times the expression read an object that has its last
-+   byte at 0x7fff. */
++/* On stm8, uCsim maps its simulator interface to 0x7fff. Sending the
++   command 'I' with parameter 'p' queues the response bytes 2, 1, and 4,
++   advancing by one byte per read of 0x7fff. Placing each volatile
++   object so its last byte sits at 0x7fff lets the next read of sif
++   reveal how many times an expression read that object. */
 +volatile __at (0x7fff) uint8_t sif;
 +volatile __at (0x7ffe) uint16_t sif16;
 +volatile __at (0x7ffc) uint32_t sif32;
@@ -212,8 +225,9 @@ index 000000000..480d92f8b
 +  sif = 'p';
 +}
 +
-+/* The next byte of the answer is 1 after one read. The interface accepts
-+   the next command after the last byte of the answer is read. */
++/* Read the remaining response bytes and return the first of them, which
++   is 1 when the preceding expression read sif once. Draining the final
++   byte is required before the interface will accept another command. */
 +static uint8_t
 +sifNext (void)
 +{
@@ -243,12 +257,12 @@ index 000000000..480d92f8b
 +  uint8_t c, next;
 +  uint16_t s;
 +
-+  /* The interface answers the command '_' with '!'. */
++  /* Skip the read-count checks if the uCsim interface does not answer '_' with '!'. */
 +  sif = '_';
 +  if (sif != '!')
 +    return;
 +
-+  /* volatile left operand */
++  /* Chained assignment through a volatile left operand. */
 +  sifStart ();
 +  i = w8 = sif;
 +  next = sifNext ();
@@ -256,7 +270,7 @@ index 000000000..480d92f8b
 +  ASSERT (w8 == 2);
 +  ASSERT (next == 1);
 +
-+  /* local variable as the left operand */
++  /* Assignment to a local variable used in a condition. */
 +  g8 = 0;
 +  sifStart ();
 +  if ((c = sif) & 2)
@@ -265,7 +279,7 @@ index 000000000..480d92f8b
 +  ASSERT (g8 == 2);
 +  ASSERT (next == 1);
 +
-+  /* left operand that is accessed through a pointer */
++  /* Chained assignment through a dereferenced pointer. */
 +  g8 = 0;
 +  sifStart ();
 +  i = *p8 = sif;
@@ -274,7 +288,7 @@ index 000000000..480d92f8b
 +  ASSERT (g8 == 2);
 +  ASSERT (next == 1);
 +
-+  /* return value and argument */
++  /* Assignment value used as a return value and as a function argument. */
 +  sifStart ();
 +  c = sifRet ();
 +  next = sifNext ();
@@ -287,7 +301,7 @@ index 000000000..480d92f8b
 +  ASSERT (c == 2);
 +  ASSERT (next == 1);
 +
-+  /* 16 and 32 bits */
++  /* 16-bit and 32-bit volatile right operands. */
 +  sifStart ();
 +  g32 = s = sif16;
 +  next = sifNext ();
@@ -309,7 +323,7 @@ index 000000000..480d92f8b
 +  ASSERT (g32 == w32);
 +  ASSERT (next == 1);
 +
-+  /* a statement, whose value is not used */
++  /* Standalone assignment statement whose value is discarded. */
 +  sifStart ();
 +  w8 = sif;
 +  next = sifNext ();

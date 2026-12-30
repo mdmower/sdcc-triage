@@ -1,17 +1,21 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 22 Dec 2026 23:01:59 -0800
-Subject: [PATCH] [local #0073] Use the type's range for a signed char result
- whose range exceeds the type's maximum
+Subject: [PATCH] [local #0073] Reset signed ranges above type maximum in
+ recompute_node()
 
-For a signed char result, recompute_node() starts with the range -128 to
-255 that getTypeValinfo (type, true) gives. valinfoPlus(), valinfoMinus(),
-valinfoMult(), and valinfoLeft() accept each range that they compute
-inside it, and valinfoOr() and valinfoXor() do not compare their range
-with it. A result above 127 wraps to a negative value. Its range stayed
-above 127, so the compiler took the result as nonnegative.
+In src/SDCCgenconstprop.cc, recompute_node() initializes each iCode
+result with getTypeValinfo (type, true). For signed char, that loose
+range runs from -128 to 255 instead of -128 to 127 because the AST
+sometimes uses signed char where unsigned char belongs. Since
+valinfoPlus(), valinfoMinus(), valinfoMult(), and valinfoLeft() accept
+any computed range within those bounds, and valinfoOr() and valinfoXor()
+do not check their computed range against the initial bounds, a signed
+char result can keep a nonnegative range extending past 127. Values
+above 127 wrap to negative numbers in a signed char, so later passes
+that rely on the range mistakenly treat the result as nonnegative.
 
-In
+For example:
 
     int8_t f (uint8_t a)
     {
@@ -20,36 +24,44 @@ In
       return (y >= 0) ? 1 : 0;
     }
 
-x is in the range 0 to 100, and the range of y was 0 to 200. The compiler
-took y >= 0 as true, so f returned 1 for a = 100, where y is -56.
-Conversions to wider types, multiplications with wider results, right
-shifts, divisions, remainders, and the ranges after a branch used such a
-range of y too.
+Here x has range 0 to 100 and y gets the range 0 to 200. The compiler
+treats "y >= 0" as always true, so f() returns 1 for a = 100 even though
+y wraps to -56. Using such a value in a conversion to int, a
+multiplication with an int result, a right shift, a division, a
+remainder, or a comparison after a branch also produces wrong results.
 
-recompute_node() now gives a signed result the range of
-getTypeValinfo (type, true) when the maximum of its range is above the
-type's maximum. It compares after valinfoUpdate(), which can lower the
-maximum from the known bits.
+In recompute_node(), check signed integer results after calling
+valinfoUpdate(). When the computed upper bound exceeds the strict
+maximum of the result type, reset the result's min and max to the loose
+bounds from getTypeValinfo (type, true), which are -128 to 255 for
+signed char. Run this check after valinfoUpdate() so that known bits can
+first tighten the upper bound (as with a signed char "a & 3", where
+known bits give 0 to 3). Leave getTypeValinfo() and the individual
+valinfo helpers unchanged.
 
-Adds tests/signed-char-wrap.c.
+Add regression tests in support/regression/tests/signed-char-wrap.c
+covering wrapping signed char arithmetic, shift, and bitwise results,
+downstream uses of the wrapped value, a comparison after a branch, and
+an unsigned char control case.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCgenconstprop.cc                     |  12 ++
- support/regression/tests/signed-char-wrap.c | 187 ++++++++++++++++++++
- 2 files changed, 199 insertions(+)
+ src/SDCCgenconstprop.cc                     |  13 ++
+ support/regression/tests/signed-char-wrap.c | 184 ++++++++++++++++++++
+ 2 files changed, 197 insertions(+)
  create mode 100644 support/regression/tests/signed-char-wrap.c
 
 diff --git a/src/SDCCgenconstprop.cc b/src/SDCCgenconstprop.cc
-index 5e3bd654d..6a2a6a74a 100644
+index 5e3bd654d..426dc5e69 100644
 --- a/src/SDCCgenconstprop.cc
 +++ b/src/SDCCgenconstprop.cc
-@@ -1249,6 +1249,18 @@ recompute_node (cfg_t &G, unsigned int i, ebbIndex *ebbi, std::pair<std::queue<u
+@@ -1249,6 +1249,19 @@ recompute_node (cfg_t &G, unsigned int i, ebbIndex *ebbi, std::pair<std::queue<u
        if (resultsym)
          {
            valinfoUpdate (&resultvalinfo);
-+          // A signed result above its type's maximum wraps to a negative value. The loose upper limit allows a range with such values, and that range is not the result's range.
-+          // valinfoUpdate () comes first, because it can lower the maximum from the known bits.
++          // Signed values above the strict type maximum wrap to negative values, so reset
++          // any range past that limit (such as under getTypeValinfo()'s loose bound).
++          // Check after valinfoUpdate() so known bits can tighten max first.
 +          sym_link *resulttype = operandType (ic->result);
 +          if (!resultvalinfo.anything && IS_INTEGRAL (resulttype) && !IS_UNSIGNED (resulttype))
 +            {
@@ -65,15 +77,13 @@ index 5e3bd654d..6a2a6a74a 100644
  #endif
 diff --git a/support/regression/tests/signed-char-wrap.c b/support/regression/tests/signed-char-wrap.c
 new file mode 100644
-index 000000000..190e01456
+index 000000000..91c87fedb
 --- /dev/null
 +++ b/support/regression/tests/signed-char-wrap.c
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,184 @@
 +/* signed-char-wrap.c
-+   Results of type signed char that are above 127 before the conversion to
-+   the type, and negative after it. Generalized constant propagation has a
-+   range of 0 to 100 for each operand, and it must not take such a result as
-+   nonnegative.
++   Verify that generalized constant propagation does not treat signed char
++   results wrapping past 127 to negative values as nonnegative.
 + */
 +
 +#include <testfwk.h>
@@ -112,7 +122,7 @@ index 000000000..190e01456
 +  return (y >= 0) ? 1 : 0;
 +}
 +
-+/* The operation has the type signed char when one operand has it. */
++/* Mixed unsigned char and signed char operands converted to signed char. */
 +static int8_t
 +addMixed (uint8_t a, uint8_t b)
 +{
@@ -138,9 +148,8 @@ index 000000000..190e01456
 +  return (y >= 0) ? 1 : 0;
 +}
 +
-+/* The result is an operand of a conversion to a wider type, a
-+   multiplication with a wider result, a right shift, a division, and a
-+   remainder. */
++/* Wrapped signed char used in a conversion to int, a multiplication yielding
++   int, a right shift, a division, and a remainder. */
 +static int8_t
 +widen (uint8_t a)
 +{
@@ -183,7 +192,7 @@ index 000000000..190e01456
 +  return y % 3;
 +}
 +
-+/* The second comparison follows a branch on the result. */
++/* Comparison against zero after branching on the wrapped result. */
 +static int8_t
 +branch (uint8_t a)
 +{
@@ -194,7 +203,7 @@ index 000000000..190e01456
 +  return (y >= 0) ? 1 : 0;
 +}
 +
-+/* The result of the addition is converted to unsigned char and stays 200. */
++/* Control case with an unsigned char result, where 200 does not wrap. */
 +static uint8_t
 +addUnsigned (uint8_t a)
 +{

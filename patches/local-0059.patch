@@ -1,22 +1,42 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 9 Dec 2026 01:28:11 -0800
-Subject: [PATCH] [local #0059] Clear the other operand's use when killiCode()
- keeps a volatile read
+Subject: [PATCH] [local #0059] Clear uses of dropped non-volatile operands in
+ killiCode()
 
-killiCode() keeps the iCodes that have a volatile operand. It changes
-their operator to DUMMY_READ_VOLATILE and sets the operands that are not
-volatile to NULL. It did not clear the iCode's key from OP_USES of those
-operands.
+In src/SDCCopt.c, killiCode() preserves a dead iCode that reads a
+volatile operand by changing its operator to DUMMY_READ_VOLATILE and
+setting ic->result and each non-volatile source operand to NULL. When
+killiCode() nulls out a non-volatile operand, it does not remove
+ic->key from OP_USES of that operand, leaving a stale use entry
+pointing to an iCode that no longer references the operand.
 
-Since the fix for bug #3998, killDeadCode() calls killiCode() for each
-iCode that has a temporary as an operand and is in an unreachable block.
-iCodeFromeBBlock() then leaves the block out, and unsetDefsAndUses()
-clears the key only for the operands that the iCode has. The key stayed
-in OP_USES of the temporary. The second pass of generalized constant
-propagation did not find an iCode for that key, and the assertion in
-optimizeNarrowOpNet() failed. In this function the first pass finds
-that the second condition is false:
+Since r16698 (the fix for bug #3998), killDeadCode() with cleanblocks
+true calls killiCode() on every iCode in a noPath basic block that has
+an iTemp as an operand. If such an iCode also has a volatile operand,
+killiCode() converts the iCode to DUMMY_READ_VOLATILE and detaches the
+iTemp while leaving ic->key in the iTemp's OP_USES set.
+iCodeFromeBBlock() then omits the noPath block from the function's
+iCode chain; even when iCodeFromeBBlock() calls unsetDefsAndUses() on
+the omitted block's iCodes (from the commit for local #0057),
+unsetDefsAndUses() only clears keys for operands still attached to the
+iCode. Next, computeLiveRanges() rebuilds iCodehTab from the surviving
+iCodes, so the dropped iCode's key is absent from iCodehTab. In the
+second optimizing pass of generalized constant propagation,
+optimizeNarrowOpNet() in src/SDCCgenconstprop.cc looks up each key in
+an iTemp's OP_USES set in iCodehTab and aborts on wassert (uic) when
+iCodehTab has no entry for a stale key. Because optimizeNarrowOpNet()
+walks uses in key order and returns at the first operation outside its
+supported set, the assertion fires only when every lower-keyed use of
+the iTemp is a supported operation such as a comparison.
+
+In the function below, the first optimizing pass of generalized
+constant propagation determines that "(x & 3) > 5" is always false,
+leaving the guarded block unreachable (noPath). killDeadCode() converts
+"next + port" to DUMMY_READ_VOLATILE and drops next, leaving a stale
+key in OP_USES of the iTemp for next; because "next == 7" is a
+comparison accepted by optimizeNarrowOpNet(), the second optimizing
+pass reaches the stale key and aborts:
 
     __data volatile unsigned char port;
     unsigned char result, flag;
@@ -31,36 +51,50 @@ that the second condition is false:
         result = next + port;
     }
 
-The assertion failed for it on mcs51 with the small and large memory
-models, on z80, and on stm8. Without __data and with --model-large, port
-is in external data memory. geniCodeRValue() copies such an object to a
-temporary before the addition, and sdcc compiled the function.
+With __data on port, sdcc hits the assertion with -mmcs51, -mmcs51
+--model-large, -mmcs51 --stack-auto, -mmcs51 --model-large
+--stack-auto, -mstm8, and -mz80; replacing the __data object with an
+__sfr hits the assertion under all four mcs51 option combinations as
+well. Without __data, sdcc still hits the assertion with -mmcs51,
+-mmcs51 --stack-auto, -mstm8, and -mz80, but compiles the function with
+-mmcs51 --model-large: under --model-large, port resides in external
+data memory, so geniCodeRValue() copies port into an iTemp first and
+port is not a direct operand of the addition.
 
-The key also stayed in OP_USES when the iCode is reachable. For
-u = t + port, where nothing reads u, packRegsForOneuse() in the mcs51
-port counted two uses of t when a return statement was its only use.
+The stale OP_USES entry also persists when killiCode() converts a dead
+iCode in reachable code. In "u = t + port; return t;" with volatile
+port and unread u, t retains a bogus use from the converted addition
+alongside the return, so packRegsForOneuse() in src/mcs51/ralloc.c
+counts two uses of t and skips packing t under -mmcs51 and -mmcs51
+--stack-auto.
 
-killiCode() now clears the key from OP_USES of each operand that it sets
-to NULL.
+In killiCode(), before setting a non-volatile ic->left or ic->right
+operand to NULL, clear ic->key from OP_USES of that operand whenever
+IS_SYMOP holds. The other places that rewrite an iCode to
+DUMMY_READ_VOLATILE, ifxOptimize() in src/SDCCcse.c and deleteIfx() in
+src/SDCClabel.c, keep the condition operand on the iCode and do not
+drop operands.
 
-Adds tests/unreachable-volatile.c.
+Add support/regression/tests/unreachable-volatile.c with cases placing
+the volatile operand on the right and on the left of the unreachable
+operation.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCopt.c                                 | 13 +++-
- .../regression/tests/unreachable-volatile.c   | 66 +++++++++++++++++++
- 2 files changed, 77 insertions(+), 2 deletions(-)
+ .../regression/tests/unreachable-volatile.c   | 67 +++++++++++++++++++
+ 2 files changed, 78 insertions(+), 2 deletions(-)
  create mode 100644 support/regression/tests/unreachable-volatile.c
 
 diff --git a/src/SDCCopt.c b/src/SDCCopt.c
-index e60f7f5ab..7f7dde32e 100644
+index 21bf174fb..8db041184 100644
 --- a/src/SDCCopt.c
 +++ b/src/SDCCopt.c
 @@ -2096,10 +2096,19 @@ killiCode (eBBlock **ebbs, int i, int count, iCode *ic)
        /* and change the operator instead */
        ic->op = DUMMY_READ_VOLATILE;
        /* keep only the volatile operands */
-+      /* and remove the usage for the others */
++      /* and clear OP_USES for dropped operands */
        if (!volLeft)
 -        ic->left = NULL;
 +        {
@@ -80,28 +114,29 @@ index e60f7f5ab..7f7dde32e 100644
    else
 diff --git a/support/regression/tests/unreachable-volatile.c b/support/regression/tests/unreachable-volatile.c
 new file mode 100644
-index 000000000..ecaf76252
+index 000000000..c3816c19c
 --- /dev/null
 +++ b/support/regression/tests/unreachable-volatile.c
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,67 @@
 +/* unreachable-volatile.c
-+   Dead code elimination changed an unreachable operation that has a volatile
-+   operand to a read of that operand, and it kept the operation in the use
-+   set of the other operand. The next pass of generalized constant
-+   propagation then failed an assertion in the compiler.
++   Test unreachable operations with a volatile operand that dead code
++   elimination converts to a volatile read. Clearing the non-volatile
++   operand must also clear its use entry so later generalized constant
++   propagation passes do not see a stale use.
 + */
 +
 +#include <testfwk.h>
 +
-+/* port is in internal data memory on mcs51. For an object in external data
-+   memory the compiler reads the object to a temporary first, and the object
-+   is then not an operand of the addition or subtraction. */
++/* Keep port in internal data memory on mcs51; external data objects are
++   copied into a temporary first, so the volatile object is not an operand
++   of the addition or subtraction. */
 +__data volatile unsigned char port;
 +unsigned char result;
 +unsigned char flag;
 +
-+/* (x & 3) > 5 is false for every x. The compiler finds that in generalized
-+   constant propagation, and the store to result is then unreachable. */
++/* Generalized constant propagation proves (x & 3) > 5 is always false,
++   making the guarded operation on port unreachable in volatileRight()
++   and volatileLeft(). */
 +
 +void
 +volatileRight (unsigned char x)

@@ -1,37 +1,49 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Fri, 13 Nov 2026 11:02:02 -0800
-Subject: [PATCH] [local #0011] Evaluate the width of a bit-field once
+Subject: [PATCH] [local #0011] Call constExprValue() once for bit-field widths
 
-The two member_declarator rules called constExprValue twice with the
-tree of the width. constExprValue decorates the tree and continues with
-the tree that decorateType returns. For a conditional operator with a
-constant condition and for a generic selection, decorateType returns the
-operand that is selected, and the root that the rule has is marked as
-decorated and does not have a type. The second call got that root.
-constExprValue then stopped with a validateLink internal error at
-SPEC_SCLS (cexpr->etype), or it reported error 2 (Initializer element is
-not a constant expression) where it tests for a symbol node first:
+In src/SDCC.y, both bit-field member_declarator rules pass the width AST
+to constExprValue() twice: once to get the bit-field size with
+ulFromVal(), and again to check for a negative width with
+floatFromVal(). In src/SDCCast.c, constExprValue() calls decorateType()
+and evaluates the AST node that decorateType() returns. For a
+conditional operator with a constant condition or a _Generic selection,
+decorateType() returns the selected subexpression instead of the
+original root, leaving that root marked as decorated with a null etype.
+Because the grammar rule still holds the original root, the second call
+to constExprValue() passes that typeless, already-decorated root, which
+decorateType() returns unchanged. On trunk, constExprValue() then fails
+with a validateLink() internal error at SPEC_SCLS (cexpr->etype); after
+the commit for bug #3971, which checks IS_AST_SYM_VALUE (cexpr) first,
+constExprValue() instead reports error 2 ("Initializer element is not a
+constant expression").
+
+For example, either declaration below triggers this failure:
 
     struct s { unsigned int a : 1 ? 3 : 4; };
     struct s { unsigned int a : _Generic (1, int: 3, default: 1.0); };
 
-The rules now call constExprValue once and use its value for the width
-and for the check for a negative width.
+Call constExprValue() once in each bit-field member_declarator rule and
+pass the resulting value to both ulFromVal() and floatFromVal().
 
-Adds tests/bitfield-width-expr.c and valdiag/tests/bitfield-width-expr.c.
+Add regression tests in support/regression/tests/bitfield-width-expr.c
+for bit-field widths and struct layout with conditional and _Generic
+expressions, and add diagnostic tests in
+support/valdiag/tests/bitfield-width-expr.c for valid and negative
+widths.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCC.y                                    | 10 +-
- .../regression/tests/bitfield-width-expr.c    | 99 +++++++++++++++++++
+ .../regression/tests/bitfield-width-expr.c    | 97 +++++++++++++++++++
  support/valdiag/tests/bitfield-width-expr.c   | 39 ++++++++
- 3 files changed, 144 insertions(+), 4 deletions(-)
+ 3 files changed, 142 insertions(+), 4 deletions(-)
  create mode 100644 support/regression/tests/bitfield-width-expr.c
  create mode 100644 support/valdiag/tests/bitfield-width-expr.c
 
 diff --git a/src/SDCC.y b/src/SDCC.y
-index 057e52473..b179b26c1 100644
+index a4c17b85d..326751086 100644
 --- a/src/SDCC.y
 +++ b/src/SDCC.y
 @@ -1094,9 +1094,10 @@ member_declarator
@@ -61,14 +73,13 @@ index 057e52473..b179b26c1 100644
              {
 diff --git a/support/regression/tests/bitfield-width-expr.c b/support/regression/tests/bitfield-width-expr.c
 new file mode 100644
-index 000000000..b680aac21
+index 000000000..3e9491092
 --- /dev/null
 +++ b/support/regression/tests/bitfield-width-expr.c
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,97 @@
 +/** bitfield-width-expr.c
-+    The width of a bit-field is a constant expression. For a conditional
-+    operator with a constant condition and for a generic selection, the
-+    width is the value of the operand that is selected.
++    Tests bit-field widths given by constant conditional expressions
++    and _Generic selections, checking both field widths and struct layout.
 + */
 +
 +#include <testfwk.h>
@@ -91,7 +102,7 @@ index 000000000..b680aac21
 +#endif
 +};
 +
-+/* struct bits with each width written as a number */
++/* Define the same bit-fields as struct bits with literal widths. */
 +struct plain
 +{
 +  unsigned int a : 3;
@@ -136,8 +147,7 @@ index 000000000..b680aac21
 +  ASSERT (t.high == 31);
 +}
 +
-+/* The unnamed bit-field has 2 bits, so that b and c are at the positions
-+   that they have in struct plain. */
++/* Verify size and field positions, including the unnamed 2-bit field. */
 +void
 +testLayout (void)
 +{
@@ -166,16 +176,16 @@ index 000000000..b680aac21
 +}
 diff --git a/support/valdiag/tests/bitfield-width-expr.c b/support/valdiag/tests/bitfield-width-expr.c
 new file mode 100644
-index 000000000..c029e64d4
+index 000000000..73451e678
 --- /dev/null
 +++ b/support/valdiag/tests/bitfield-width-expr.c
 @@ -0,0 +1,39 @@
 +/* bitfield-width-expr.c
 +
-+   The width of a bit-field can be a conditional operator with a constant
-+   condition or a generic selection. The value of the operand that is
-+   selected is the width, and it is checked as a width that is written as
-+   a number.
++   Check diagnostics for bit-field widths given by constant conditional
++   expressions or _Generic selections. Valid selected widths should
++   compile, and negative selected widths should be rejected just like
++   negative literal widths.
 + */
 +
 +#ifdef TEST1

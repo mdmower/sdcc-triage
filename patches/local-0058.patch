@@ -1,23 +1,31 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Fri, 4 Dec 2026 15:27:12 -0800
-Subject: [PATCH] [local #0058] Skip noPath blocks after an empty block in
- eBBSuccessors()
+Subject: [PATCH] [local #0058] Make eBBSuccessors() skip noPath blocks after
+ empty blocks
 
-eBBSuccessors() gives each block that does not end in a jump or a return
-the next block as a successor. For blocks that have iCodes it first
-skips the blocks that are noPath, and for empty blocks it did not.
+In src/SDCCcflow.c, eBBSuccessors() adds the fall-through successor for
+each basic block that does not end in a jump or a return. When a block
+contains iCodes, eBBSuccessors() advances past any following noPath
+blocks before calling addSuccessor(). When a block is empty, however,
+eBBSuccessors() links directly to ebbs[i + 1]. Because
+iCodeFromeBBlock() omits both empty blocks and noPath blocks, control in
+the generated code actually falls through from an empty block to the
+next block that is not marked noPath. If ebbs[i + 1] is marked noPath,
+that block has no successors of its own, so computeControlFlow() finds
+no path to later blocks, markNoPath() marks those blocks noPath, and the
+compiler removes their code.
 
-killDeadCode() marks each block that it empties as noPath. ifxOptimize()
-removes a conditional jump when both of its paths go to one block, or
-when a literal condition shows that the jump is not taken. When the
-jump was the only iCode in its block, the block is then empty and is
-not noPath. With a noPath block after it, the empty block had that
-block as its only successor, so computeControlFlow() did not find a
-path to the blocks that follow, and it marked them as noPath. The
-compiler then removed their statements. For this function it wrote code
-that returns 0 for every argument, on mcs51 with the small memory model,
-on stm8, and on z80:
+An empty reachable block can arise in src/SDCCcse.c when ifxOptimize()
+deletes an IFX conditional jump whose two paths go to the same block, or
+when a literal condition guarantees the jump is never taken. If the IFX
+is the only iCode in its block, the block becomes empty while remaining
+reachable. Meanwhile, killDeadCode() empties blocks of dead instructions
+and marks those blocks noPath. When these two optimizations leave an
+empty block directly before a noPath block, subsequent reachable code is
+dropped. For example, on mcs51 (with the default small memory model),
+stm8, and z80, the compiler compiles this function to return 0 for all
+arguments:
 
     unsigned char f (unsigned char p, unsigned char x)
     {
@@ -33,20 +41,33 @@ on stm8, and on z80:
       return r;
     }
 
-With --model-large the jump of this function is in one block with the
-read of x, and the code is correct. With that option the compiler
-removed statements from a loop body when it had moved the conditions of
-the body's jumps out of the loop.
+Nothing reads y, so killDeadCode() removes "y = 1;" and marks its block
+noPath. Both paths of "if (x)" then reach "r = 5;", and ifxOptimize()
+deletes the IFX, leaving its block empty. Because eBBSuccessors() links
+that empty block only to the noPath block, "r = 5;" is marked noPath and
+discarded. With mcs51 --model-large, f() compiles properly because the
+read of x resides in the same block as the IFX; however, --model-large
+still hits the bug when the compiler moves branch comparisons out of a
+loop (such as case comparisons for a switch on a variable that does not
+change in the loop), leaving each conditional jump alone in its own
+block.
 
-eBBSuccessors() now skips the noPath blocks for an empty block too.
+Skip consecutive noPath blocks before calling addSuccessor() in the
+empty-block branch of eBBSuccessors(), matching the branch for non-empty
+blocks. Leave ifxOptimize() unchanged, as eBBSuccessors() already
+accounts for blocks with no instructions.
 
-Adds tests/empty-block-successor.c.
+Add support/regression/tests/empty-block-successor.c covering
+conditional jumps eliminated after dead-store removal (both
+straight-line and in a loop), a conditional jump with a literal 0
+condition, and a switch on a variable that does not change in a loop for
+--model-large.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCcflow.c                               |   9 +-
- .../regression/tests/empty-block-successor.c  | 127 ++++++++++++++++++
- 2 files changed, 135 insertions(+), 1 deletion(-)
+ .../regression/tests/empty-block-successor.c  | 125 ++++++++++++++++++
+ 2 files changed, 133 insertions(+), 1 deletion(-)
  create mode 100644 support/regression/tests/empty-block-successor.c
 
 diff --git a/src/SDCCcflow.c b/src/SDCCcflow.c
@@ -71,24 +92,22 @@ index f8e93ee3e..35b7c6956 100644
        /* go thru all the instructions: if we find a */
 diff --git a/support/regression/tests/empty-block-successor.c b/support/regression/tests/empty-block-successor.c
 new file mode 100644
-index 000000000..b632f4173
+index 000000000..a7f6ef9db
 --- /dev/null
 +++ b/support/regression/tests/empty-block-successor.c
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,125 @@
 +/* empty-block-successor.c
-+   The compiler removed a conditional jump that was the only intermediate
-+   code in its basic block, and the next basic block was an empty block that
-+   dead code elimination had marked as unreachable. The control flow analysis
-+   then did not find a path to the statements after the if statement, and the
-+   compiler removed them.
++   Test control flow when removing a conditional jump leaves an empty
++   basic block directly before a block marked unreachable by dead code
++   elimination.
 + */
 +
 +#include <testfwk.h>
 +
 +volatile unsigned char trace;
 +
-+/* The store to y is dead. Both paths of the second if statement then go to
-+   the same statement, and the compiler removes its jump. */
++/* Removing the dead store to y merges both branches of if (x) at r = 5,
++   so the conditional jump is eliminated. */
 +unsigned char
 +afterDeadStore (unsigned char p, unsigned char x)
 +{
@@ -122,7 +141,7 @@ index 000000000..b632f4173
 +  return r;
 +}
 +
-+/* c is 0 at the second if statement, so the compiler removes its jump. */
++/* With c known to be 0, the jump in if (c) is never taken and is removed. */
 +unsigned char
 +literalCondition (unsigned char p, unsigned char n)
 +{
@@ -142,8 +161,8 @@ index 000000000..b632f4173
 +  return r;
 +}
 +
-+/* x does not change in the loop. The compiler computes the comparisons with
-+   the case values before the loop, and their jumps stay in the loop. */
++/* Because x is invariant in the while loop, the case comparisons move before
++   the loop, leaving each conditional jump alone in its basic block. */
 +unsigned char
 +invariantSwitch (unsigned char x, unsigned char n)
 +{

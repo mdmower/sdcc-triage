@@ -1,14 +1,17 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Fri, 4 Dec 2026 14:16:56 -0800
-Subject: [PATCH] [local #0063] Take the result of a pointer set as a use when
- killiCode() removes the iCode
+Subject: [PATCH] [local #0063] Handle pointer-set results as uses in
+ killiCode()
 
-killiCode() handled every result as a definition and read OP_DEFS of
-the result. The result of a pointer set is a use of the pointer, and it
-can be a literal address. For a store through a literal address in an
-unreachable block, sdcc stopped in killiCode() with "validateOpType
-failed in OP_DEFS(ic->result)":
+When removing a dead or unreachable iCode in src/SDCCopt.c, killiCode()
+assumes that any non-null ic->result is a definition and clears ic->key
+from OP_DEFS of that operand. In a POINTER_SET iCode, however,
+ic->result holds the target pointer, which the store uses rather than
+defines and which can be a literal address instead of a symbol. Because
+OP_DEFS requires a symbol operand, killing an unreachable store through
+a literal address aborts sdcc with the internal error "validateOpType
+failed in OP_DEFS(ic->result)" (expected symbol, got value):
 
     signed char f (signed char speed)
     {
@@ -21,27 +24,36 @@ failed in OP_DEFS(ic->result)":
       return speed;
     }
 
-When the pointer is a symbol and killiCode() removes the iCode,
-unsetDefsAndUses() clears the iCode's key from OP_USES of the pointer
-(bug #4273). When killiCode() keeps the iCode for a volatile operand, it
-does not call that function.
+Here generalized constant propagation determines that "speed > 0" is
+always false, so killDeadCode() passes the unreachable store to
+killiCode().
 
-For a pointer set, killiCode() now clears the key from OP_USES of the
-pointer when the pointer is a symbol, and it does not read OP_DEFS.
+For a symbol pointer, r17449 (the fix for bug #4273) sets ic->result to
+NULL only after calling unsetDefsAndUses(), so unsetDefsAndUses() clears
+ic->key from OP_USES when killiCode() deletes the iCode. Because the
+earlier OP_DEFS call remains untouched, literal addresses still hit the
+internal error. Moreover, when killiCode() keeps a dead iCode as
+DUMMY_READ_VOLATILE for a volatile operand without calling
+unsetDefsAndUses(), a symbol pointer's OP_USES bit remains set.
 
-Adds tests/unreachable-literal-store.c, which has the program of bug
-#4273 with a pointer to an object and with a pointer parameter, and the
-store through a literal address.
+Check POINTER_SET before updating OP_DEFS in killiCode(). For a
+POINTER_SET iCode, skip OP_DEFS and clear ic->key from OP_USES of
+ic->result only when IS_SYMOP holds. Keep clearing OP_DEFS for all other
+iCodes with a result.
+
+Add support/regression/tests/unreachable-literal-store.c testing
+unreachable stores through a literal address alongside the
+pointer-to-object and pointer-parameter cases from bug #4273.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCopt.c                                 |   8 +-
- .../tests/unreachable-literal-store.c         | 134 ++++++++++++++++++
- 2 files changed, 141 insertions(+), 1 deletion(-)
+ .../tests/unreachable-literal-store.c         | 131 ++++++++++++++++++
+ 2 files changed, 138 insertions(+), 1 deletion(-)
  create mode 100644 support/regression/tests/unreachable-literal-store.c
 
 diff --git a/src/SDCCopt.c b/src/SDCCopt.c
-index 420680739..e60f7f5ab 100644
+index 425b24f05..21bf174fb 100644
 --- a/src/SDCCopt.c
 +++ b/src/SDCCopt.c
 @@ -2063,7 +2063,13 @@ killiCode (eBBlock **ebbs, int i, int count, iCode *ic)
@@ -51,7 +63,7 @@ index 420680739..e60f7f5ab 100644
 -  if (ic->result)
 +  if (POINTER_SET (ic))
 +    {
-+      /* the result of a pointer set is a use of the pointer */
++      /* POINTER_SET uses ic->result, which may be a literal address. */
 +      if (IS_SYMOP (ic->result))
 +        bitVectUnSetBit (OP_USES (ic->result), ic->key);
 +    }
@@ -61,16 +73,13 @@ index 420680739..e60f7f5ab 100644
    /* If this is the last of a register equivalent, */
 diff --git a/support/regression/tests/unreachable-literal-store.c b/support/regression/tests/unreachable-literal-store.c
 new file mode 100644
-index 000000000..b370f4ea5
+index 000000000..dbd7d4553
 --- /dev/null
 +++ b/support/regression/tests/unreachable-literal-store.c
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,131 @@
 +/* unreachable-literal-store.c
-+   Dead code elimination removed a store through a pointer from an unreachable
-+   block and kept the store in the use set of the pointer. The next pass of
-+   generalized constant propagation then failed an assertion in the compiler.
-+   For a store through a literal address, dead code elimination stopped with
-+   an internal error.
++   Tests dead code elimination of unreachable stores through a pointer to an
++   object, a pointer parameter, and a literal address.
 + */
 +
 +#include <testfwk.h>
@@ -88,8 +97,8 @@ index 000000000..b370f4ea5
 +
 +Player player;
 +
-+/* In each function the second comparison of the first branch is always
-+   false, and the store after it is unreachable. */
++/* In the three functions below, adding 1 to a negative value can never exceed
++   zero, making the nested "> 0" store unreachable. */
 +
 +void
 +slowPlayer (void)

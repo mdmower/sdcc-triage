@@ -1,60 +1,79 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 25 Nov 2026 18:28:21 -0800
-Subject: [PATCH] [local #0031] Keep the signedness of a char literal operand
- that is promoted
+Subject: [PATCH] [local #0031] Preserve char literal signedness for &, |, and
+ ^
 
-For '&', '|', and '^' with a literal right operand of the size of the
-left operand, decorateType() gives the literal the signedness of the
-left operand, so that the operation stays in that size without a cast.
-For a char literal below 0 or above 127 this changes the value. The
-unsigned char 240 becomes the signed char -16, and the signed char -1
-becomes the unsigned char 255. C promotes both operands to int, where
-the two values differ, so the result was wrong wherever it was used as
-an int or a wider type.
+In src/SDCCast.c, decorateType() handles '&', '|', and '^' by copying
+the left operand's signedness (SPEC_USIGN) onto a right-hand literal of
+the same size so that computeType() can avoid a cast and keep the
+operation narrow. For a char literal below 0 or above 127, changing
+signedness alters the literal's value: unsigned char 240 becomes signed
+char -16, and signed char -1 becomes unsigned char 255. Because C
+promotes both operands of a bitwise operator to int, those two values
+are not equivalent once promoted. Keeping the operation in 8 bits
+preserves the low byte, but produces the wrong value wherever the
+expression is used as an int or a wider type (such as wider
+assignments, comparisons, right shifts, arithmetic, function arguments,
+or return values). Two 8-bit objects of different signedness are
+unaffected.
+
+For example, given
 
     volatile signed char s = -1, s5 = 5;
     volatile unsigned char u = 240;
 
-    int a = s & (30 * 8);     /* -16, and 240 is correct */
-    int b = s5 | 240;         /* -11, and 245 is correct */
-    int c = u ^ -1;           /* 15, and -241 is correct */
+    int a = s & (30 * 8);   /* -16 instead of 240 */
+    int b = s5 | 240;       /* -11 instead of 245 */
+    int c = u ^ -1;         /* 15 instead of -241 */
 
-For '|' and '^', decorateType() first reduces an int literal from 0 to
-255 to unsigned char, so a literal such as 240 was affected there too.
-A bool or bit left operand had the same fault. The low byte of each
-result was right.
+SDCC computes -16, -11, and 15 without a diagnostic. For '|' and '^',
+decorateType() first narrows an int literal from 0 to 255 to a char
+type when the left operand is a char, so plain literals such as 240
+trigger the bug in "s5 | 240" and "s ^ 240", whereas "s & 240" keeps
+type int. A bool or mcs51 __bit left operand fails the same way (for
+instance, a true _Bool or __bit ORed with (30 * 8) evaluates to -15
+instead of 241).
 
-The literal now keeps its signedness when the left operand is a char,
-bool, or bit of the other signedness, the literal is below 0 or above
-127, and the result type is not char or bool. computeType() then gives
-'&' of a signed char and such a literal the type unsigned char, and it
-promotes '|' and '^' to int. '&' of an unsigned char and a negative
-literal still gets an unsigned char literal, because its result is
-from 0 to 255 for both values. Results of type char or bool and
-conditions are computed as before, because they depend on the low byte
-alone.
+Extract the signedness adjustment into a new helper syncLitSignedness()
+in src/SDCCast.c and call it from both bitwise cases in decorateType().
+For a char, bool, or bit left operand and a char literal of opposite
+signedness with a value below 0 or above 127, preserve the literal's
+signedness whenever resultType is not RESULT_TYPE_CHAR,
+RESULT_TYPE_BOOL, or RESULT_TYPE_IFX, except for '&' with an unsigned
+left operand. With the literal's signedness intact, computeType() types
+'&' on a signed char and an unsigned char literal above 127 as unsigned
+char, and promotes '|' and '^' to int via computeTypeOr(). Syncing
+signedness remains safe for '&' with an unsigned left operand (such as
+"u & -16") because both interpretations of the literal produce the same
+result in 0 to 255. Char results (RESULT_TYPE_CHAR), bool results
+(RESULT_TYPE_BOOL), and conditions (RESULT_TYPE_IFX) keep the existing
+behavior: a char result depends only on the low byte, as do bool and
+condition results for '&' and '|', whereas '^' in a bool or condition
+context (for example, "s ^ 240" when s is -16, where the promoted int
+is 0xff00 but the low byte is 0) retains the pre-existing fault.
 
-Adds three cases to regression test bitwise-promotion.c.
+Add test cases for signed char, unsigned char, and bool objects with
+char constants to support/regression/tests/bitwise-promotion.c.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCast.c                                |  37 +++++-
- support/regression/tests/bitwise-promotion.c | 118 ++++++++++++++++++-
- 2 files changed, 149 insertions(+), 6 deletions(-)
+ src/SDCCast.c                                |  39 ++++++-
+ support/regression/tests/bitwise-promotion.c | 116 ++++++++++++++++++-
+ 2 files changed, 150 insertions(+), 5 deletions(-)
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index d20811ab7..4e23f6709 100644
+index ddd379cde..934be1c15 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -4443,6 +4443,37 @@ checkNullToNonoptional (sym_link *target, ast *expr)
+@@ -4443,6 +4443,39 @@ checkNullToNonoptional (sym_link *target, ast *expr)
      checkNullToNonoptional (target, expr->right);
  }
  
 +/*--------------------------------------------------------------------*/
-+/* syncLitSignedness - if the right operand of a bitwise operator is  */
-+/* a literal and has the same size with left, then sync their         */
-+/* signedness to avoid unnecessary cast                               */
++/* syncLitSignedness - align a same-sized literal right operand's     */
++/* signedness with the left operand's for bitwise operators to avoid  */
++/* unnecessary casts, unless changing signedness alters the result.   */
 +/*--------------------------------------------------------------------*/
 +static void
 +syncLitSignedness (ast *tree, RESULT_TYPE resultType)
@@ -62,12 +81,14 @@ index d20811ab7..4e23f6709 100644
 +  if (!IS_LITERAL (RTYPE (tree)) || getSize (RTYPE (tree)) != getSize (LTYPE (tree)))
 +    return;
 +
-+  /* A char literal below 0 or above 127 has another value with the other
-+     signedness, and the integer promotions keep the difference. Where the
-+     result is not a char, a bool, or a condition, such a literal keeps its
-+     signedness, and computeType() gives a type that can hold the result.
-+     '&' with an unsigned char is the exception, because its result is from
-+     0 to 255 for both values of the literal. */
++  /* Flipping the signedness of a char literal outside 0 to 127 changes
++     its promoted value. Leave the literal's signedness intact so
++     computeType() selects a type that can hold the promoted result.
++     Masking an unsigned operand with '&' is exempt because either
++     signedness of the literal yields the same value in 0 to 255. Char,
++     bool, and condition results are also exempt (the low byte suffices
++     for char results and for '&' and '|' in bool or condition contexts,
++     though not for '^' when only the upper bits are nonzero). */
 +  if ((IS_CHAR (LTYPE (tree)) || IS_BOOL (LTYPE (tree)) || IS_BIT (LTYPE (tree))) && IS_CHAR (RTYPE (tree)) &&
 +      SPEC_USIGN (LTYPE (tree)) != SPEC_USIGN (RTYPE (tree)) &&
 +      resultType != RESULT_TYPE_CHAR && resultType != RESULT_TYPE_BOOL && resultType != RESULT_TYPE_IFX &&
@@ -85,7 +106,7 @@ index d20811ab7..4e23f6709 100644
  /*--------------------------------------------------------------------*/
  /* decorateType - compute type for this tree, also does type checking.*/
  /* This is done bottom up, since type has to flow upwards.            */
-@@ -4934,8 +4965,7 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -4934,8 +4967,7 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
  
            /* if right is a literal and has the same size with left,
               then also sync their signedness to avoid unnecessary cast */
@@ -95,7 +116,7 @@ index d20811ab7..4e23f6709 100644
  
            TRVAL (tree) = LRVAL (tree) = RRVAL (tree) = 1;
  
-@@ -5196,8 +5226,7 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -5196,8 +5228,7 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
  
        /* if right is a literal and has the same size with left,
           then also sync their signedness to avoid unnecessary cast */
@@ -106,22 +127,19 @@ index d20811ab7..4e23f6709 100644
        TRVAL (tree) = LRVAL (tree) = RRVAL (tree) = 1;
  
 diff --git a/support/regression/tests/bitwise-promotion.c b/support/regression/tests/bitwise-promotion.c
-index 14319f5f6..f48d9a15b 100644
+index 8a5f8bfa8..eaa42d868 100644
 --- a/support/regression/tests/bitwise-promotion.c
 +++ b/support/regression/tests/bitwise-promotion.c
-@@ -1,8 +1,9 @@
+@@ -1,6 +1,7 @@
  /* bitwise-promotion.c
-    The integer promotions of the operands of the bitwise operators &, |,
-    and ^. SDCC gives the type signed char or unsigned char to a constant
--   from -128 to 255 that an operator or a cast computes. The bitwise
--   operators compute the result of two such constants in int.
-+   from -128 to 255 that an operator or a cast computes. The result of
-+   two such constants, and of such a constant and an 8-bit object, is the
-+   result for the operands as int.
+    Test integer promotions for &, |, and ^ when folding two constants of
+-   char size or smaller produced by operators or casts.
++   char size or smaller and when combining an 8-bit object with a
++   constant.
   */
  
  #include <testfwk.h>
-@@ -139,3 +140,116 @@ testContext (void)
+@@ -137,3 +138,116 @@ testContext (void)
    ASSERT (sizeof ((unsigned char)1 | (unsigned char)2) == sizeof (int));
    ASSERT (sizeof ((signed char)1 ^ (signed char)2) == sizeof (int));
  }
@@ -148,7 +166,7 @@ index 14319f5f6..f48d9a15b 100644
 +  return a;
 +}
 +
-+/* A signed char object and an unsigned char constant above 127 */
++/* Test a signed char object with unsigned char constants above 127. */
 +void
 +testSignedObject (void)
 +{
@@ -175,7 +193,7 @@ index 14319f5f6..f48d9a15b 100644
 +  ASSERT ((sm1 | 240) == -1);
 +  ASSERT ((s5 | 0x40 | 0x80) == 197);
 +
-+  /* the result in 8 bits */
++  /* Check results stored in an 8-bit unsigned char. */
 +  d = sm1 & (30 * 8);
 +  ASSERT (d == 240);
 +  d = s5 | 240;
@@ -183,14 +201,14 @@ index 14319f5f6..f48d9a15b 100644
 +  d = sm1 ^ 240;
 +  ASSERT (d == 15);
 +
-+  /* constants that have the same value in both char types */
++  /* Check constants in 0 to 127 or with matching signedness. */
 +  ASSERT ((sm1 & (10 * 10)) == 100);
 +  ASSERT ((s5 | 0x40) == 69);
 +  ASSERT ((sm1 ^ 15) == -16);
 +  ASSERT ((sm1 | -16) == -1);
 +}
 +
-+/* An unsigned char object and a negative signed char constant */
++/* Test an unsigned char object with negative signed char constants. */
 +void
 +testUnsignedObject (void)
 +{
@@ -213,13 +231,13 @@ index 14319f5f6..f48d9a15b 100644
 +  ASSERT ((u240 & -16) == 240);
 +  ASSERT ((u240 & (signed char)-128) == 128);
 +
-+  /* the result in 8 bits */
++  /* Check results stored in an 8-bit unsigned char. */
 +  d = u240 ^ -1;
 +  ASSERT (d == 15);
 +  d = u240 | -16;
 +  ASSERT (d == 240);
 +
-+  /* constants that have the same value in both char types */
++  /* Check constants in 0 to 127 or with matching signedness. */
 +  ASSERT ((u240 | (signed char)5) == 245);
 +  ASSERT ((u240 ^ (signed char)0x7f) == 143);
 +  ASSERT ((u240 ^ 255) == 15);
@@ -228,7 +246,7 @@ index 14319f5f6..f48d9a15b 100644
 +
 +volatile _Bool b1 = 1;
 +
-+/* A bool object and an unsigned char constant above 127 */
++/* Test a bool object with char constants outside 0 to 127. */
 +void
 +testBoolObject (void)
 +{

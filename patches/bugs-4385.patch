@@ -1,19 +1,23 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 22 Dec 2026 21:15:05 -0800
-Subject: [PATCH] [bugs #4385] mcs51: read a bit in memory and keep a bit in
- carry for &, |, and ^ with a _Bool in a byte
+Subject: [PATCH] [bugs #4385] mcs51: preserve carry and fix bit operands in &,
+ |, and ^
 
-AOP_CRY is the kind of bit operands in memory and of the bit operand
-that is in carry (IS_OP_ACCUSE), such as the return value of a
-function that returns __bit. For a bit operand and an operand in
-a byte, genAnd(), genOr(), and genXor() had two faults.
+In src/mcs51/gen.c, AOP_CRY describes both addressable bits in memory
+and a bit held in the carry flag (marked with IS_OP_ACCUSE and
+regType == REG_CND, such as the return value of a function returning
+__bit). When generating '&', '|', or '^' on an AOP_CRY operand and a
+byte operand (such as a _Bool in a register, direct memory, idata, or an
+SFR), genAnd(), genOr(), and genXor() fail to distinguish those two
+cases, producing two distinct bugs:
 
-genAnd() has a branch from r9766 for a _Bool in direct memory or in
-an SFR. It loads the _Bool into the accumulator and emits
-"anl c,acc.0", which is right when the bit operand is in carry. The
-branch did not test that, so the code for a bit in memory did not
-read the bit:
+1. genAnd() has a branch from r9766 for a _Bool in direct memory or an
+SFR that loads the byte into A and emits "anl c,acc.0". That sequence
+assumes the bit operand is already in carry, but the branch does not
+check IS_OP_ACCUSE. When the bit lives in memory, the generated code
+never reads the bit and ANDs the _Bool with whatever carry happens to
+hold:
 
     __bit flag;
     __data _Bool b;
@@ -24,15 +28,18 @@ read the bit:
       sink = flag & b;          /* mov a,_b; anl c,acc.0 */
     }
 
-With --stack-auto, a _Bool local variable can be in a bit register,
-and then the & of two _Bool operands had this code.
+The same miscompilation occurs for '&' on two _Bool operands when a
+local _Bool is allocated to a bit register (for example under
+--model-large --stack-auto).
 
-In the other cases the three functions moved the value of the byte to
-carry, which is "rrc a" for a _Bool, and then combined carry with the
-bit operand. A bit operand in carry was overwritten, and sdas8051
-rejected the next instruction, which was "anl c,c", "orl c,c", or
-"jnb c,label". genOr() also emitted "jb c,label" when its result was
-the condition of an if statement:
+2. In the remaining byte-operand paths, genAnd(), genOr(), and genXor()
+move the byte operand into carry ("rrc a" in genAnd(), or toCarry() in
+genOr() and genXor()) and then reference the bit operand by name. When
+the bit operand is in carry, moving the byte into carry clobbers the
+bit, and naming the operand emits "anl c,c", "orl c,c", or
+"jnb c,label", which sdas8051 rejects with "Invalid Addressing Mode".
+For an if-statement condition, genOr() also emits an invalid
+"jb c,label". For example, under --model-small:
 
     extern __bit ready (void);
 
@@ -41,41 +48,59 @@ the condition of an if statement:
       sink = ready () & p;      /* mov a,r7; rrc a; anl c,c */
     }
 
-When the bit operand is in carry, genAnd() now emits "anl c,acc.0"
-for every operand in a byte, and genOr() and genXor() test the byte
-with jz and then set or complement carry. The branch of genOr() for
-an if statement emits jc. When the bit operand is in memory, genAnd()
-emits "rrc a" and "anl c,bit".
+A third bug drops a bit in carry during address calculation for stack
+spill slots. In functions that spill temporaries onto the stack
+(--stack-auto or __reentrant), aopPtrForSym() forms pointers to slots
+with an offset of 4 or more by adding the offset in A (surrounded by
+xch when A or carry is live). Because the add instruction modifies
+carry, an iCode with a bit operand in carry loses that bit whenever its
+result or other operand spills to such a slot.
 
-A bit operand in carry was also lost when the other operand or the
-result was a temporary variable on the stack with an offset of 4 or
-more. aopPtrForSym() computes such an address with "add a,#n" before
-the operation, and add changes carry:
+Fix all three issues in src/mcs51/gen.c:
 
-    void h (void) __reentrant
-    {
-      unsigned char buf[6];
-      ...
-      sink = (_Bool)(ready () & db) ^ (_Bool)(g () + ...);
-                    /* lcall _ready; mov a,bp; add a,#0x0f */
-    }
+- In genAnd(), gate the "anl c,acc.0" branch on IS_OP_ACCUSE for left
+  alone so the branch handles every byte operand when the bit is in
+  carry, while memory bits fall through to the "rrc a" and "anl c,bit"
+  path.
+- In genOr(), emit "jc" instead of "jb" on the if-condition branch when
+  IS_OP_ACCUSE holds for left; otherwise, when IS_OP_ACCUSE holds for
+  left, convert the byte with toBoolean(), skip "setb c" on "jz", and
+  leave the result in carry.
+- In genXor(), add a branch for IS_OP_ACCUSE on left that converts the
+  byte with toBoolean() and skips "cpl c" on "jz", and move "jnb" into
+  the bit-in-memory and bit-with-bit branches.
+- Add leftRightUseCarry() and use it in aopPtrForSym() to push and pop
+  PSW around the pointer-offset addition whenever an operand of the
+  iCode is in carry. Recompute the stack offset after the push because
+  stackoffset() adjusts sp-relative offsets under --fomit-frame-pointer.
 
-The allocator places temporary variables after it decides to keep
-a bit in carry, so it cannot exclude the case. aopPtrForSym() now
-pushes PSW before the addition and pops it afterwards when an operand
-of the iCode is a bit in carry.
+Protecting carry in aopPtrForSym() avoids blocking carry allocation in
+src/mcs51/ralloc.c: packRegsForAccUse() chooses carry before
+serialRegAssign() assigns locations to temporaries, so rejecting carry
+in packRegsForAccUse() would have to disqualify every operation in a
+stack-spilling function whose result or other operand is a temporary,
+enlarging code that does not need the guard. Guarding the addition in
+aopPtrForSym() covers every iCode with a carry operand and emits the
+push and pop only where a stack offset actually uses add.
 
-Adds tests/bug-4385.c.
+This commit replaces genAnd.patch from the description of bug #4385,
+which leaves genOr(), genXor(), __idata _Bool operands in genAnd(), and
+stack address calculation unchanged.
+
+Add support/regression/tests/bug-4385.c testing '&', '|', and '^' on
+memory and carry bits with _Bool operands in registers, data, and idata,
+as well as __reentrant functions that spill the operation's result to
+the stack.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/mcs51/gen.c                     |  54 ++++++-
- support/regression/tests/bug-4385.c | 229 ++++++++++++++++++++++++++++
- 2 files changed, 279 insertions(+), 4 deletions(-)
+ support/regression/tests/bug-4385.c | 228 ++++++++++++++++++++++++++++
+ 2 files changed, 278 insertions(+), 4 deletions(-)
  create mode 100644 support/regression/tests/bug-4385.c
 
 diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
-index cd2fb44ac..fe1d9d7d8 100644
+index dfb89ec45..3e2d30de7 100644
 --- a/src/mcs51/gen.c
 +++ b/src/mcs51/gen.c
 @@ -718,6 +718,19 @@ leftRightUseAcc (iCode * ic)
@@ -83,7 +108,7 @@ index cd2fb44ac..fe1d9d7d8 100644
  }
  
 +/*-----------------------------------------------------------------*/
-+/* leftRightUseCarry - an operand of ic is a bit in carry          */
++/* leftRightUseCarry - returns true if an operand is in carry      */
 +/*-----------------------------------------------------------------*/
 +static bool
 +leftRightUseCarry (const iCode * ic)
@@ -120,13 +145,13 @@ index cd2fb44ac..fe1d9d7d8 100644
      {
        if (accuse)
          {
-+          // add would overwrite an operand that is in carry
++          // Save PSW around add when an operand is held in carry.
 +          bool carryInUse = leftRightUseCarry (ic);
 +
 +          if (carryInUse)
 +            {
 +              emitpush ("psw");
-+              // the push changes an offset from sp
++              // Pushing PSW shifts sp-relative offsets.
 +              offset = symoffset + stackoffset (sym);
 +            }
            emitcode ("xch", "a,%s", aop->aopu.aop_ptr->name);
@@ -145,7 +170,7 @@ index cd2fb44ac..fe1d9d7d8 100644
 -          else if ((AOP_TYPE (right) == AOP_DIR || AOP_TYPE (right) == AOP_SFR) && IS_BOOL (operandType (right)) && AOP_TYPE (left) == AOP_CRY)
 +          else if (IS_OP_ACCUSE (left))
              {
-+              // left is in carry, which rrc would overwrite
++              // Avoid rrc a because left is already in carry.
                MOVA (opGet (right, 0, false, false));
                emitcode ("anl", "c,acc.0");
              }
@@ -165,7 +190,7 @@ index cd2fb44ac..fe1d9d7d8 100644
                  }
 +              else if (IS_OP_ACCUSE (left))
 +                {
-+                  // left is in carry, which toCarry would overwrite
++                  // Avoid toCarry() because left is already in carry.
 +                  symbol *tlbl = newiTempLabel (NULL);
 +                  toBoolean (right);
 +                  emitcode ("jz", "!tlabel", labelKey2num (tlbl->key));
@@ -183,7 +208,7 @@ index cd2fb44ac..fe1d9d7d8 100644
 +            }
 +          else if (IS_OP_ACCUSE (left))
 +            {
-+              // left is in carry, which toCarry would overwrite
++              // Avoid toCarry() because left is already in carry.
 +              toBoolean (right);
 +              emitcode ("jz", "!tlabel", labelKey2num (tlbl->key));
              }
@@ -199,15 +224,14 @@ index cd2fb44ac..fe1d9d7d8 100644
          }
 diff --git a/support/regression/tests/bug-4385.c b/support/regression/tests/bug-4385.c
 new file mode 100644
-index 000000000..521d66052
+index 000000000..5a8e22745
 --- /dev/null
 +++ b/support/regression/tests/bug-4385.c
-@@ -0,0 +1,229 @@
+@@ -0,0 +1,228 @@
 +/* bug-4385.c
-+   The mcs51 code for &, |, and ^ on a bit and a _Bool overwrote a bit that
-+   a call had returned in the carry flag, and the code for & did not read
-+   a bit in memory. The computation of the address of a result on the stack
-+   also overwrote the bit in carry.
++   Test bitwise &, |, and ^ combining a bit operand (in memory or returned
++   in carry) with a _Bool operand, including cases where the result spills
++   to a stack slot in a reentrant function.
 + */
 +
 +#include <testfwk.h>
@@ -243,10 +267,10 @@ index 000000000..521d66052
 +  p[5] = 2;
 +}
 +
-+/* Mem and MemIf have the bit operand in memory. Local has a _Bool variable
-+   that is in a bit register with --stack-auto. The other functions get the
-+   bit from a call, and the _Bool operand is in a register, in data, or in
-+   idata. */
++/* Define nine test variants for OP: Mem and MemIf read a bit from memory,
++   Local combines two _Bool values (placing p in a bit register under
++   --model-large --stack-auto), and the remaining six combine a bit returned
++   in carry with a _Bool in a register, data, or idata. */
 +#define FORMS(name, OP) \
 +static void name##Mem (unsigned char n) { _Bool p = n > 10; sink = flag OP p; } \
 +static void name##MemIf (unsigned char n) { _Bool p = n > 10; if (flag OP p) sink = 1; } \
@@ -262,14 +286,14 @@ index 000000000..521d66052
 +FORMS (or, |)
 +FORMS (xor, ^)
 +
-+/* The value is 0. Its ten calls leave no register for the other temporary
-+   variables of a statement. */
++/* DEEP evaluates to 0 while exhausting registers across ten nested calls,
++   forcing other temporaries in the same statement to spill. */
 +#define DEEP (g () + (g () + (g () + (g () + (g () + (g () + (g () + (g () + (g () + g ())))))))))
 +
-+/* The spill locations of a reentrant function are on the stack. buf and the
-+   locations of the first statement come first, so that the result of OP has
-+   an offset of 4 or more. The code computes such an address with add, which
-+   changes carry. */
++/* Reentrant functions place spill slots on the stack. Keeping buf and the
++   first DEEP evaluation ahead of OP pushes the spilled result of OP to
++   stack offset 4 or higher, exercising the add-based address calculation
++   while carry holds the return value of ready (). */
 +#define STACKFORM(name, OP) \
 +static void name##Stack (void) __reentrant \
 +{ \

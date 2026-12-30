@@ -1,17 +1,22 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 25 Nov 2026 14:06:45 -0800
-Subject: [PATCH] [local #0029] Place const objects that a block declares
- extern in code memory
+Subject: [PATCH] [local #0029] Put block-scope extern const objects in code
+ space
 
-checkSClass gives const objects the storage class S_CODE when the
-declaration is at file scope or has static. Declarations with extern in
-a block also declare objects with static storage duration.
-allocVariables calls checkDecl for them while the symbol has the level
-of the block, so checkSClass left the storage class at S_FIXED, and
-allocGlobal then chose the default data memory of the memory model. On
-ports that place const objects in code memory, functions read the object
-from data memory:
+In src/SDCCsymt.c, checkSClass() assigns S_CODE to const objects with no
+explicit storage class (S_FIXED) only when the symbol is at file scope
+(level 0) or has static (SPEC_STAT). A block-scope extern declaration
+also refers to an object with static storage duration, but
+allocVariables() in src/SDCCmem.c calls checkDecl() (which calls
+checkSClass()) while the symbol still has its block's nesting level,
+resetting the level to 0 only afterward. Because neither condition holds
+at that point, checkSClass() leaves the storage class at S_FIXED, and
+allocGlobal() assigns the memory model's default data space.
+
+On mcs51, where const objects reside in code space, functions using such
+a block declaration read from data memory (xdata under --model-large,
+internal data under --model-small) at the object's code-space address:
 
     unsigned char
     f (void)
@@ -21,35 +26,39 @@ from data memory:
       return t[2];      /* mcs51 with --model-large: movx a,@dptr */
     }
 
-The value was the content of data memory at the address of the object.
-It was wrong for arrays, scalars, and members of structs, and pointers
-to the object had the type of pointers to data memory. A declaration or
-a definition of the object at file scope in the same file did not change
-the result. Objects that a block declares with extern and __code were
-read from code memory.
+Scalars, arrays, and struct members are all read from data memory, and
+pointers derived from the object get data-memory pointer types.
+Declaring or defining the same object at file scope in the same
+translation unit does not prevent the wrong read; only specifying __code
+explicitly in the block declaration produces a code-space access.
 
-checkSClass now also tests for extern in the two conditions that test
-for file scope or static. It gives S_CODE to const objects that a block
-declares with extern. For objects that a block declares with extern and
-__code and without const, it reports warning 356 (object in read-only
-code space should be const), as it does at file scope.
+Also check SPEC_EXTR alongside level 0 and SPEC_STAT in both conditions
+of checkSClass(). The first condition assigns S_CODE to block-scope
+extern const declarations; the second emits warning 356
+(W_NONCONST_CODE_OBJ) for non-const block-scope extern __code
+declarations on ports with port->mem.code_ro, matching file-scope
+declarations.
 
-Adds tests/block-extern-const.c and valdiag/tests/block-extern-const.c.
+Add regression tests for block-scope extern const and non-const objects
+in support/regression/tests/block-extern-const.c (whose
+repeated-declaration case depends on the commit for bug #3701) and add a
+diagnostic test for warning 356 on mcs51 in
+support/valdiag/tests/block-extern-const.c.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCsymt.c                                |   4 +-
- support/regression/tests/block-extern-const.c | 198 ++++++++++++++++++
+ support/regression/tests/block-extern-const.c | 197 ++++++++++++++++++
  support/valdiag/tests/block-extern-const.c    |  35 ++++
- 3 files changed, 235 insertions(+), 2 deletions(-)
+ 3 files changed, 234 insertions(+), 2 deletions(-)
  create mode 100644 support/regression/tests/block-extern-const.c
  create mode 100644 support/valdiag/tests/block-extern-const.c
 
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index c7c108df5..ea34dc07f 100644
+index 754d10e2e..8237ccd58 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -2469,7 +2469,7 @@ checkSClass (symbol *sym, bool isProto)
+@@ -2467,7 +2467,7 @@ checkSClass (symbol *sym, bool isProto)
  
    /* global variables declared const put into code */
    /* if no other storage class specified */
@@ -58,7 +67,7 @@ index c7c108df5..ea34dc07f 100644
      {
        /* find the first non-array link */
        sym_link *t = sym->type;
-@@ -2483,7 +2483,7 @@ checkSClass (symbol *sym, bool isProto)
+@@ -2481,7 +2481,7 @@ checkSClass (symbol *sym, bool isProto)
      }
  
    /* global variable in read-only code space should be a constant */
@@ -69,15 +78,14 @@ index c7c108df5..ea34dc07f 100644
        sym_link *t = sym->type;
 diff --git a/support/regression/tests/block-extern-const.c b/support/regression/tests/block-extern-const.c
 new file mode 100644
-index 000000000..225df032c
+index 000000000..90f967bf6
 --- /dev/null
 +++ b/support/regression/tests/block-extern-const.c
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,197 @@
 +/* block-extern-const.c
-+   Const objects that a block declares with extern were read from the
-+   default data memory of the memory model. For ports that place const
-+   objects in code memory, such as mcs51, the value was the content of data
-+   memory at the address of the object.
++   Test reads and addresses of const objects declared extern at block
++   scope, and verify that non-const block-scope extern objects remain
++   writable in data memory.
 + */
 +
 +#include <testfwk.h>
@@ -90,10 +98,10 @@ index 000000000..225df032c
 +  uint8_t b;
 +};
 +
-+/* Defined before the functions that declare it in a block. */
++/* Defined at file scope ahead of its block-scope declaration. */
 +const uint8_t early[4] = {0xa1, 0xa2, 0xa3, 0xa4};
 +
-+/* Declared at file scope before the functions and defined after them. */
++/* Declared at file scope ahead of its block-scope declaration and defined below. */
 +extern const uint8_t declared[4];
 +
 +static uint8_t
@@ -215,7 +223,7 @@ index 000000000..225df032c
 +  return sum;
 +}
 +
-+/* Objects that are not const stay in data memory. */
++/* Non-const block-scope extern objects remain writable in data memory. */
 +static void
 +storeVariable (void)
 +{
@@ -273,15 +281,15 @@ index 000000000..225df032c
 +}
 diff --git a/support/valdiag/tests/block-extern-const.c b/support/valdiag/tests/block-extern-const.c
 new file mode 100644
-index 000000000..c196a8029
+index 000000000..212527e0d
 --- /dev/null
 +++ b/support/valdiag/tests/block-extern-const.c
 @@ -0,0 +1,35 @@
 +/* block-extern-const.c
 +
-+   Declarations with extern in a block declare objects with static storage
-+   duration, as declarations at file scope do. The warning for objects in
-+   read-only code memory that are not const applies to both.
++   Check that non-const extern declarations in read-only code space
++   trigger a warning at block scope as well as at file scope, while
++   const declarations compile cleanly.
 + */
 +
 +unsigned char f (void);
@@ -300,7 +308,7 @@ index 000000000..c196a8029
 +#endif
 +#endif
 +
-+/* Const objects do not get the warning. */
++/* Const declarations compile without a diagnostic. */
 +#ifdef TEST2
 +extern const unsigned char atFileScope[4];
 +

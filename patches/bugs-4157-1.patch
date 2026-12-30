@@ -1,18 +1,26 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Mon, 9 Nov 2026 23:11:50 -0800
-Subject: [PATCH] [bugs #4157] mcs51: refuse struct returns that would be
- miscompiled
+Subject: [PATCH] [bugs #4157] mcs51: reject struct returns with a non-struct
+ operand
 
-genRet() returns a struct or union from an object. For an operand that
-is the address of the value, it returned that address in the registers
-and did not write the caller's object, without a diagnostic. The value
-of a comma expression arrives as an address, and an assignment and a
-call of an inline function are comma expressions when iCode is
-generated.
+In src/mcs51/gen.c, genRet() copies a returned struct or union into the
+caller's result object only when the RETURN iCode operand has a struct
+or union type (bigreturn). For some expressions, the front end instead
+gives RETURN the address of the value, which has a pointer type. Because
+bigreturn is false for a pointer operand, genRet() takes the scalar
+return path, returning the address in registers and leaving the caller's
+object unwritten with no diagnostic. Comma expressions reach RETURN as
+an address, as do assignments and calls to inline functions, which are
+also comma expressions at iCode generation.
 
-genRet() now reports an error for such an operand, and the message says
-how to rewrite the code.
+Check in genRet() whether the current function returns a struct or union
+(IS_STRUCT (currFunc->type->next)) while bigreturn is false. When that
+condition holds, report E_NOT_ALLOWED via werrorfl() at the return
+statement's location, advising the user to assign the expression to a
+variable and return that variable instead. The check does not make those
+expressions work, but turns silent miscompilation on mcs51 into a
+compile-time error.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
@@ -20,17 +28,17 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  1 file changed, 8 insertions(+)
 
 diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
-index 735232260..b5dd73667 100644
+index b5ecddc75..d6b4e9932 100644
 --- a/src/mcs51/gen.c
 +++ b/src/mcs51/gen.c
-@@ -5510,6 +5510,14 @@ genRet (iCode *ic)
+@@ -5509,6 +5509,14 @@ genRet (iCode *ic)
    size = AOP_SIZE (IC_LEFT (ic));
    const bool bigreturn = IS_STRUCT (operandType (IC_LEFT (ic)));
  
-+  /* The operand of a struct return is an object, which is a variable or the object that the
-+     front end makes for the value of another expression. For an operand that is an address,
-+     the code below would return the address in the registers and would not write the
-+     caller's object (bug #4157), so such a return gets an error. */
++  /* Struct and union returns expect a struct or union object to copy into
++     the caller's result object. Reject a non-struct operand (for example,
++     an address) rather than falling through to the scalar return path and
++     leaving the caller's object unwritten. */
 +  if (!bigreturn && IS_STRUCT (currFunc->type->next))
 +    werrorfl (ic->filename, ic->lineno, E_NOT_ALLOWED,
 +              "returning this struct or union expression directly (assign it to a variable and return that) is");

@@ -1,32 +1,49 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Mon, 9 Nov 2026 22:40:34 -0800
-Subject: [PATCH] [bugs #3563] mcs51: do not overlay stack variables that are
- live at the same time
+Subject: [PATCH] [bugs #3563] mcs51: widen symbol blocks before
+ redoStackOffsets()
 
-Stack offsets are assigned per block, and variables of sibling blocks
-share stack space. After optimization, variables can be live outside the
-block they were declared in, most easily across the bodies of inlined
-functions, and then two live variables ended up in overlapping slots. In
-the test a parameter of one inlined function overwrote the result of
-another.
+With --stack-auto, local variables are placed on the stack, and
+redoStackOffsets() in src/SDCCmem.c assigns their offsets through
+btree_alloc() in src/SDCCbtree.cc. Because btree_alloc() starts sibling
+lexical blocks at the same stack offset, variables in sibling blocks
+share stack space, which is valid only while each variable stays live
+within its own block. After inlining and copy propagation, a variable
+from one inlined function body can remain live inside a following
+inlined body in a sibling block, so two simultaneously live variables
+get overlapping stack slots. In support/regression/tests/bug-3563.c, a
+3-byte variable overlaps a live 2-byte variable, and a parameter of one
+inlined function overwrites the result of another.
 
-The tree-decomposition register allocator already moves each variable to
-the lowest common ancestor of the blocks where it is live (added for
-bug #2567, with a TODO to do the same for the old allocator). mcs51
-still uses the old allocator, so do it there before the stack offsets
-are assigned.
+Ports that use the tree-decomposition register allocator prevent this
+overlap in create_cfg() in src/SDCCralloc.hpp by raising each variable's
+block field, along with its spill location's block field, to the lowest
+common ancestor of all blocks where the variable is live. A TODO comment
+in create_cfg() notes that this step should also cover the old register
+allocator, which mcs51 still uses.
 
-Re-enables tests/bug-3563.c for mcs51.
+Add widenBlocks() to src/mcs51/ralloc.c and call it from
+mcs51_assignRegisters() right before redoStackOffsets(). For every
+symbol in an iCode's rlive set, widen the symbol's block field with
+btree_lowest_common_ancestor() to enclose the iCode's block, and widen
+the block field of the symbol's spill location (SYM_SPIL_LOC) to match.
+Limit this change to mcs51 rather than moving the widening into common
+code for every port on the old allocator. Because variables that are
+live outside their declaring block can no longer share stack space with
+sibling blocks, some functions may need more stack space.
+
+Remove the __SDCC_mcs51 guard in support/regression/tests/bug-3563.c to
+re-enable the test for mcs51.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/mcs51/ralloc.c                  | 38 +++++++++++++++++++++++++++++
+ src/mcs51/ralloc.c                  | 36 +++++++++++++++++++++++++++++
  support/regression/tests/bug-3563.c |  2 --
- 2 files changed, 38 insertions(+), 2 deletions(-)
+ 2 files changed, 36 insertions(+), 2 deletions(-)
 
 diff --git a/src/mcs51/ralloc.c b/src/mcs51/ralloc.c
-index 25fd3eda2..3e32503f0 100644
+index 25fd3eda2..3250fffa6 100644
 --- a/src/mcs51/ralloc.c
 +++ b/src/mcs51/ralloc.c
 @@ -24,6 +24,7 @@
@@ -37,16 +54,14 @@ index 25fd3eda2..3e32503f0 100644
  #include "ralloc.h"
  #include "gen.h"
  #include "dbuf_string.h"
-@@ -3361,6 +3362,42 @@ positionRegsReverse (eBBlock ** ebbs, int count)
+@@ -3361,6 +3362,40 @@ positionRegsReverse (eBBlock ** ebbs, int count)
        }
  }
  
 +/*-----------------------------------------------------------------*/
-+/* widenBlocks - move each variable to a block that encloses every */
-+/* place where it is live. Stack allocation lets variables of      */
-+/* sibling blocks share stack space, but optimizations, inlining   */
-+/* in particular, can make a variable live outside the block it    */
-+/* was declared in.                                                */
++/* widenBlocks - expand a symbol's block to cover every point      */
++/* where the symbol is live, so redoStackOffsets() does not        */
++/* overlap variables that outlive their declaring block.           */
 +/*-----------------------------------------------------------------*/
 +static void
 +widenBlocks (eBBlock **ebbs, int count)
@@ -80,7 +95,7 @@ index 25fd3eda2..3e32503f0 100644
  /*-----------------------------------------------------------------*/
  /* assignRegisters - assigns registers to each live range as need  */
  /*-----------------------------------------------------------------*/
-@@ -3434,6 +3471,7 @@ mcs51_assignRegisters (ebbIndex * ebbi)
+@@ -3434,6 +3469,7 @@ mcs51_assignRegisters (ebbIndex * ebbi)
    /* redo that offsets for stacked automatic variables */
    if (currFunc)
      {

@@ -1,45 +1,72 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 22 Dec 2026 23:51:30 -0800
-Subject: [PATCH] [bugs #4370] Give a conditional expression the known array
- length of either pointer operand
+Subject: [PATCH] [bugs #4370] Keep known array length for conditional pointer
+ operands
 
-For a conditional expression with two pointer operands, computeType()
-makes the result type from a copy of one operand's type. With
+In C, the composite type of two pointers to arrays where one array has a
+known constant length and the other has an unknown length is a pointer
+to the array of known length, regardless of operand order. In
+src/SDCCsymt.c, computeType() handles the conditional operator ':' with
+two pointer operands by copying one operand's type into the result type,
+without taking a known array length from the other operand.
+
+With
 
     int (*a)[];
     int (*b)[3];
 
-the type of c ? b : a had the array length 3, and the type of c ? a : b
-did not have a length, so sizeof *(c ? a : b) got error 176.
+the expression "c ? b : a" produces a pointer to int[3], whereas
+"c ? a : b" produces a pointer to an array of unknown length. As a
+result, "sizeof *(c ? a : b)" fails with error 176 (sizeof applied to an
+incomplete type), while "sizeof *(c ? b : a)" compiles.
 
-The composite type of the two pointer types has the known length.
-computeType() now takes a known constant length from the other
-operand's type when the result type does not have one. It does this
-for both operands, because the result type is a copy of the second
-operand's type when that one is the generic pointer of the two, as in
-c ? xdata_pointer : generic_pointer.
+In the ':' pointer-operand block of computeType(), copy DCL_ELEM and set
+DCL_ARRAY_LENGTH_TYPE to ARRAY_LENGTH_KNOWN_CONST on rType->next
+whenever rType->next is an array with ARRAY_LENGTH_UNKNOWN and the other
+operand's pointed-to type is an array with ARRAY_LENGTH_KNOWN_CONST and
+a nonzero DCL_ELEM.
 
-The first block of the source change and tests/bug-4370.c are from the
-patch sdcc-4370-after-4337-v12.patch that Christopher Bazley attached to
-the ticket. The block for a result type from the second operand and
-tests/bug-4370-2.c are additions for the generic pointer rule of this
-tree.
+Apply the first check, which copies the length from type2->next,
+unchanged from sdcc-4370-after-4337-v12.patch in comment 1 of bug #4370.
+Although that comment lists the patch from comment 11 of bug #4337 as a
+base, the hunk applies directly without the bug #4337 patch, which is
+not in this tree.
+
+Add a symmetric check copying the length from type1->next. This second
+check is needed because the commit for bug #3836 copies type2 instead of
+type1 when type2 is a generic pointer and type1 points into a single
+address space. On ports with generic and single-address-space pointers
+(tested on mcs51), applying only the first check leaves
+"sizeof *(c ? xc : gi)" failing with error 176 when xc is
+"__xdata int (*xc)[3]" and gi is a generic pointer "int (*gi)[]".
+Because trunk r17630 compiles that expression whereas the commit for
+bug #3836 rejects it with error 176, the second check also resolves a
+regression from that earlier commit; a tree without the commit for
+bug #3836 does not need the second check.
+
+Add support/regression/tests/bug-4370.c unchanged from
+sdcc-4370-after-4337-v12.patch to check sizeof on conditional pointer
+expressions with complete and incomplete array bounds in both operand
+orders. Add support/regression/tests/bug-4370-2.c for mcs51 to check
+sizeof and element values for combinations of __xdata and generic
+pointers to complete and incomplete arrays in both operand orders, as
+well as sizeof for two __xdata pointers.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCsymt.c                        | 19 ++++++++++++
- support/regression/tests/bug-4370-2.c | 44 +++++++++++++++++++++++++++
+ support/regression/tests/bug-4370-2.c | 42 +++++++++++++++++++++++++++
  support/regression/tests/bug-4370.c   | 16 ++++++++++
- 3 files changed, 79 insertions(+)
+ 3 files changed, 77 insertions(+)
  create mode 100644 support/regression/tests/bug-4370-2.c
  create mode 100644 support/regression/tests/bug-4370.c
 
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index ce1f8fb50..f32d3a2e4 100644
+index 915f7c8e3..3145db612 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -3237,6 +3237,15 @@ computeType (sym_link * type1, sym_link * type2, RESULT_TYPE resultType, int op)
+@@ -3233,6 +3233,15 @@ computeType (sym_link * type1, sym_link * type2, RESULT_TYPE resultType, int op)
    // with all the type qualifiers of the types referenced by both operands;" (ISO C2y draft N3685 §6.5.16p8).
    if (op == ':' && IS_PTR (type1) && IS_PTR (type2))
      {
@@ -55,13 +82,13 @@ index ce1f8fb50..f32d3a2e4 100644
        if (IS_PTR (rType) && IS_SPEC (rType->next))
          {
            SPEC_CONST (rType->next) = isConst (type1->next) || isConst (type2->next);
-@@ -3253,6 +3262,16 @@ computeType (sym_link * type1, sym_link * type2, RESULT_TYPE resultType, int op)
+@@ -3249,6 +3258,16 @@ computeType (sym_link * type1, sym_link * type2, RESULT_TYPE resultType, int op)
            DCL_PTR_ATOMIC (rType->next) = isAtomic (type1->next) || isAtomic (type2->next);
            DCL_PTR_OPTIONAL (rType->next) = isOptional (type1->next) || isOptional (type2->next);
          }
 +
-+      /* The result is a copy of the second type when that one is the generic
-+         pointer of the two. The known bound is then in the first type. */
++      /* When type2 is a generic pointer and type1 is not, rType comes from
++         type2 above, so type1 may hold the known constant bound instead. */
 +      if (IS_ARRAY (rType->next) && IS_ARRAY (type1->next) &&
 +          DCL_ARRAY_LENGTH_TYPE (rType->next) == ARRAY_LENGTH_UNKNOWN &&
 +          DCL_ARRAY_LENGTH_TYPE (type1->next) == ARRAY_LENGTH_KNOWN_CONST && DCL_ELEM (type1->next))
@@ -74,16 +101,14 @@ index ce1f8fb50..f32d3a2e4 100644
    switch (resultType)
 diff --git a/support/regression/tests/bug-4370-2.c b/support/regression/tests/bug-4370-2.c
 new file mode 100644
-index 000000000..3f89064f6
+index 000000000..80b445f9e
 --- /dev/null
 +++ b/support/regression/tests/bug-4370-2.c
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,42 @@
 +/* bug-4370-2.c
-+   A conditional expression with a pointer to an array of known length and a
-+   pointer to an array of unknown length has the known length in both operand
-+   orders, also when one of the two pointers is a generic pointer and the
-+   other one is a pointer to xdata. The generic pointer type is then the type
-+   of the result.
++   Check sizeof and element values for conditional expressions combining
++   pointers to arrays of known and unknown length on mcs51, including
++   combinations of __xdata and generic pointers in both operand orders.
 + */
 +
 +#include <testfwk.h>

@@ -1,10 +1,32 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 16 Dec 2026 00:22:04 -0800
-Subject: [PATCH] [bugs #3979] Test designators for several members of an
- anonymous struct that is a union alternative
+Subject: [PATCH] [bugs #3979] Test designated initializers for anonymous
+ structs in unions
 
-bug-3979-2.c has lists with designators for members of an anonymous struct that is the first or a later alternative of a union. The lists name the members in the declared order, in another order, and in part. The test checks each value and the zeros in the members that a list does not name, as data and by code.
+Trunk fixed designated initialization of multiple members of an
+anonymous struct inside a union in r17435 (the commit for bug #2948),
+resolving initializer lists against the declared members so that an
+anonymous struct alternative gets its own nested initializer list.
+Before r17435, SDCC applied only one designated initializer and dropped
+the rest, both in static data images (with warning 147) and in objects
+initialized by generated code. On mcs51, for example, initializing union
+u (containing raw and an anonymous struct with lo and hi) with "{.lo =
+0x34, .hi = 0x12}" produced the bytes 34 00 instead of 34 12.
+
+Add support/regression/tests/bug-3979-2.c to extend coverage beyond
+support/regression/tests/bug-3979.c; the test added in r17435 covers
+only one const object and one automatic object of a union whose first
+alternative is an anonymous struct initialized in declared member order.
+In addition to a union starting with an anonymous struct (union q), the
+new test covers an anonymous struct as a later union alternative (union
+u), a struct containing an anonymous union with three alternatives
+followed by another member (struct s), and an anonymous union nested
+inside an anonymous struct alternative (union n). Across const objects,
+non-const file-scope objects, and automatic objects, the test exercises
+out-of-order, partial, and mixed designated and positional initializer
+lists, verifying both the initialized values and zero-fill of omitted
+members.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
@@ -14,23 +36,23 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 
 diff --git a/support/regression/tests/bug-3979-2.c b/support/regression/tests/bug-3979-2.c
 new file mode 100644
-index 000000000..ceaff67b9
+index 000000000..d9b314880
 --- /dev/null
 +++ b/support/regression/tests/bug-3979-2.c
 @@ -0,0 +1,145 @@
 +/* bug-3979-2.c
-+   Designated initializers for several members of an anonymous struct
-+   that is an alternative of a union. Each of them is used, and the
-+   members of the alternative that the list does not name are zero.
++   Tests designated initializers targeting multiple members of an
++   anonymous struct inside a union, verifying that each initialized
++   member gets its value and omitted members are zeroed.
 +
-+   The constant objects are emitted as data, the automatic ones are
-+   initialized by code, and the others by code or as data, depending on
-+   the memory model.
++   Const objects test static data images, automatic objects test
++   initialization by generated code, and non-const file-scope objects
++   test either path depending on the port and memory model.
 + */
 +
 +#include <testfwk.h>
 +
-+/* the anonymous struct is the second alternative */
++/* The anonymous struct is the second member of the union. */
 +union u
 +{
 +  unsigned int raw;
@@ -40,7 +62,7 @@ index 000000000..ceaff67b9
 +  };
 +};
 +
-+/* the anonymous struct is the first alternative */
++/* The anonymous struct is the first member of the union. */
 +union q
 +{
 +  struct
@@ -50,7 +72,7 @@ index 000000000..ceaff67b9
 +  unsigned long l;
 +};
 +
-+/* an anonymous union in a struct, with a member after it */
++/* The anonymous union sits between n and z and has three alternatives. */
 +struct s
 +{
 +  unsigned char n;
@@ -69,7 +91,7 @@ index 000000000..ceaff67b9
 +  unsigned char z;
 +};
 +
-+/* an anonymous union in the anonymous struct */
++/* The anonymous struct alternative contains an inner anonymous union. */
 +union n
 +{
 +  int a;
@@ -95,14 +117,14 @@ index 000000000..ceaff67b9
 +const struct s cs3 = {.n = 100, .e = 123};
 +const struct s cs4 = {100, .d = 1, .e = 2, .f = 3, 9};
 +const struct s cs5 = {100, .b = 1, .c = 2, .z = 9};
-+/* The first 0 is for c, the member after b, and replaces the initializer
-+   of d. */
++/* The first positional 0 initializes c after .b = 1, overwriting .d = 5
++   in the inner union, and the second initializes e. */
 +const union n cn1 = {.d = 5, .b = 1, 0, 0};
 +
 +union u gu1 = {.lo = 0x34, .hi = 0x12};
 +union q gq1 = {.a = 1, .b = 2, .c = 3, .d = 4};
 +struct s gs4 = {100, .d = 1, .e = 2, .f = 3, 9};
-+/* The 4 is for b, the member after a, which has an initializer. */
++/* After .a = 0, the positional 4 overwrites b rather than initializing c. */
 +union q gq2 = {.b = 4, .a = 0, 4};
 +
 +void
@@ -138,7 +160,7 @@ index 000000000..ceaff67b9
 +{
 +  unsigned char i;
 +
-+  /* a member without an initializer is zero, also the second time round */
++  /* Overwrite omitted members so the second pass verifies zeroing. */
 +  for (i = 0; i < 2; i++)
 +    {
 +      union u au1 = {.lo = 0x34, .hi = 0x12};

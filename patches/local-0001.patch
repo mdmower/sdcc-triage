@@ -1,40 +1,66 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 11 Nov 2026 17:50:57 -0800
-Subject: [PATCH] [local #0001] Initialize a pointer of any type with the label
- of a string literal
+Subject: [PATCH] [local #0001] Emit string literal addresses for all object
+ pointer types
 
-printIvalPtr() sent only character pointers and pointers to unsigned
-integers to printIvalCharPtr(). For a string literal, constExprValue()
-returns a value that is flagged as a literal, has the name of the
-string, and has the compiler's own pointer to the characters as its
-number. printIvalPtr() printed that number for the other pointer types.
-A pointer to void, int, or long that is initialized by data with a
-string literal got bytes of a host address, and these bytes differ from
-one run of the compiler to the next. When only const objects of these
-pointer types referred to a literal, the string was not emitted. The
-fault occurred on mcs51, stm8, and z80. On mcs51 it occurred for const
-objects in every model and for initialized objects in xdata.
+In src/SDCCglue.c, printIvalPtr() emits the initial value of a pointer
+as data, but dispatches to printIvalCharPtr() only when the pointer
+targets a character type or an unsigned integer type. For a string
+literal, constExprValue() returns a value marked with IS_LITERAL whose
+symbol has isstrlit set and whose numeric union fields overlap v_char,
+the compiler's own pointer to the string characters. For pointers to
+void, int, or long, printIvalPtr() falls through to its IS_LITERAL
+branch and emits the low bytes of that host address instead of the
+string label, producing bytes that vary from run to run. Because
+printIvalCharPtr() is also the only place that enters a string in
+ccpStr for emitStaticSeg(), a string literal referenced only by const
+objects of these pointer types is omitted from the assembly altogether.
 
-printIvalPtr() now sends the value of a string literal to
-printIvalCharPtr() for every object pointer type. printIvalCharPtr()
-prints the label and enters the string in ccpStr, and emitStaticSeg()
-then emits the string. The type check in printIvalPtr() is skipped for
-this value, as it is for character pointers. On mcs51 the check gave
-warning 18 (Initializer different levels of indirections) for a pointer
-to void in code memory that is initialized with a string literal.
+The fault affects both narrow and wide string literals, whether
+initializing standalone objects, struct members, or array elements:
+
+    const void * const p = "AB";
+    int const *wide = L"AB";
+
+On mcs51, the fault occurs for const objects under every memory model
+and for initialized objects in xdata (where initialized objects go by
+default under --model-large and --model-huge). The shared code in
+src/SDCCglue.c causes the same failure on stm8 and z80.
+
+Extend printIvalPtr() to also call printIvalCharPtr() when IS_LITERAL
+holds for the initializer value and its symbol has isstrlit set.
+printIvalCharPtr() then emits the label of the string and records the
+string in ccpStr so emitStaticSeg() outputs the literal. Require
+IS_LITERAL so that string literals behind a cast, with an offset, or
+behind '&' remain unchanged; matching on isstrlit alone produces
+duplicate label definitions that fail to assemble when a file uses the
+same literal both directly and behind a cast. Because
+printIvalCharPtr() runs before the type check in printIvalPtr(), that
+check is skipped for these initializers just as for character pointers;
+on mcs51, a pointer to void in code memory initialized with a string
+literal therefore compiles without warning 18 ("Initializer different
+levels of indirections"). Leave pic14_printIvalPtr() in
+src/pic14/glue.c unchanged.
+
+Add support/regression/tests/strlit-ptr-init.c to test narrow and wide
+string literal initializers for void, int, and long pointers (as
+objects, const objects, struct members, array elements, and mcs51
+__code pointers), and add support/valdiag/tests/strlit-ptr-init.c to
+check that void pointers initialized with string literals compile
+without diagnostics (avoiding warning 18 for __code pointers on mcs51).
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCglue.c                             |   6 +-
- support/regression/tests/strlit-ptr-init.c | 116 +++++++++++++++++++++
- support/valdiag/tests/strlit-ptr-init.c    |  16 +++
+ support/regression/tests/strlit-ptr-init.c | 117 +++++++++++++++++++++
+ support/valdiag/tests/strlit-ptr-init.c    |  15 +++
  3 files changed, 136 insertions(+), 2 deletions(-)
  create mode 100644 support/regression/tests/strlit-ptr-init.c
  create mode 100644 support/valdiag/tests/strlit-ptr-init.c
 
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index eae4420ed..f21785ea8 100644
+index 1d33811b1..6d75a323e 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
 @@ -1843,8 +1843,10 @@ printIvalPtr (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oBuf)
@@ -43,8 +69,8 @@ index eae4420ed..f21785ea8 100644
  
 -  /* if character pointer */
 -  if (IS_CHAR (type->next) || IS_INT (type->next) && IS_UNSIGNED (type->next))
-+  /* if character pointer, or if the value is a string literal, which is
-+     flagged as a literal and has the name of the string for its address */
++  /* character pointer, or a string literal (marked IS_LITERAL, so emit
++     the string label here instead of falling through to literal bytes) */
 +  if (IS_CHAR (type->next) || IS_INT (type->next) && IS_UNSIGNED (type->next) ||
 +      IS_LITERAL (val->etype) && val->sym && val->sym->isstrlit)
      if (printIvalCharPtr (sym, type, val, oBuf))
@@ -52,14 +78,14 @@ index eae4420ed..f21785ea8 100644
  
 diff --git a/support/regression/tests/strlit-ptr-init.c b/support/regression/tests/strlit-ptr-init.c
 new file mode 100644
-index 000000000..993c14462
+index 000000000..9599b130b
 --- /dev/null
 +++ b/support/regression/tests/strlit-ptr-init.c
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,117 @@
 +/** strlit-ptr-init.c
-+    A pointer that is not a character pointer and is initialized by data
-+    with a string literal got bytes of the compiler's own address of the
-+    literal instead of the label of the literal.
++    Tests initializing non-character pointers (void, int, and long) with
++    narrow and wide string literals as objects, const objects, struct
++    members, array elements, and mcs51 __code pointers.
 + */
 +
 +#include <testfwk.h>
@@ -67,7 +93,8 @@ index 000000000..993c14462
 +#include <stddef.h>
 +
 +#ifdef __SDCC
-+/* SDCC accepts a wide string literal for a pointer to int or long with this warning */
++/* Suppress warning 244 (pointer types incompatible) for intPtr and
++   constLongPtr; wchar_t is unsigned long in SDCC. */
 +#pragma disable_warning 244
 +#endif
 +
@@ -86,7 +113,7 @@ index 000000000..993c14462
 +const struct s cst = { 2, L"KL" };
 +const void * const arr[2] = { "MN", L"OP" };
 +
-+/* one literal for a pointer to void and a character pointer */
++/* Both a void pointer and a char pointer reference the same string literal. */
 +const void * const sharedVoidPtr = "QR";
 +const char * const sharedCharPtr = "QR";
 +
@@ -174,16 +201,15 @@ index 000000000..993c14462
 +}
 diff --git a/support/valdiag/tests/strlit-ptr-init.c b/support/valdiag/tests/strlit-ptr-init.c
 new file mode 100644
-index 000000000..4ef902dc0
+index 000000000..251d32017
 --- /dev/null
 +++ b/support/valdiag/tests/strlit-ptr-init.c
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,15 @@
 +/* strlit-ptr-init.c
 +
-+   A pointer to void that is initialized with a string literal has the
-+   right level of indirection. For such a pointer into code memory the
-+   mcs51 port gave warning 18 (Initializer different levels of
-+   indirections).
++   Initializing a pointer to void with a string literal must compile without
++   diagnostics, including pointers to code memory on mcs51 (which must not
++   trigger warning 18, "Initializer different levels of indirections").
 + */
 +
 +#ifdef TEST1

@@ -1,29 +1,40 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 25 Nov 2026 10:26:35 -0800
-Subject: [PATCH] [local #0027] sdld: place a part at the first free address
- after an absolute area
+Subject: [PATCH] [local #0027] sdld: fix address overshoot and overlap in
+ find_empty_space()
 
-find_empty_space() searches a bitmap that has one bit for each address,
-in words of 32 bits. When a word of the range has a bit that is set,
-the next start address is the first address of that word plus the
-position after its highest bit that is set. In the loop over the words,
-the function added that position to the start address plus 32 for each
-word before, which is the first address of the word plus the low five
-bits of the start address. A part of an area that sdld moved past an
-absolute area was placed up to 31 bytes above the first free address.
+In sdas/linksrc/lkarea.c, find_empty_space() scans a memory bitmap (one
+bit per address, 32 addresses per word) from start to locate size
+consecutive free addresses for a relocatable area part. As the search
+walks across words, the address variable a is initialized to start and
+incremented by 32 per word, so a retains the low five bits of start
+rather than holding the base address of the current word. When the inner
+loop over words before the final word finds a used bit,
+find_empty_space() sets k to the offset just past the highest set bit in
+that word, but advances start to "a + k" instead of "(a & ~0x1F) + k".
+Whenever start is not a multiple of 32, the next candidate overshoots
+the address past that highest set bit by "start & 0x1F" bytes, placing a
+relocatable part moved past an absolute area up to 31 bytes too high.
 
-For the last word of the range, the function searched again only when
-the new address was above that sum. When it was not, the function
-returned the new address without a search from there, and the part
-could overlap a second absolute area. sdld then printed "memory
-overlap" and returned exit status 0.
+A second bug occurs on a collision in the final word. That path already
+sets start to "(a & ~0x1F) + k", but find_empty_space() then breaks out
+of the search loop whenever "start <= a". When k does not exceed the low
+five bits of the previous start, "start <= a" holds and
+find_empty_space() returns the new start without checking whether the
+next size addresses are free. If another absolute area falls within that
+range, sdld places the part over that area, prints a memory overlap
+error, and still exits with status 0.
 
-The loop now uses the first address of the word, and the function
-searches again from each new start address.
+Compute start as "(a & ~0x1F) + k" in the inner loop as well, and always
+restart the outer search loop after a collision: test "i < j" instead of
+"start > a" after the inner loop (since the masked start can be at or
+below a), and continue directly after updating start in the final-word
+check rather than breaking when "start <= a".
 
-The function places code and xdata for the 8051 targets and code for
-hc08 and s08.
+sdld calls find_empty_space() from lnksect2() to place code and xdata on
+the 8051 targets (mcs51, ds390, and ds400), and from lnksect() to place
+code on hc08 and s08.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---

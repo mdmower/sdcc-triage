@@ -1,31 +1,54 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 22 Dec 2026 23:20:34 -0800
-Subject: [PATCH] [bugs #4373] Give a remainder of operands narrower than int
- the type int for sizeof, _Generic, and typeof
+Subject: [PATCH] [bugs #4373] Promote narrow '%' results to int when type
+ reduction is off
 
-The remainder of two operands of char or _Bool type had a char type
-where C gives int, and so had the remainder of a char and a bit-field
-of at most 8 bits, and of two bit-fields of at most 4 bits.
-sizeof (u % v) was 1 and
-_Generic (u % v, int: 1, unsigned char: 2, default: 0) was 2 with
+In C, integer promotion widens operands of '%' that are narrower than
+int, so the remainder has type int. In src/SDCCsymt.c, computeType()
+intentionally keeps a char result type for '%' when given two char or
+_Bool operands, a char and a bit-field up to 8 bits wide, or two
+bit-fields up to 4 bits wide, so that code generators can compute the
+remainder in one byte. Because decorateType() in src/SDCCast.c assigns
+that type directly to the '%' node without inserting operand casts
+(unlike '+'), and valMod() in src/SDCCval.c likewise takes the type from
+computeType() for constant remainders, the narrowed char type leaks into
+contexts that observe or derive a type from the expression.
+
+With
 
     volatile unsigned char u, v;
 
-After auto x = u % v; the object x was an unsigned char.
+"sizeof (u % v)" evaluates to 1 rather than "sizeof (int)", and
+"_Generic (u % v, int: 1, unsigned char: 2, default: 0)" selects
+unsigned char. Declarations that infer their type from the remainder
+also receive unsigned char instead of int, producing wrong runtime
+results: after "auto x = u % v; x = -1;", "x < 0" is false, and
+"typeof_unqual (u % v) w = -1;" likewise produces a non-negative object.
 
-computeType() gives the remainder of such operands a char type so that
-the code generators compute it in one byte. decorateType() does not
-allow type reduction for the operands of sizeof, _Generic, and typeof,
-and for the initializer from which a declaration with auto gets its
-type. There it now promotes a remainder type that is narrower than int
-to int, as it does for a shift. valMod() does this for the remainder of
-two constants. The type of a remainder in an expression that the program
-evaluates stays, and with it the code.
+In the '%' case of decorateType() in src/SDCCast.c, when
+reduceTypeAllowed is false, promote any integral result type narrower
+than int (other than _BitInt, which C does not promote) to signed int,
+matching the existing promotion in the shift case. Perform the same
+promotion in valMod() in src/SDCCval.c when reduceType is false for
+constant remainders. Because reduceTypeAllowed is false for the operands
+of sizeof, _Generic, and typeof as well as the initializer of a C23 auto
+declaration, restricting the change to those contexts fixes the observed
+type while leaving evaluated remainders at char width so their generated
+code stays unchanged. Other operators that still retain narrow types
+under sizeof and _Generic ('/', bitwise operators, and '?:') are outside
+the scope of this change (see bug #4337 and bug #4368).
 
-tests/bug-4373.c is from the patch sdcc-4373-after-4337-v13.patch that
-Christopher Bazley attached to the ticket. The source change of that
-patch needs the patch for bug #4337, which is not in this tree.
+This commit does not apply the source changes from
+sdcc-4373-after-4337-v13.patch in comment 1 of bug #4373. That patch
+promotes every '%' result to int and adjusts iCode generation to keep
+byte-width remainder code, relying on a function added by comment 11 of
+bug #4337; the bug #4337 patch is not in this tree.
+
+Add support/regression/tests/bug-4373.c unchanged from
+sdcc-4373-after-4337-v13.patch, testing sizeof, _Generic, and runtime
+remainder values for unsigned char, signed char, mixed, _Bool, and
+constant operands.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
@@ -36,10 +59,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bug-4373.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index ee6bf986f..c5d38c189 100644
+index d6efe69a3..4e5d55c3d 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -5495,6 +5495,12 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
+@@ -5492,6 +5492,12 @@ decorateType (ast *tree, RESULT_TYPE resultType, bool reduceTypeAllowed)
          }
        TRVAL (tree) = LRVAL (tree) = RRVAL (tree) = 1;
        TETYPE (tree) = getSpec (TTYPE (tree) = computeType (LTYPE (tree), RTYPE (tree), resultType, tree->opval.op));
@@ -53,10 +76,10 @@ index ee6bf986f..c5d38c189 100644
  
        /*------------------------------------------------------------------*/
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index 96ff348f0..a38a0e40c 100644
+index fa027bc51..ef91ccb87 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
-@@ -3228,6 +3228,12 @@ valMod (value * lval, value * rval, bool reduceType)
+@@ -3226,6 +3226,12 @@ valMod (value * lval, value * rval, bool reduceType)
    /* create a new value */
    val = newValue ();
    val->type = val->etype = computeType (lval->etype, rval->etype, RESULT_TYPE_INT, '%');

@@ -1,45 +1,101 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 16 Dec 2026 04:12:30 -0800
-Subject: [PATCH] [local #0024] Diagnose excess initializers behind designators
- and apply the last designator of a union
+Subject: [PATCH] [local #0024] Warn on excess initializers and apply last
+ union designator
 
-checkInitialiserObject() marked a list as incomplete at an initializer behind the last subobject, and checkInitialiserDesignators() then kept the original list. For a type with an anonymous struct or union, the code for the other types then read the whole list, and it does not have the rules for anonymous members. In
+Since r17435 (the commit for bug #2948), checkInitialiserDesignators()
+in src/SDCCval.c resolves initializer lists for types containing an
+anonymous struct or union against their declared members by calling
+checkInitialiserObject() with warnDuplicates set. When
+checkInitialiserObject() encounters an entry past the last subobject, it
+sets *complete to false. checkInitialiserDesignators() then discards the
+resolved list and passes the original list to the older flat-member code
+(reorderIlistFull(), printIvalStruct(), and createIvalStruct()), where
+nextInitSlot() skips members of later union alternatives. A single
+excess initializer therefore corrupts other members without a
+diagnostic. For example, in
 
     const union { unsigned int raw; struct { unsigned char lo, hi; }; } c = {.lo = 0x34, 0x12, 5};
 
-hi did not get 0x12, and the compiler did not give a warning. checkInitialiserObject() now gives warning 147 for such an initializer and leaves it out of the resolved list.
+0x12 is assigned to a slot past the union and discarded, leaving hi as
+0, and no warning is emitted.
 
-A designator for a member of a union replaces the initializers that the list has ahead of it for the other members (C11 6.7.9p19). For a union without an anonymous struct or union, reorderIlistFull() kept each of them, so in
+Pass the target symbol sym to checkInitialiserObject(). When an entry
+falls past the last subobject while resolving a list with warnDuplicates
+set (resolved && *complete && warnDuplicates), emit warning 147
+(W_EXCESS_INITIALIZERS) at that entry's line and omit the entry from the
+resolved list instead of clearing *complete, so the emitters still
+receive the resolved list. Keep setting *complete to false when
+designatedInitialiserObject() fails on an invalid designator, and in
+calls that do not resolve with warnDuplicates set, so the older code
+continues to check excess entries there.
+
+Separately, in C a designator for a union member replaces any earlier
+initializers in the list for other members of that union (C11 6.7.9p19).
+Resolved lists already apply that rule, covering types that contain an
+anonymous struct or union (directly or in a member) and automatic
+objects whose list updates part of a member initialized as a whole by an
+earlier expression. Unresolved union lists, however, do not. In
+src/SDCCval.c, reorderIlistFull() retains entries for every member named
+in an unresolved union list, so printIvalStruct() emits the union
+through the first member with an entry and createIvalStruct() uses only
+the first initializer. In src/SDCCast.c, designatedIlist() (added by the
+commit for bug #3121) reorders a union list only when leading
+designators repeat the same member and passes all other union lists
+directly to createIvalStruct(). As a result, in
 
     union { unsigned int raw; unsigned char c; } u = {.raw = 0x0101, .c = 2};
 
-raw kept its value. reorderIlistFull() now removes the initializers for the other members, and designatedIlist() reorders such a list. An initializer without a designator behind the designated one then gets warning 147.
+raw is initialized to 0x0101 instead of c receiving 2 (and const objects
+also get warning 147).
 
-Adds tests/designated-alternative-order.c to the regression tests and to the valdiag tests.
+In reorderIlistFull(), when a designator selects a member of a union
+without an anonymous struct or union (!SPEC_STRUCT
+(type)->initialiserFields), clear nlistArray (and partArray when
+present) for all other members without a diagnostic, leaving only the
+last designated member. Skip unions with initialiserFields set because
+their flat member list contains non-alternative members from anonymous
+structs. In designatedIlist(), also mark a union without an anonymous
+struct or union for reordering via reorderIlistCode() whenever the list
+has more than one initializer and at least one entry carries a
+designator, so createIvalStruct() receives the reduced list too. Routing
+those lists through reorderIlistCode() also triggers warning 147 from
+reorderIlistFull() for an undesignated entry after a designated one in
+an automatic union (such as "{.c = 2, 5}").
+
+Add support/regression/tests/designated-alternative-order.c covering
+undesignated initializers after designators for later union alternatives
+(C11 6.7.9p17) and later designators replacing earlier union
+alternatives (C11 6.7.9p19) for types with and without anonymous structs
+or unions. Add support/valdiag/tests/designated-alternative-order.c
+checking warning 147 on excess initializers in types with anonymous
+structs or unions and in an automatic union without an anonymous member,
+as well as warning-free compilation of valid follow-on and overriding
+union initializers.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCast.c                                 |   9 +
- src/SDCCval.c                                 |  38 +-
- .../tests/designated-alternative-order.c      | 388 ++++++++++++++++++
+ src/SDCCval.c                                 |  36 +-
+ .../tests/designated-alternative-order.c      | 386 ++++++++++++++++++
  .../tests/designated-alternative-order.c      |  75 ++++
- 4 files changed, 502 insertions(+), 8 deletions(-)
+ 4 files changed, 498 insertions(+), 8 deletions(-)
  create mode 100644 support/regression/tests/designated-alternative-order.c
  create mode 100644 support/valdiag/tests/designated-alternative-order.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 7c3ad9d88..0e98105a5 100644
+index 82269c042..92d1ee4ca 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
 @@ -1402,6 +1402,15 @@ designatedIlist (sym_link *type, initList *ilist, initList **parts)
    for (; iloop && SPEC_STRUCT (type)->type != UNION; iloop = iloop->next)
      if (iloop->designation)
        asis = false;
-+  /* A designator for a member of a union replaces the initializers ahead
-+     of it (C11 6.7.9p19), and an initializer without a designator behind
-+     another one is in excess. The reordering applies the first and
-+     diagnoses the second. */
++  /* However, for a union without an anonymous struct or union, reorder any
++     multi-entry list with a designator so reorderIlistCode() lets each
++     designator override earlier members (C11 6.7.9p19) and diagnoses
++     trailing positional entries. */
 +  if (SPEC_STRUCT (type)->type == UNION && !SPEC_STRUCT (type)->initialiserFields &&
 +      ilist->init.deep && ilist->init.deep->next)
 +    for (iloop = ilist->init.deep; iloop; iloop = iloop->next)
@@ -49,16 +105,16 @@ index 7c3ad9d88..0e98105a5 100644
      return ilist->init.deep;
  
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index b0992f0a8..3e8037472 100644
+index 50ac37c4e..cd6c91430 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
 @@ -593,9 +593,12 @@ usesDeclaredInitialiserFields (sym_link *type)
  /* Validate one brace list. If resolved is non-null, record the     */
  /* destination of each entry as well: for { .pair.x = 1, 2 }, store */
  /* 1 under pair.x and 2 under pair.y (with x followed by y).        */
-+/* The emitters get the resolved list of sym in place of the        */
-+/* original when warnDuplicates is set, so an entry behind the last */
-+/* subobject is diagnosed here and is not in the resolved list.     */
++/* When warnDuplicates is set, the emitters receive the resolved    */
++/* list for sym instead of the original, so entries past the last   */
++/* subobject are diagnosed here and omitted from resolved.          */
  /*------------------------------------------------------------------*/
  static void
 -checkInitialiserObject (sym_link *type, initList *ilist, initList *resolved, bool *complete,
@@ -80,7 +136,7 @@ index b0992f0a8..3e8037472 100644
            releaseInitialiserCursor (object);
            object = designatedInitialiserObject (&root, entry->designation);
 +          if (!object)
-+            *complete = false;  /* The designator has an error. */
++            *complete = false;  /* Designator lookup failed. */
          }
        if (!object)
          {
@@ -90,7 +146,7 @@ index b0992f0a8..3e8037472 100644
 +            werrorfl (entry->filename, entry->lineno, W_EXCESS_INITIALIZERS,
 +                      IS_ARRAY (type) ? "array" : "struct", sym->name);
 +          else
-+            *complete = false;  /* Excess entries are checked elsewhere. */
++            *complete = false;  /* Let the fallback path check excess entries. */
 +          continue;
          }
        /* For a structure whose first member is pair, { 1, 2 } descends
@@ -122,15 +178,13 @@ index b0992f0a8..3e8037472 100644
                            useDeclaredFields, automatic ? &hasBaseInitialiser : NULL);
    /* Keep the original list after a failed lookup such as .p.missing.
       Also keep it if resolution found nothing to preserve: for an ordinary
-@@ -1134,6 +1143,19 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
+@@ -1134,6 +1143,17 @@ static initList *reorderIlistFull (sym_link * type, initList * ilist, bool skipa
                                         iloop->designation->designator.tag);
                else
                  werrorfl (iloop->filename, iloop->lineno, E_BAD_DESIGNATOR);
-+              /* A designator for a member of a union replaces the
-+                 initializers that the list has ahead of it for the other
-+                 members (C11 6.7.9p19). The members of a union that has an
-+                 anonymous struct or union are not all alternatives, so the
-+                 list for such a union stays as it is. */
++              /* A designator for a union member overrides earlier initializers for
++                 other members (C11 6.7.9p19). Skip unions with anonymous structs or
++                 unions, whose flat field list includes non-alternative members. */
 +              if (SPEC_STRUCT (type)->type == UNION && !SPEC_STRUCT (type)->initialiserFields)
 +                for (int other = 0; other < size; other++)
 +                  if (other != idx)
@@ -144,32 +198,30 @@ index b0992f0a8..3e8037472 100644
              {
 diff --git a/support/regression/tests/designated-alternative-order.c b/support/regression/tests/designated-alternative-order.c
 new file mode 100644
-index 000000000..3ad232e18
+index 000000000..6e9305f2d
 --- /dev/null
 +++ b/support/regression/tests/designated-alternative-order.c
-@@ -0,0 +1,388 @@
+@@ -0,0 +1,386 @@
 +/** designated-alternative-order.c
-+    Initializer lists in which the order of the initializers decides what
-+    a union alternative gets.
++    Test union initializer ordering rules for file-scope and automatic
++    objects.
 +
-+    An initializer without a designator is for the member behind the one
-+    that the initializer ahead of it is for (C11 6.7.9p17). Behind a
-+    designator for a member of a later alternative, that is the next
-+    member of the alternative, and then the member behind the union.
++    An undesignated initializer after a designator for a member of a later
++    union alternative initializes the next member of that alternative and
++    then any member after the union (C11 6.7.9p17). An initializer for a
++    different union alternative replaces earlier initializers for other
++    alternatives, both with and without anonymous structs or unions
++    (C11 6.7.9p19).
 +
-+    An initializer for a member of one alternative replaces the
-+    initializers that are ahead of it in the list for members of the
-+    other alternatives of the union (C11 6.7.9p19).
-+
-+    Each function with an automatic object is called twice. It fills the
-+    object with a pattern before it returns, and the second call then
-+    finds the pattern in the bytes that the initialization does not write.
++    Each helper with an automatic object runs twice and fills the object
++    with a nonzero pattern before returning, so the second call catches
++    any byte that the initialization fails to write.
 + */
 +
 +#include <testfwk.h>
 +#include <string.h>
 +
-+/* lo and hi are in the bytes of raw */
++/* Both lo and hi lie within the bytes of raw. */
 +union word
 +{
 +  unsigned int raw;
@@ -193,7 +245,7 @@ index 000000000..3ad232e18
 +  unsigned char q;
 +};
 +
-+/* where int has 2 bytes, c is behind the last byte of i */
++/* On targets with a 2-byte int, a and b overlap i, while c lies past i. */
 +struct triple
 +{
 +  unsigned char p;
@@ -208,7 +260,7 @@ index 000000000..3ad232e18
 +  unsigned char q;
 +};
 +
-+/* three alternatives */
++/* The anonymous union has three alternatives of 1, 2, and 3 bytes. */
 +struct three
 +{
 +  unsigned char n;
@@ -227,7 +279,7 @@ index 000000000..3ad232e18
 +  unsigned char z;
 +};
 +
-+/* the second alternative has an anonymous struct and an anonymous union */
++/* The second alternative nests an anonymous struct and an anonymous union. */
 +union nested
 +{
 +  unsigned long l;
@@ -256,15 +308,15 @@ index 000000000..3ad232e18
 +  };
 +};
 +
-+/* a union without an anonymous member */
++/* This union has no anonymous struct or union member. */
 +union plain
 +{
 +  unsigned int raw;
 +  unsigned char c;
 +};
 +
-+/* In the mcs51 small and medium models, code initializes the objects that
-+   are not const. */
++/* Generated code initializes the non-const objects in the mcs51 small
++   and medium models. */
 +union word gwordLo = {.lo = 0x34, 0x12};
 +const union word cwordLo = {.lo = 0x34, 0x12};
 +struct pair gpairLo = {1, .lo = 0x34, 0x12, 9};
@@ -277,7 +329,7 @@ index 000000000..3ad232e18
 +const struct pair cpairHiRaw = {1, .hi = 0x56, .raw = 0x1234, 9};
 +struct pair gpairRawHi = {1, .raw = 0x1234, .hi = 0x56, 9};
 +const struct three cthreeDB = {.d = 1, .b = 2};
-+/* 4 is for e and replaces the initializer for f */
++/* Trailing 4 initializes e, replacing the earlier .f = 5. */
 +const union nested cnestedFB = {.f = 5, .b = 1, 2, 3, 4};
 +union plain gplainRawC = {.raw = 0x0101, .c = 2};
 +const union plain cplainRawC = {.raw = 0x0101, .c = 2};
@@ -538,18 +590,18 @@ index 000000000..3ad232e18
 +}
 diff --git a/support/valdiag/tests/designated-alternative-order.c b/support/valdiag/tests/designated-alternative-order.c
 new file mode 100644
-index 000000000..240b01a9b
+index 000000000..9e162c8b9
 --- /dev/null
 +++ b/support/valdiag/tests/designated-alternative-order.c
 @@ -0,0 +1,75 @@
 +/* designated-alternative-order.c
 +
-+   Diagnostics for an initializer list that has a designator for a member
-+   of a later union alternative. An initializer without a designator behind
-+   it is for the next member of that alternative and is not in excess. An
-+   initializer for a member of another alternative replaces the
-+   initializers ahead of it, which C permits. An initializer behind the
-+   last member is in excess.
++   Check diagnostics for union initializer lists with designators.
++   Undesignated entries after a designator for a later union alternative
++   continue into the next subobject without a warning, and a designator
++   for another alternative replaces earlier initializers without a
++   warning. Entries past the last subobject or union member trigger a
++   warning.
 + */
 +
 +union word
@@ -575,7 +627,7 @@ index 000000000..240b01a9b
 +  unsigned char q;
 +};
 +
-+/* a union without an anonymous member */
++/* This union has no anonymous struct or union member. */
 +union two
 +{
 +  unsigned int raw;

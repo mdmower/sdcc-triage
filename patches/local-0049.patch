@@ -1,52 +1,67 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Thu, 3 Dec 2026 09:28:28 -0800
-Subject: [PATCH] [local #0049] mcs51: do not store the result of a generic
- pointer comparison through an operand
+Subject: [PATCH] [local #0049] mcs51: skip far-space packing for generic
+ pointer comparisons
 
-When the result of a comparison of generic pointers is an object in
-external data, sdcc stored the result through one of the pointers:
+For an iCode whose result is a symbol in far space (external data),
+aopOp() in src/mcs51/gen.c loads dptr with the symbol's address at the
+start of the iCode, and aopPut() stores the result through dptr at the
+end. Because dptr must remain intact across the iCode,
+packRegsForAssign() in src/mcs51/ralloc.c only packs an assignment to a
+far-space symbol into the defining iCode when farSpacePackable()
+accepts that iCode. Although farSpacePackable() rejects calls, shifts,
+and multi-byte pointer accesses, it does not reject comparisons.
+
+When either operand of a comparison is a generic pointer or a pointer
+to a banked function, genCmp() (for '<' and '>') and gencjneshort()
+(for '==') push one operand, load the other into dptr and b, and call
+sdcc_gptr_cmp. That helper returns with dptr unchanged, so the final
+"movx @dptr,a" overwrites the object addressed by the pointer loaded
+into dptr instead of the destination:
 
     struct D { unsigned char a, b; } d1 = {0x55, 0x66};
     struct D *p = &d1;
     __xdata unsigned char g;
 
-    g = p == &d1;       /* wrote 1 to d1.a, and g kept its value */
+    g = p == &d1;
 
-The code loaded dptr with the address of g, then loaded dptr and b
-with p for the call of sdcc_gptr_cmp, and stored the result with
-movx @dptr,a. The operators ==, <, and > had the fault, also for
-pointers to banked functions. With --model-large and --model-huge,
-objects without a storage class are in external data, and so are the
-second and later parameters of non-reentrant functions. An argument
-such as the second one of f ('d', p == &d1) therefore had the fault
-too.
+Here, the generated code loads dptr with the address of g, overwrites
+dptr and b with p for sdcc_gptr_cmp, and stores 1 into d1.a while
+leaving g untouched. Explicit __xdata objects (such as unsigned char
+and _Bool destinations) trigger this bug in all memory models. Under
+--model-large and --model-huge, globals without a storage class and the
+second and later parameters of non-reentrant functions also live in
+external data, so passing a comparison in a call such as
+"f('d', p == &d1)" corrupts the pointed-to object in the same way.
+(Under --model-large --stack-auto, globals are affected while function
+arguments are not.)
 
-aopOp() loads dptr with the address of a result in far space. For that
-reason, packRegsForAssign() makes a symbol in far space the result of
-an iCode only when farSpacePackable() accepts the iCode, and that
-function rejects the iCodes for which the code generator uses dptr. It
-did not reject the comparisons for which genCmp() and gencjneshort()
-call sdcc_gptr_cmp.
+Add mcs51CmpUsesDptr() in src/mcs51/gen.c (declared in
+src/mcs51/gen.h) to report whether either operand of a comparison
+satisfies opIsGptr(), matching the condition used by genCmp() and
+gencjneshort(). In farSpacePackable(), reject defining IS_CONDITIONAL
+iCodes for which mcs51CmpUsesDptr() returns true. Keeping the
+comparison result in an iTemp forces the assignment to load dptr with
+the destination address after the call to sdcc_gptr_cmp.
 
-farSpacePackable() now rejects them, so the result of the comparison
-is an iTemp, and the code loads dptr with the address of the object
-after the call. mcs51CmpUsesDptr() in gen.c identifies these
-comparisons with the test that genCmp() and gencjneshort() use.
-
-Adds tests/pointer-compare-store.c.
+Add support/regression/tests/pointer-compare-store.c to test storing
+and passing results of object and function pointer comparisons (to
+unsigned char, __xdata unsigned char, _Bool, unsigned int, struct
+member, and call argument destinations) while verifying that the
+pointed-to objects stay intact.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/mcs51/gen.c                               |  10 +
  src/mcs51/gen.h                               |   3 +
- src/mcs51/ralloc.c                            |   5 +
- .../regression/tests/pointer-compare-store.c  | 316 ++++++++++++++++++
+ src/mcs51/ralloc.c                            |   4 +
+ .../regression/tests/pointer-compare-store.c  | 317 ++++++++++++++++++
  4 files changed, 334 insertions(+)
  create mode 100644 support/regression/tests/pointer-compare-store.c
 
 diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
-index c181eeb28..4f26a8795 100644
+index 638b3b0a0..3c56c9e12 100644
 --- a/src/mcs51/gen.c
 +++ b/src/mcs51/gen.c
 @@ -1125,6 +1125,16 @@ opIsGptr (const operand *op)
@@ -54,8 +69,8 @@ index c181eeb28..4f26a8795 100644
  }
  
 +/*-----------------------------------------------------------------*/
-+/* mcs51CmpUsesDptr: returns true if the code for the comparison   */
-+/* ic passes an operand to sdcc_gptr_cmp in dptr.                  */
++/* mcs51CmpUsesDptr - returns true if comparison ic uses dptr to   */
++/* call sdcc_gptr_cmp.                                             */
 +/*-----------------------------------------------------------------*/
 +bool
 +mcs51CmpUsesDptr (const iCode *ic)
@@ -67,29 +82,28 @@ index c181eeb28..4f26a8795 100644
  /* aopOp - allocates an asmop for an operand  :                    */
  /*-----------------------------------------------------------------*/
 diff --git a/src/mcs51/gen.h b/src/mcs51/gen.h
-index 5f2c08797..95783dc62 100644
+index 5f2c08797..139aad3b2 100644
 --- a/src/mcs51/gen.h
 +++ b/src/mcs51/gen.h
 @@ -96,6 +96,9 @@ bool mcs51IsRegArg (struct sym_link *ftype, int i, const char *what);
  // Check if what is part of the any argument (counting from 1) to a function of type ftype.
  bool mcs51IsParmInCall(sym_link *ftype, const char *what);
  
-+// Check if the code for the comparison ic passes an operand to sdcc_gptr_cmp in dptr.
++// Return true if comparison ic uses dptr to call sdcc_gptr_cmp.
 +bool mcs51CmpUsesDptr (const iCode *ic);
 +
  extern const char *fReturn8051[];
  extern unsigned fReturnSizeMCS51;
  
 diff --git a/src/mcs51/ralloc.c b/src/mcs51/ralloc.c
-index 7b79a017a..5fdfcf62e 100644
+index 565a9055c..049a745f6 100644
 --- a/src/mcs51/ralloc.c
 +++ b/src/mcs51/ralloc.c
-@@ -2149,6 +2149,11 @@ farSpacePackable (iCode * ic)
+@@ -2148,6 +2148,10 @@ farSpacePackable (iCode * ic)
        if ((dic->op == LEFT_OP || dic->op == RIGHT_OP) && IC_RESULT (dic)->key == IC_RIGHT (ic)->key)
          return NULL;
  
-+      /* if comparison of generic pointers then not:
-+         dptr has one of them for the call of sdcc_gptr_cmp */
++      /* Comparisons that call sdcc_gptr_cmp clobber dptr. */
 +      if (IS_CONDITIONAL (dic) && IC_RESULT (dic)->key == IC_RIGHT (ic)->key && mcs51CmpUsesDptr (dic))
 +        return NULL;
 +
@@ -98,15 +112,16 @@ index 7b79a017a..5fdfcf62e 100644
          return NULL;
 diff --git a/support/regression/tests/pointer-compare-store.c b/support/regression/tests/pointer-compare-store.c
 new file mode 100644
-index 000000000..73d0c6408
+index 000000000..12434b47a
 --- /dev/null
 +++ b/support/regression/tests/pointer-compare-store.c
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,317 @@
 +/** pointer-compare-store.c
-+    The result of a pointer comparison is stored in an object or passed
-+    as an argument. For mcs51, the pointers are generic pointers. The
-+    object xg is in external data, and so are the other objects in the
-+    large and huge models.
++    Store and pass results of pointer comparisons while checking that
++    the pointed-to objects stay intact. On mcs51, the object pointers
++    are generic pointers, xg is in external data in every memory model,
++    and the remaining globals are in external data in the large and
++    huge models.
 + */
 +
 +#include <testfwk.h>
@@ -156,7 +171,7 @@ index 000000000..73d0c6408
 +void (*fq) (unsigned char) = second;
 +void (*fr) (unsigned char) = first;
 +
-+/* The comparisons do not write to the objects that the pointers point to. */
++/* Return non-zero if d[0] and d[1] still hold their initial values. */
 +static unsigned char
 +intact (void)
 +{

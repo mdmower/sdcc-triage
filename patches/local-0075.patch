@@ -1,18 +1,28 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Mon, 21 Dec 2026 22:16:56 -0800
-Subject: [PATCH] [local #0075] mcs51: pop r0 and r1 in the reverse order of
- the pushes when &, |, or ^ exchanges its operands
+Subject: [PATCH] [local #0075] mcs51: free &, |, and ^ operands in reverse
+ aopOp() order
 
-genAnd(), genOr(), and genXor() call aopOp() for the left operand and
-then for the right operand. When both operands are read through a
-pointer register, and r0 and r1 both have values that later code
-needs, the code pushes r0 for the left operand and r1 for the right
-operand. The three functions exchange their variables left and right
-when the left operand needs the accumulator, which operands in __pdata
-and on the external stack do. After an exchange they freed the
-operands in the order of the pushes, and r0 and r1 then had each
-other's values:
+In src/mcs51/gen.c, genAnd(), genOr(), and genXor() prepare the left
+operand, the right operand, and the result with aopOp() in that order.
+When an indirectly addressed operand needs a pointer register (r0 or r1)
+that holds a live value, aopOp() emits push ar0 or push ar1, and
+freeAsmop() emits the matching pop. If both operands need a pointer
+register while r0 and r1 are both live, aopOp() pushes r0 for the left
+operand and r1 for the right operand. All three functions may then swap
+their local variables left and right, including when the left operand
+requires the accumulator (AOP_NEEDSACC, which holds for paged memory:
+__pdata or the external stack); genXor() swaps in that case only when
+the right operand does not also require the accumulator. At release:,
+however, all three functions pass the local variables right and left to
+freeAsmop(). After a swap, freeAsmop() runs in the same order as
+aopOp(), emitting pop ar0 before pop ar1 and exchanging the values of r0
+and r1.
+
+For example, compiling the function below for mcs51 produces mismatched
+pushes and pops around "a & b", sending the subsequent stores through
+the wrong pointers:
 
     unsigned char __pdata a, b;
 
@@ -35,16 +45,25 @@ other's values:
     pop  ar0
     pop  ar1
 
-With --xstack, the parameters and local variables of a function are
-operands on the external stack, and the pointers to them are in r0
-and r1.
+With --xstack, function parameters and local variables reside on the
+external stack and pointers to them use r0 and r1, so ordinary code
+without __pdata triggers the same register swap.
 
-The three functions now free IC_RIGHT (ic) and then IC_LEFT (ic),
-which have the order of the aopOp() calls. genPlus() and genCmpEq()
-exchange their operands back before they call freeAsmop(), for the
-same purpose.
+At release: in genAnd(), genOr(), and genXor(), pass IC_RIGHT (ic) and
+IC_LEFT (ic) instead of right and left to freeAsmop(). Because swapping
+the local variables does not alter the iCode operands, releasing
+IC_RIGHT (ic) before IC_LEFT (ic) always reverses the aopOp() order,
+achieving the same effect as the swappedLR handling that r4057 added to
+genPlus() and genCmpEq(). Keep left and right in the calls to
+genIfxJump() and jmpTrueOrFalse(); genAnd(), genOr(), and genXor()
+receive an ifx only when the right operand is a literal or the left
+operand is a bit variable, and in that case at most one operand uses a
+pointer register.
 
-Adds tests/bitwise-pointer-registers.c.
+Add support/regression/tests/bitwise-pointer-registers.c covering '&',
+'|', and '^' with operands in __pdata and __idata around stores through
+two pointers (both as stored values and as branch conditions), as well
+as parameter operands used to initialize a local array element.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
@@ -54,15 +73,15 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bitwise-pointer-registers.c
 
 diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
-index d5f9de71c..cd2fb44ac 100644
+index 64eaf1d22..dfb89ec45 100644
 --- a/src/mcs51/gen.c
 +++ b/src/mcs51/gen.c
 @@ -8563,9 +8563,11 @@ genAnd (iCode * ic, iCode * ifx)
      }
  
  release:
-+  /* left and right can be exchanged. Free the operands in the reverse order of
-+     aopOp (), so that r1 is popped before r0 when both are pushed. */
++  /* Local left and right may be swapped; free IC_RIGHT and IC_LEFT so
++     any r0/r1 pops reverse the aopOp() push order. */
    freeAsmop (result, NULL, ic, true);
 -  freeAsmop (right, NULL, ic, (RESULTONSTACK (ic) ? false : true));
 -  freeAsmop (left, NULL, ic, (RESULTONSTACK (ic) ? false : true));
@@ -75,8 +94,8 @@ index d5f9de71c..cd2fb44ac 100644
      }
  
  release:
-+  /* left and right can be exchanged. Free the operands in the reverse order of
-+     aopOp (), so that r1 is popped before r0 when both are pushed. */
++  /* Local left and right may be swapped; free IC_RIGHT and IC_LEFT so
++     any r0/r1 pops reverse the aopOp() push order. */
    freeAsmop (result, NULL, ic, true);
 -  freeAsmop (right, NULL, ic, (RESULTONSTACK (ic) ? false : true));
 -  freeAsmop (left, NULL, ic, (RESULTONSTACK (ic) ? false : true));
@@ -89,8 +108,8 @@ index d5f9de71c..cd2fb44ac 100644
      }
  
  release:
-+  /* left and right can be exchanged. Free the operands in the reverse order of
-+     aopOp (), so that r1 is popped before r0 when both are pushed. */
++  /* Local left and right may be swapped; free IC_RIGHT and IC_LEFT so
++     any r0/r1 pops reverse the aopOp() push order. */
    freeAsmop (result, NULL, ic, true);
 -  freeAsmop (right, NULL, ic, (RESULTONSTACK (ic) ? false : true));
 -  freeAsmop (left, NULL, ic, (RESULTONSTACK (ic) ? false : true));
@@ -101,15 +120,15 @@ index d5f9de71c..cd2fb44ac 100644
  /*-----------------------------------------------------------------*/
 diff --git a/support/regression/tests/bitwise-pointer-registers.c b/support/regression/tests/bitwise-pointer-registers.c
 new file mode 100644
-index 000000000..f91ceff7f
+index 000000000..67518aa09
 --- /dev/null
 +++ b/support/regression/tests/bitwise-pointer-registers.c
 @@ -0,0 +1,198 @@
 +/** bitwise-pointer-registers.c
-+    The operators &, |, and ^ with both operands in memory, while two
-+    pointers are in use for the stores around the operation. For mcs51,
-+    operands in __pdata, in __idata, and on the stack are read through r0
-+    and r1, and pointers to __idata and to the stack are in r0 and r1.
++    Verify that &, |, and ^ with two memory operands preserve live
++    pointer values across the operation. On mcs51, __pdata, __idata,
++    and stack operands are accessed through r0 and r1, the same
++    registers that hold pointers to __idata and to the stack.
 + */
 +
 +#include <testfwk.h>
@@ -120,7 +139,7 @@ index 000000000..f91ceff7f
 +static unsigned int __idata wi;
 +static unsigned char __idata t1[2], t2[2];
 +
-+/* The value of the operation is stored through p and q. */
++/* Compute a bitwise result between pairs of stores through p and q. */
 +static void
 +andStore (unsigned char __idata *p, unsigned char __idata *q)
 +{
@@ -157,7 +176,7 @@ index 000000000..f91ceff7f
 +  q[1] = t + 1;
 +}
 +
-+/* The operation is the condition of a branch. */
++/* Branch on a bitwise result between stores through p and q. */
 +static void
 +andBranch (unsigned char __idata *p, unsigned char __idata *q)
 +{
@@ -209,8 +228,8 @@ index 000000000..f91ceff7f
 +    }
 +}
 +
-+/* The operands are parameters, and the value is an element of a local
-+   array. With stack-auto they are on the stack. */
++/* Initialize local array p from parameters a and b; both live on the
++   stack with --stack-auto, and on the external stack with --xstack. */
 +static unsigned long
 +andElement (unsigned long a, unsigned long b, unsigned char k)
 +{

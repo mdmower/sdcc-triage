@@ -1,38 +1,77 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 16 Dec 2026 00:12:01 -0800
-Subject: [PATCH] [local #0023] Test the zeros around a designated union
- alternative in objects that code initializes
+Subject: [PATCH] [local #0023] Test zero-fill for designated anonymous union
+ alternatives
 
-designated-alternative.c names a member of a later alternative of an anonymous union in automatic objects. Each function is called twice and fills its object with a pattern before it returns, so the second call finds the pattern in each byte that the initialization does not write. The test checks the members that the list does not name, in the alternative, ahead of the union, and behind it.
+Before r17435 (the commit for bug #2948), when an initializer list for
+an automatic object used a designator for a member of a later
+alternative of an anonymous union, createIvalStruct() in src/SDCCast.c
+failed to emit stores for omitted members of that alternative and issued
+no diagnostic. For example:
+
+    struct pair {
+      unsigned char p;
+      union {
+        unsigned int raw;
+        struct { unsigned char lo, hi; };
+      };
+      unsigned char q;
+    };
+    struct pair v = {.hi = 0x12};
+
+Generated code wrote p, hi, and q, leaving lo with whatever byte already
+occupied that memory instead of zero (C11 6.7.9p19 and p21). Trunk fixed
+the fault in r17435 by making createIvalStruct() walk the declared
+members for types containing an anonymous struct or union, emit zero
+stores for omitted members of automatic objects, write each union
+through its selected alternative, and clear any trailing union bytes
+with zeroInitialisedUnionTail().
+
+Add support/regression/tests/designated-alternative.c to extend
+zero-fill coverage for objects initialized by generated code beyond
+support/regression/tests/bug-3393-designated.c, which covers three
+types. The new test adds later alternatives whose members overlap a
+wider first member (struct pair and struct triple), a union with three
+alternatives of different sizes (struct three), an alternative whose int
+member overlaps two 1-byte members of another alternative on 8-bit
+targets (struct wide), and unions whose first or second alternative
+contains an anonymous union (union outer, union second, and union ends).
+Each helper initializes an automatic object, checks both the designated
+members and zero-fill of omitted members (within the selected
+alternative, before the union, and after the union), and overwrites the
+object with 0xa5 via memset() before returning; calling each helper
+twice catches any byte left unwritten. The test also checks a file-scope
+union outer object (gouter, initialized with "{.y = 2, 3}"), which the
+mcs51 small and medium models initialize with generated code and the
+other mcs51 models emit as a static data image.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- .../regression/tests/designated-alternative.c | 342 ++++++++++++++++++
- 1 file changed, 342 insertions(+)
+ .../regression/tests/designated-alternative.c | 341 ++++++++++++++++++
+ 1 file changed, 341 insertions(+)
  create mode 100644 support/regression/tests/designated-alternative.c
 
 diff --git a/support/regression/tests/designated-alternative.c b/support/regression/tests/designated-alternative.c
 new file mode 100644
-index 000000000..b335402ac
+index 000000000..b89f0c5e4
 --- /dev/null
 +++ b/support/regression/tests/designated-alternative.c
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,341 @@
 +/** designated-alternative.c
-+    A designator for a member of an alternative of an anonymous union other
-+    than the first one, in the initializer list of an object that code
-+    initializes. The members that the list does not name are zero
-+    (C11 6.7.9p19 and p21).
++    Test zero-initialization of omitted members when a designator names a
++    member of a later alternative of an anonymous union in objects
++    initialized by generated code (C11 6.7.9p19 and p21).
 +
-+    Each function with an automatic object is called twice. It fills the
-+    object with a pattern before it returns, and the second call then
-+    finds the pattern in the bytes that the initialization does not write.
++    Each helper with an automatic object runs twice and fills the object
++    with a nonzero pattern before returning, so the second call catches
++    any byte that the initialization fails to write.
 + */
 +
 +#include <testfwk.h>
 +#include <string.h>
 +
-+/* lo and hi are in the bytes of raw */
++/* Both lo and hi lie within the bytes of raw. */
 +struct pair
 +{
 +  unsigned char p;
@@ -47,7 +86,7 @@ index 000000000..b335402ac
 +  unsigned char q;
 +};
 +
-+/* where int has 2 bytes, c is behind the last byte of i */
++/* On targets with a 2-byte int, a and b overlap i, while c lies past i. */
 +struct triple
 +{
 +  unsigned char p;
@@ -62,7 +101,7 @@ index 000000000..b335402ac
 +  unsigned char q;
 +};
 +
-+/* three alternatives */
++/* The anonymous union has three alternatives of 1, 2, and 3 bytes. */
 +struct three
 +{
 +  unsigned char n;
@@ -81,8 +120,8 @@ index 000000000..b335402ac
 +  unsigned char z;
 +};
 +
-+/* where int has 2 bytes, w of the second alternative is in the bytes of
-+   hi and m of the third, and x is behind them */
++/* On 8-bit targets with a 2-byte int, w in the second alternative
++   overlaps hi and m in the third, with x immediately following. */
 +struct wide
 +{
 +  unsigned char n;
@@ -103,7 +142,7 @@ index 000000000..b335402ac
 +  unsigned char z;
 +};
 +
-+/* a union whose first alternative has an anonymous union in it */
++/* The first union alternative contains a nested anonymous union. */
 +union outer
 +{
 +  struct
@@ -119,7 +158,7 @@ index 000000000..b335402ac
 +  unsigned char l[3];
 +};
 +
-+/* a union whose second alternative has an anonymous union in it */
++/* The second union alternative contains a nested anonymous union. */
 +union second
 +{
 +  unsigned char l[3];
@@ -135,7 +174,7 @@ index 000000000..b335402ac
 +  };
 +};
 +
-+/* a union whose first alternative ends with an anonymous union */
++/* The first union alternative ends with a nested anonymous union. */
 +union ends
 +{
 +  struct
@@ -153,7 +192,7 @@ index 000000000..b335402ac
 +  };
 +};
 +
-+/* The mcs51 small and medium models initialize this object by code. */
++/* Generated code initializes gouter in the mcs51 small and medium models. */
 +union outer gouter = {.y = 2, 3};
 +
 +static void

@@ -1,56 +1,79 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 23 Dec 2026 02:30:49 -0800
-Subject: [PATCH] [bugs #4382] Emit a string literal once for a pointer
- initialized with a cast or an element of it
+Subject: [PATCH] [bugs #4382] Emit string literals once for const pointer
+ initializers
 
-For an object that is initialized by data, emitStaticSeg() emits a
-string literal of the initializer when its name is in ccpStr, once for
-each symbol of that name in statsg. Three kinds of pointer initializers
-did not get the string once:
+In src/SDCCglue.c, emitStaticSeg() emits a string literal from a static
+initializer when the literal's name is in ccpStr, outputting one
+definition per matching symbol in statsg->syms. When printIvalPtr()
+handles a pointer initializer, it obtains the value from initPointer()
+(which calls initValPointer() for address expressions) and hands
+pointers to char, pointers to unsigned int, and (since the commit for
+local #0001) direct string literals to printIvalCharPtr(). For all
+other pointer initializers, printIvalPtr() prints the target address by
+name, which for a string literal is its label (__str_N). Three forms of
+const pointer initializers fail to emit their string literal exactly
+once:
 
-    static const test_t t3 = { .p = (void *) "test3" };
+    static const test_t t3 = { .p = (void *) "test3" }; /* p is const void * */
     const char * const c = (char *) "CD";
     const char * const e = &"LMN"[2];
+    const char * const a = (char *) &"WXY" + 1;
 
-For the first, printIvalPtr() printed the label of the string and did
-not enter the string in ccpStr, so the label was not defined and the
-linker reported an undefined global. This applied to pointers to types
-other than char and unsigned int, for a cast, an element, the address,
-or an offset of a string literal. For the second, initValPointer()
-returned a value with a copy of the string's symbol, printIvalCharPtr()
-added the copy to statsg, and the string was emitted twice with one
-label, which the assembler rejects. For the third, and for
-(char *) &"WXY" + 1, the value did not have the symbol of the string,
-so the label was not defined for a character pointer either. The faults
-occurred on mcs51, stm8, and z80. On mcs51 they occurred for const
-objects in every model.
+- A const pointer to a type other than char or unsigned int initialized
+  with a cast, an element, the address, or an offset of a string literal
+  (such as t3): printIvalPtr() prints the label without recording the
+  string in ccpStr, so the string is missing from the assembly and the
+  linker reports an undefined global.
+- A const character pointer initialized with a cast of a string literal
+  (such as c): in the array-type branch of initValPointer(), copyValue()
+  duplicates the literal's symbol. printIvalCharPtr() adds the duplicate
+  to statsg->syms, causing emitStaticSeg() to emit the string twice
+  under the same label and triggering a multiple-definitions error in
+  the assembler.
+- A const pointer initialized with an indexed element (such as e) or a
+  cast address with an offset (such as a): valForArray() and
+  valForCastAggr() omit the string literal's symbol from the returned
+  value, so even a character pointer fails to register the string in
+  ccpStr and leaves the label undefined.
 
-initValPointer() now returns a value with the string literal's own
-symbol for a string literal, for an element of one, and for a cast of
-its address plus an offset. printIvalPtr() enters the string in ccpStr
-and in statsg when it prints the address by name.
+These failures occur for const objects on mcs51 (in the small, medium,
+large, and huge memory models and with --stack-auto), stm8, and z80;
+non-const objects are unaffected.
+
+In initValPointer(), attach the string literal's original symbol to
+val->sym in the indexed-array branch, the cast-address offset branch,
+and the array-type branch after copyValue(). In printIvalPtr(), before
+printing an address by name, add a string literal's name to ccpStr and
+add val->sym to statsg->syms just as printIvalCharPtr() does. Keep the
+type check and emitted pointer data in printIvalPtr() unchanged, and
+leave pic14's pic14_printIvalPtr() untouched.
+
+Add support/regression/tests/bug-4382.c covering the three objects from
+the bug report, casts to several pointer types, indexed elements,
+address and offset expressions, a shared string literal, and non-const
+control objects.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCglue.c                      |  34 +++++++-
- support/regression/tests/bug-4382.c | 122 ++++++++++++++++++++++++++++
- 2 files changed, 154 insertions(+), 2 deletions(-)
+ src/SDCCglue.c                      |  32 +++++++-
+ support/regression/tests/bug-4382.c | 121 ++++++++++++++++++++++++++++
+ 2 files changed, 151 insertions(+), 2 deletions(-)
  create mode 100644 support/regression/tests/bug-4382.c
 
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index 8725a50ca..b5f0343a9 100644
+index d51bc5b6b..b09ac27be 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
-@@ -444,7 +444,14 @@ initValPointer (ast *expr)
+@@ -444,7 +444,13 @@ initValPointer (ast *expr)
  
        /* if address of indexed array */
        if (IS_ARRAY_OP (expr->left))
 -        return valForArray (expr->left);
 +        {
 +          val = valForArray (expr->left);
-+          /* the value of an address in a string literal gets the symbol of the
-+             literal, which has to be emitted too */
++          /* Attach the string literal symbol so callers emit the literal. */
 +          if (val && IS_AST_SYM_VALUE (expr->left->left) && AST_SYMBOL (expr->left->left)->isstrlit)
 +            val->sym = AST_SYMBOL (expr->left->left);
 +          return val;
@@ -58,36 +81,35 @@ index 8725a50ca..b5f0343a9 100644
  
        /* if address of structure element then
           case 1. a.b ; */
-@@ -472,7 +479,12 @@ initValPointer (ast *expr)
+@@ -472,7 +478,11 @@ initValPointer (ast *expr)
        (expr->opval.op == '+' || expr->opval.op == '-') &&
        IS_CAST_OP (expr->left) && IS_ADDRESS_OF_OP (expr->left->right) && IS_AST_LIT_VALUE (expr->right))
      {
 -      return valForCastAggr (expr->left->right->left, expr->left->left->opval.lnk, expr->right, expr->opval.op);
 +      val = valForCastAggr (expr->left->right->left, expr->left->left->opval.lnk, expr->right, expr->opval.op);
-+      /* the value of an address in a string literal gets the symbol of the
-+         literal, which has to be emitted too */
++      /* Attach the string literal symbol so callers emit the literal. */
 +      if (val && AST_SYMBOL (expr->left->right->left)->isstrlit)
 +        val->sym = AST_SYMBOL (expr->left->right->left);
 +      return val;
      }
  
    /* case 4. (array type) */
-@@ -482,6 +494,10 @@ initValPointer (ast *expr)
+@@ -482,6 +492,10 @@ initValPointer (ast *expr)
        memmap *oclass = SPEC_OCLS (expr->etype);
  
        val = copyValue (AST_VALUE (expr));
-+      /* the value of a string literal keeps the symbol of the literal. The
-+         string is emitted once for each symbol, and a copy has the same label */
++      /* Reuse the original string literal symbol; a symbol copy from
++         copyValue() would cause emitStaticSeg() to emit the label twice. */
 +      if (AST_SYMBOL (expr)->isstrlit)
 +        val->sym = AST_SYMBOL (expr);
        val->type = newLink (DECLARATOR);
        if (SPEC_SCLS (expr->etype) == S_CODE)
          {
-@@ -2106,6 +2122,20 @@ printIvalPtr (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oBuf)
+@@ -2107,6 +2121,20 @@ printIvalPtr (symbol *sym, sym_link *type, initList *ilist, struct dbuf_s *oBuf)
        return;
      }
  
-+  /* the string literal that the address is in has to be emitted, as in printIvalCharPtr() */
++  /* Register string literals for emission, matching printIvalCharPtr(). */
 +  if (val->sym && val->sym->isstrlit)
 +    {
 +      char *p;
@@ -106,15 +128,14 @@ index 8725a50ca..b5f0343a9 100644
    if (use_ret && size == 2)
 diff --git a/support/regression/tests/bug-4382.c b/support/regression/tests/bug-4382.c
 new file mode 100644
-index 000000000..64f7a86f3
+index 000000000..fc1142da8
 --- /dev/null
 +++ b/support/regression/tests/bug-4382.c
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,121 @@
 +/* bug-4382.c
-+   A const pointer that was initialized with a cast, an element, or the
-+   address of a string literal got the label of a string that was not
-+   emitted. A const character pointer that was initialized with a cast of
-+   a string literal got a string that was emitted twice with one label.
++   Check that const pointers initialized with a cast, an element, the
++   address, or an offset of a string literal reference a string literal
++   emitted exactly once.
 + */
 +
 +#include <testfwk.h>
@@ -124,7 +145,7 @@ index 000000000..64f7a86f3
 +  const void *p;
 +} test_t;
 +
-+/* the objects of the bug report */
++/* Struct objects from the bug report. */
 +static const test_t t1 = { .p = "test1" };
 +static test_t t2 = { .p = "test2" };
 +static const test_t t3 = { .p = (void *) "test3" };
@@ -141,13 +162,13 @@ index 000000000..64f7a86f3
 +const void * const aggrVoid = (char *) &"TUV" + 2;
 +const char * const aggrChar = (char *) &"WXY" + 1;
 +
-+/* one literal for several pointers */
++/* Several pointers share the same string literal. */
 +const char * const same1 = "same";
 +const char * const same2 = (char *) "same";
 +const void * const same3 = (void *) "same";
 +const test_t same4[2] = { { (void *) "same" }, { &"same"[1] } };
 +
-+/* objects that are not const */
++/* Non-const pointers serve as controls. */
 +void *varVoid = (void *) "ab";
 +char *varChar = (char *) "cd";
 +

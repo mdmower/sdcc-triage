@@ -1,63 +1,76 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 25 Nov 2026 13:59:16 -0800
-Subject: [PATCH] [local #0031] Compute a bitwise operator of two char
- constants in int
+Subject: [PATCH] [local #0031] Promote char results to signed int in
+ valBitwise()
 
-cheapestVal() gives the type signed char to a constant from -128 to -1
-that an operator computes, and the type unsigned char to one from 2 to
-255. A cast to an 8-bit type also gives a constant of that type.
-valBitwise() computed '&', '|', and '^' of two such constants in a char
-type. The type was unsigned char for two unsigned char operands and for
-an unsigned char and a bool operand, and signed char for the other
-pairs. A signed char cannot hold a result from 128 to 255, and an
-unsigned char cannot hold a negative result, so
+In SDCC's front end, cheapestVal() narrows computed constants to
+signed char for -128 to -1, unsigned char for 2 to 255, and bool for 0
+and 1; casts to 8-bit types also yield char-typed constants. When
+valBitwise() folds '&', '|', or '^' on two constants of char size or
+smaller, computeType() with RESULT_TYPE_CHAR returns unsigned char for
+two unsigned char operands and signed char for the remaining pairs,
+with a special case from the commit for bug #3986 forcing unsigned char
+for an unsigned char and a bool. Under C's integer promotions, both
+operands promote to int, and an 8-bit type cannot represent every
+promoted result: signed char cannot hold values above 127 or below
+-128, and unsigned char cannot hold negative values.
+
+For example, in
 
     int a = -1 & (30 * 8);
     int b = -1 ^ (30 * 8);
     int c = (signed char) 5 | (unsigned char) 240;
 
-set a to -16, b to 15, and c to -11. The correct values are 240, -241,
-and 245. Enumeration constants, array sizes, case labels, and operands
-of other operators got the same wrong values.
+the unary minus produces a signed char constant (-1) and the
+multiplication produces an unsigned char constant (240). Because
+valBitwise() evaluates these expressions as signed char, SDCC assigns
+-16, 15, and -11 instead of 240, -241, and 245. The low byte is still
+right, so the wrong value shows up whenever the result is used as an
+int or wider type, including file-scope initializers, enumeration
+constants, array sizes, case labels, and operands of further operators.
+Written literals like 240 keep type int, so expressions such as
+"-1 & 240" are unaffected.
 
-valBitwise() now computes the result as a signed int when both operands
-are of char size or smaller, as valUnaryPM() and valComplement() do.
-The statement that made the result of an unsigned char and a bool
-operand an unsigned char is removed, because the promotion covers that
-pair. cheapestVal() then chooses the type from the value, so a result
-of 0 or 1 is a bool constant, and a result from 2 to 127 of two signed
-char operands is an unsigned char constant. Where the type is not
-reduced, as in the operand of sizeof, the result is an int, and it was
-a char.
+When computeType() returns a char type in valBitwise(), promote the
+result to signed int before evaluating the operator (as valUnaryPM()
+and valComplement() do for char types), and remove the unsigned char
+override from the commit for bug #3986 because the promotion handles
+bool and unsigned char operands as well. When reduceType is true,
+cheapestVal() still chooses the final type from the computed value: 0
+or 1 gets type bool, and a result from 2 to 127 from two signed char
+operands gets type unsigned char instead of signed char. When
+reduceType is false, as in the operand of sizeof, the result keeps type
+int instead of a char type.
 
-Adds regression test bitwise-promotion.c.
+Add regression test support/regression/tests/bitwise-promotion.c
+covering '&', '|', and '^' on char-sized constants across contexts,
+including sizeof.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCval.c                                |  16 ++-
- support/regression/tests/bitwise-promotion.c | 141 +++++++++++++++++++
- 2 files changed, 150 insertions(+), 7 deletions(-)
+ src/SDCCval.c                                |  15 +-
+ support/regression/tests/bitwise-promotion.c | 139 +++++++++++++++++++
+ 2 files changed, 148 insertions(+), 6 deletions(-)
  create mode 100644 support/regression/tests/bitwise-promotion.c
 
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index 8bd86b565..d80a451d6 100644
+index 4ba676d5f..c86d101c6 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
-@@ -3549,13 +3549,15 @@ valBitwise (value * lval, value * rval, int op, bool reduceType)
+@@ -3550,12 +3550,15 @@ valBitwise (value * lval, value * rval, int op, bool reduceType)
    val->type = computeType (lval->etype, rval->etype, RESULT_TYPE_CHAR, op);
    val->etype = getSpec (val->type);
    SPEC_SCLS (val->etype) = S_LITERAL;
--  /* cheapestVal() gives 0 and 1 the type bool, which does not have the
--     unsigned flag, and computeType() makes the result of an unsigned
--     char and such a bool a signed char. The result is an unsigned char
--     here, so that a value above 127 stays positive. */
+-  /* Because bool literals lack SPEC_USIGN, computeType() returns signed
+-     char when combining a bool with an unsigned char. Force the result
+-     unsigned so values above 127 do not become negative. */
 -  if (IS_CHAR (val->etype) &&
 -      (IS_BOOLEAN (lval->etype) && SPEC_USIGN (rval->etype) || IS_BOOLEAN (rval->etype) && SPEC_USIGN (lval->etype)))
 -    SPEC_USIGN (val->etype) = 1;
-+  /* Both operands are of char size or smaller, and the integer promotions
-+     apply. A char type cannot hold each result of a signed and an unsigned
-+     operand, such as 240 for -1 & 240 and -241 for -1 ^ 240. */
++  /* C integer promotions widen char-sized operands to int. A char result
++     type cannot hold values outside its range, such as 240 or -241 from
++     combining a signed char and an unsigned char. */
 +  if (IS_CHAR (val->etype))
 +    {
 +      /* promote to 'signed int', cheapestVal() might reduce it again */
@@ -69,15 +82,13 @@ index 8bd86b565..d80a451d6 100644
      {
 diff --git a/support/regression/tests/bitwise-promotion.c b/support/regression/tests/bitwise-promotion.c
 new file mode 100644
-index 000000000..14319f5f6
+index 000000000..8a5f8bfa8
 --- /dev/null
 +++ b/support/regression/tests/bitwise-promotion.c
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,139 @@
 +/* bitwise-promotion.c
-+   The integer promotions of the operands of the bitwise operators &, |,
-+   and ^. SDCC gives the type signed char or unsigned char to a constant
-+   from -128 to 255 that an operator or a cast computes. The bitwise
-+   operators compute the result of two such constants in int.
++   Test integer promotions for &, |, and ^ when folding two constants of
++   char size or smaller produced by operators or casts.
 + */
 +
 +#include <testfwk.h>
@@ -102,7 +113,7 @@ index 000000000..14319f5f6
 +{
 +  int i;
 +
-+  /* a negative constant and a constant from 128 to 255 */
++  /* Mask a negative char-sized constant with one from 128 to 255. */
 +  i = -1 & (30 * 8);
 +  ASSERT (i == 240);
 +  i = (30 * 8) & -1;
@@ -116,12 +127,12 @@ index 000000000..14319f5f6
 +  ASSERT (((signed char)-1 & (unsigned char)240) == 240);
 +  ASSERT (((signed char)-1 & (unsigned char)(30 * 8)) == 240);
 +
-+  /* the result is not negative */
++  /* Verify that the folded result stays positive in further operations. */
 +  ASSERT ((-1 & (30 * 8)) > 0);
 +  ASSERT (((-1 & (30 * 8)) >> 4) == 15);
 +  ASSERT (((-1 & (30 * 8)) + 1000) == 1240);
 +
-+  /* constants that have the type int */
++  /* Check cases where one operand already has type int. */
 +  ASSERT ((-1 & 240) == 240);
 +  ASSERT ((-129 & (30 * 8)) == 112);
 +  ASSERT ((-1 & (30 * 9)) == 270);
@@ -138,7 +149,7 @@ index 000000000..14319f5f6
 +  ASSERT (((1 - 2) ^ (100 + 100)) == -201);
 +  ASSERT (((30 * 8) ^ -1) < 0);
 +
-+  /* a signed char constant that is not negative */
++  /* Combine a non-negative signed char with an unsigned char above 127. */
 +  ASSERT (((signed char)5 ^ (unsigned char)240) == 245);
 +  ASSERT (((signed char)127 ^ (unsigned char)200) == 183);
 +  ASSERT (((unsigned char)240 ^ (signed char)5) > -1);
@@ -161,7 +172,7 @@ index 000000000..14319f5f6
 +  ASSERT (((unsigned char)240 | (signed char)5) > -1);
 +  ASSERT (((signed char)5 | (unsigned char)240) > -1);
 +
-+  /* 0 and 1 from an operator */
++  /* Combine an unsigned char constant with a folded bool constant. */
 +  ASSERT (((unsigned char)0x80 | (2 - 1)) == 129);
 +  ASSERT (((2 - 1) | (100 + 100)) == 201);
 +  ASSERT (((2 - 1) | (100 + 100)) > -1);
@@ -178,7 +189,7 @@ index 000000000..14319f5f6
 +  int i;
 +  long l;
 +
-+  /* initializers of objects at file scope */
++  /* Check file-scope initializers. */
 +  ASSERT (gAnd == 240);
 +  ASSERT (gXor == -241);
 +  ASSERT (gLong == 240);
@@ -203,13 +214,13 @@ index 000000000..14319f5f6
 +    }
 +  ASSERT (i == 1);
 +
-+  /* two constants with an object as the third operand */
++  /* Combine two char-sized constants with an int variable. */
 +  ASSERT ((vm1 & (-1 & (30 * 8))) == 240);
 +  ASSERT ((vm1 & -1 & (30 * 8)) == 240);
 +  ASSERT ((v240 ^ -1 ^ (30 * 8)) == -1);
 +  ASSERT ((v240 ^ (-1 & (30 * 8))) == 0);
 +
-+  /* the type is int without a constant of char size in the result */
++  /* Check that sizeof sees the promoted int type without type reduction. */
 +  ASSERT (sizeof ((signed char)-1 & (unsigned char)240) == sizeof (int));
 +  ASSERT (sizeof ((unsigned char)1 | (unsigned char)2) == sizeof (int));
 +  ASSERT (sizeof ((signed char)1 ^ (signed char)2) == sizeof (int));

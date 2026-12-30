@@ -1,31 +1,46 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 22 Dec 2026 23:16:17 -0800
-Subject: [PATCH] [bugs #4369] Give a char or _Bool operand and a narrower
- _BitInt operand the common type int
+Subject: [PATCH] [bugs #4369] Use int as common type for char or _Bool and
+ narrower _BitInt
 
-For a char operand and a _BitInt operand that does not have more bits
-than a char, computeType() selected a result of char size, unless both
-had 8 bits and the _BitInt was the right operand. For |, ^, and the
-conditional operator the assertion in computeTypeOr() then failed with
-internal error 9, as for n | u and c ? n : u with
+In src/SDCCsymt.c, computeType() selects the common type of two integer
+operands by bit width and falls back to the right operand when widths
+match. When a char operand is paired with a _BitInt no wider than char
+(other than an 8-bit _BitInt on the right), computeType() picks a char
+result. For '|', '^', and the conditional operator, a char result
+dispatches to computeTypeOr(), whose wassert requires both operands to
+be char or boolean types; a _BitInt operand trips that assertion and
+aborts sdcc with internal error 9. With
 
     volatile unsigned _BitInt(4) n;
     volatile unsigned char c, u;
 
-n & u got a char type, and n | b with a _Bool b got the type of n.
+expressions such as "n | u", "u | n", "n ^ u", "c ? n : u", and "c ? u :
+n" hit internal error 9, while "n & u" compiles with a char type instead
+of int. With a _Bool operand b, "n | b" and "c ? n : b" likewise receive
+the type unsigned _BitInt(4) instead of int.
 
-In C the char or _Bool operand is promoted to int, and int represents
-each value of a _BitInt type that is narrower than int, so the common
-type is int. The new function computeMixedBitIntType() returns int for
-these operands, and computeType() calls it after its rules for shifts
-and pointers.
+Under C23 (6.3.1.1 and 6.3.1.8), char and _Bool promote to int whereas
+_BitInt does not, and int both outranks and represents every value of
+any narrower _BitInt type. Add computeMixedBitIntType() in
+src/SDCCsymt.c to return int for a char or _Bool paired with a _BitInt
+narrower than int, and NULL for all other cases. Call
+computeMixedBitIntType() from computeType() after the shift and pointer
+rules, returning its result when non-NULL so that shifts continue to
+preserve the left operand's type. As in the ticket's patch,
+computeMixedBitIntType() handles only _BitInt types narrower than int
+and leaves a _BitInt of int width paired with char or _Bool unchanged.
 
-The source change and tests/bug-4369.c are from the patch
-sdcc-4369-after-4337-v12.patch that Christopher Bazley attached to the
-ticket. The function is in front of computeType() here, because the
-functions of the patch for bug #4337 that precede it in the patch are
-not in this tree.
+Take the code change from sdcc-4369-after-4337-v12.patch in comment 1 of
+bug #4369. Because this tree does not include the patch from comment 11
+of bug #4337, place computeMixedBitIntType() directly before
+computeType() instead of after the function added by that patch.
+
+Add support/regression/tests/bug-4369.c unchanged from
+sdcc-4369-after-4337-v12.patch, checking result types with _Generic and
+runtime values for '?:', '|', '+', and left shift with _BitInt(4) or
+unsigned _BitInt(4) and unsigned char or _Bool operands.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
@@ -35,10 +50,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bug-4369.c
 
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index b8a63d9e4..216ea4c89 100644
+index 3538a10fa..17e015781 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -3030,6 +3030,27 @@ gatherPtrTypeQual (sym_link *to, sym_link *from)
+@@ -3026,6 +3026,27 @@ gatherPtrTypeQual (sym_link *to, sym_link *from)
    return to;
  }
  
@@ -66,7 +81,7 @@ index b8a63d9e4..216ea4c89 100644
  /*------------------------------------------------------------------*/
  /* computeType - computes the resultant type from two types         */
  /*------------------------------------------------------------------*/
-@@ -3122,6 +3143,11 @@ computeType (sym_link * type1, sym_link * type2, RESULT_TYPE resultType, int op)
+@@ -3118,6 +3139,11 @@ computeType (sym_link * type1, sym_link * type2, RESULT_TYPE resultType, int op)
    else if (IS_PTR (type2) || IS_ARRAY (type2))
      rType = copyLinkChain (type2);
  

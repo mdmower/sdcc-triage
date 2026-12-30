@@ -1,23 +1,27 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 11 Nov 2026 15:14:41 -0800
-Subject: [PATCH] [bugs #2672] mcs51 peephole: keep the last entries of a jump
- table
+Subject: [PATCH] [bugs #2672] mcs51 peephole: do not remove jump-table entries
 
-For switches with up to 7 case values, or up to 16 with
---opt-code-speed, genJumpTab emits a table with one ljmp per value, and
-the code before the table multiplies the value by the size of an entry.
-Rule 107 removes ljmp instructions that jump to the label after them.
-Rules 200.a and 200.b remove sjmp instructions of that kind, and the
-entries of a table are sjmp instructions after rule 260.x has been
-applied. The three rules were also applied inside a jump table.
+In src/mcs51/gen.c, genJumpTab() emits a jump table for switches with up
+to 7 table entries, or up to 16 with --opt-code-speed: a range check,
+code that multiplies the switch value by the entry size and jumps into
+the table, and one ljmp per table entry. When the highest case values
+belong to the first block of the switch body, the trailing entries of
+the table jump to the label right after the table. In
+src/mcs51/peeph.def, rule 107 removes an ljmp to the immediately
+following label, and rules 200.a and 200.b do the same for sjmp (which
+replaces ljmp in tables converted by rules 260.a through 260.i). Because
+these three rules only check labelRefCountChange(), they also match
+inside jump tables.
 
-When the last entry jumped to the block that follows the table, the
-optimizer removed the entry. That alone is harmless, because the
-highest value then jumps to the address at which the entry was. The
-optimizer goes through the rules again after it has applied a rule
-marked restart, and in each further pass it removed one more entry that
-jumped to the same block. In
+Removing only the final entry is harmless, because the highest index
+lands where that entry stood, at the start of the target block. Whenever
+a rule marked restart fires, however, the peephole optimizer scans the
+rules again from the start and deletes one more trailing entry with the
+same target on each pass. Once two entries are gone, the highest case
+value jumps one entry size (3 bytes for ljmp, 2 bytes for sjmp) past the
+start of the block, into the middle of its code. For example, in
 
     switch (s)
       {
@@ -29,27 +33,38 @@ jumped to the same block. In
         return 0xa0;
       ...
 
-the entries for 3 and 4 were both removed, and for s == 4 the program
-jumped to an address 3 bytes after the start of the block of case 3.
-This happened in every memory model.
+both the case 3 and case 4 entries are removed, so for "s == 4"
+execution jumps 3 bytes past the start of the case 3 block. This occurs
+in the small, medium, large, and huge memory models and with
+--stack-auto, without requiring --opt-code-speed.
 
-Add notInJumpTable() to rules 107, 200.a, and 200.b. Tables whose last
-entry jumps to the label after the table keep that entry now. Rule
-260.x does not match tables that have lost an entry, so these tables
-stayed ljmp tables. They can now become sjmp tables.
+Add notInJumpTable() to rules 107, 200.a, and 200.b in
+src/mcs51/peeph.def, as r16836 did for rule 257.c in bug #4066.
+notInJumpTable() is false for lines belonging to a JUMPTABLE iCode,
+keeping trailing jump-table entries intact. Guard rule 200.b alongside
+200.a because rule 200.b matches the same sjmp pattern with an extra
+label.
 
-notInJumpTable() is also false for lines that have no iCode, which are
-lines that a replacement produced from lines of several iCodes. The
-three rules are not applied to these lines either, so a redundant jump
-in such a line stays, also outside of a jump table.
+This change has two trade-offs. First, a jump table whose final entry
+targets the immediately following label keeps that entry; on the other
+hand, keeping the table complete lets rules 260.a through 260.i convert
+the table from ljmp to sjmp entries (a table missing an entry does not
+match those rules and stays an ljmp table). Second, because
+notInJumpTable() checks for a non-null iCode, the condition is also
+false on lines with no iCode (created when a peephole replacement merges
+lines from multiple iCodes), leaving redundant jumps in those lines
+outside jump tables as well.
 
-Adds tests/bug-2672.c.
+Add support/regression/tests/bug-2672.c with cases where the highest
+one, two, or three case values target the first block of the switch
+body, including a padded switch that triggers a third peephole pass to
+exercise rule 200.a after sjmp table conversion.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/mcs51/peeph.def                 |   6 +-
- support/regression/tests/bug-2672.c | 151 ++++++++++++++++++++++++++++
- 2 files changed, 154 insertions(+), 3 deletions(-)
+ support/regression/tests/bug-2672.c | 148 ++++++++++++++++++++++++++++
+ 2 files changed, 151 insertions(+), 3 deletions(-)
  create mode 100644 support/regression/tests/bug-2672.c
 
 diff --git a/src/mcs51/peeph.def b/src/mcs51/peeph.def
@@ -85,17 +100,15 @@ index 26bb3ea5d..0d1231f4e 100644
  	push	acc
 diff --git a/support/regression/tests/bug-2672.c b/support/regression/tests/bug-2672.c
 new file mode 100644
-index 000000000..ac824582f
+index 000000000..d89089085
 --- /dev/null
 +++ b/support/regression/tests/bug-2672.c
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,148 @@
 +/* bug-2672.c
-+   The mcs51 peephole optimizer applied rules 107 and 200.a, which remove a
-+   jump to the label that follows it, also inside a jump table, and removed
-+   one more entry from the end of the table in each pass over the rules.
-+   When the two highest case values of a switch shared the first block of
-+   the switch body, the program jumped into the middle of the first
-+   instruction of that block for the highest value.
++   Switch jump tables whose highest case values target the first block
++   of the switch body, immediately after the table. On mcs51, peephole
++   rules that remove redundant jumps to the next label must not strip
++   trailing entries from these tables, either as ljmp or sjmp entries.
 + */
 +
 +#include <testfwk.h>
@@ -109,7 +122,7 @@ index 000000000..ac824582f
 +static DATA unsigned char g;
 +static volatile DATA unsigned char v;
 +
-+/* The two highest values share the first block. */
++/* Highest two cases target the first block of the switch body. */
 +static unsigned char
 +twoLast (unsigned char s)
 +{
@@ -129,7 +142,7 @@ index 000000000..ac824582f
 +  return 0xff;
 +}
 +
-+/* The three highest values share the first block. */
++/* Highest three cases target the first block of the switch body. */
 +static unsigned char
 +threeLast (unsigned char s)
 +{
@@ -150,7 +163,7 @@ index 000000000..ac824582f
 +  return 0xff;
 +}
 +
-+/* Only the highest value belongs to the first block. */
++/* Only the highest case targets the first block of the switch body. */
 +static unsigned char
 +oneLast (unsigned char s)
 +{
@@ -169,11 +182,10 @@ index 000000000..ac824582f
 +  return 0xff;
 +}
 +
-+/* The optimizer goes through the rules again after it has applied a rule
-+   marked restart. The number of assignments to v is such that the jump of
-+   the range check is in the range of sjmp only after the table has become
-+   shorter. The optimizer then applies rule 112.b to that jump in the second
-+   pass and examines the table a third time. */
++/* Exercise sjmp jump tables (peephole rule 200.a). The 29 writes to v
++   keep the range-check jump out of sjmp range until the table shrinks.
++   Rule 112.b (marked restart) then converts that jump to an sjmp on the
++   second pass, forcing a third pass over the table. */
 +#define V4 v = 1; v = 2; v = 3; v = 4;
 +
 +static unsigned char

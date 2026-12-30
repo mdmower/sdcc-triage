@@ -1,18 +1,39 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 10 Nov 2026 11:55:55 -0800
-Subject: [PATCH] [bugs #3715] sdcpp: answer __has_builtin without the
- compiler's symbol table
+Subject: [PATCH] [bugs #3715] sdcpp: evaluate __has_builtin for
+ port-independent built-ins
 
-__has_builtin stopped the preprocessor with the same kind of internal
-compiler error as __has_attribute ("unreachable dummy in
-cc1names_builtin_p"). c_common_has_builtin() called names_builtin_p(), a
-dummy in sdcpp. The symbol table is in sdcc and the preprocessor has no
-information about the port, so the answer is now 1 for the two names
-that sdcc has built in for every port, __builtin_offsetof and
-__builtin_unreachable, and 0 otherwise. Built-in functions of single
-ports (__builtin_memcpy and others on the z80 family and ds390) are
-therefore reported as missing.
+Evaluating __has_builtin in an #if directive causes sdcpp to fail with
+an internal compiler error ("unreachable dummy in cc1names_builtin_p")
+for any name. In support/cpp/gcc/c-family/c-lex.cc,
+c_common_has_builtin() validates the argument syntax and then calls
+names_builtin_p(). Because sdcpp is built from GCC 13's preprocessor
+without the compiler proper, names_builtin_p() resolves to a stub in
+support/cpp/gcc/cc1_dummies.cc that triggers an internal compiler
+error. Bug #4346 reports this failure for
+"__has_builtin(__builtin_expect)".
+
+In c_common_has_builtin(), compile out the names_builtin_p() call with
+#if 0 // sdcpp and compare the argument name against __builtin_offsetof
+and __builtin_unreachable instead, returning 1 for those two names and
+0 for all other names. Both are available on every port in SDCC:
+__builtin_offsetof is a keyword in src/SDCC.lex, and initBuiltIns() in
+src/SDCCsymt.c creates __builtin_unreachable. Other built-in functions
+depend on the target port and live in sdcc's symbol table; sdcpp has
+neither the symbol table nor the target port. Port-specific built-in
+functions such as __builtin_memcpy on the z80 family and
+__builtin_memset on ds390 therefore evaluate to 0, so code guarded by
+__has_builtin takes the fallback path on those ports. mcs51 has no
+port-specific built-in functions, and no port provides
+__builtin_expect.
+
+Extend support/regression/tests/bug-3715.c with testBuiltin() to check
+__has_builtin in #if directives for __builtin_offsetof,
+__builtin_unreachable, and unknown names. Exercise the selected
+built-in or fallback definitions for __builtin_offsetof and
+__builtin_unreachable, verify that unknown names evaluate to 0, and
+assert under __SDCC that both port-independent built-ins evaluate to 1.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
@@ -21,7 +42,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  2 files changed, 67 insertions(+)
 
 diff --git a/support/cpp/gcc/c-family/c-lex.cc b/support/cpp/gcc/c-family/c-lex.cc
-index fbd559ef7..59ae4cc1a 100644
+index c1117209f..052e25dc1 100644
 --- a/support/cpp/gcc/c-family/c-lex.cc
 +++ b/support/cpp/gcc/c-family/c-lex.cc
 @@ -487,7 +487,15 @@ c_common_has_builtin (cpp_reader *pfile)
@@ -31,9 +52,9 @@ index fbd559ef7..59ae4cc1a 100644
 +#if 0 // sdcpp
    return names_builtin_p (name);
 +#else // sdcpp
-+  /* sdcpp: the symbol table is in sdcc, and what is built in there depends
-+     on the port, which is not known here.  Only these two are built in for
-+     every port.  */
++  /* sdcpp: The target port and sdcc's symbol table are not available
++     here, so port-specific built-ins cannot be queried.  Match only the
++     two built-ins present on every port.  */
 +  return (!strcmp (name, "__builtin_offsetof")
 +	  || !strcmp (name, "__builtin_unreachable"));
 +#endif // sdcpp
@@ -41,16 +62,16 @@ index fbd559ef7..59ae4cc1a 100644
  
  
 diff --git a/support/regression/tests/bug-3715.c b/support/regression/tests/bug-3715.c
-index fafde374f..6c22bcceb 100644
+index 44b817e17..0f84af101 100644
 --- a/support/regression/tests/bug-3715.c
 +++ b/support/regression/tests/bug-3715.c
-@@ -101,3 +101,62 @@ testBug (void)
+@@ -99,3 +99,62 @@ testBug (void)
    ASSERT (!UNKNOWN_CPP);
    ASSERT (!UNKNOWN_STD);
  }
 +
-+/* __has_builtin failed the same way. It asked the compiler proper for its
-+   built-in functions. */
++/* Test __has_builtin with port-independent built-ins and unknown
++   names, falling back when a built-in is not reported. */
 +#ifdef __has_builtin
 +#  if __has_builtin(__builtin_offsetof)
 +#    define OFFSETOF(s, m) __builtin_offsetof (s, m)
@@ -102,7 +123,7 @@ index fafde374f..6c22bcceb 100644
 +
 +  ASSERT (!UNKNOWN_BUILTIN);
 +#ifdef __SDCC
-+  /* Built in for every port. */
++  /* SDCC provides both built-ins on every port. */
 +  ASSERT (HAS_OFFSETOF);
 +  ASSERT (HAS_UNREACHABLE);
 +#endif

@@ -1,61 +1,81 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 11 Nov 2026 17:06:50 -0800
-Subject: [PATCH] [local #0007] ptrPseudoSymConvert: clear isaddr on the result
- of the assignment
+Subject: [PATCH] [local #0007] Clear isaddr when ptrPseudoSymConvert()
+ rewrites a read
 
-In '*a[1][1]' and '*st.names[1]' the pointer is an element of an array
-that is itself an array element or a structure member. For these,
-geniCodeRValue returns the result operand of the GET_VALUE_AT_ADDRESS
-iCode that reads the pointer, and geniCodeDerefPtr sets isaddr on that
-operand.
+On mcs51, reading through a pointer stored in a nested array or a
+struct-member array in data memory with constant indices emits a
+spurious store ahead of the read. The store writes the pointer's own
+bytes into the object that the pointer points to. For example, with
+"long *a[2][2]" in data memory and "a[1][1] = &v", the code generated
+for "return *a[1][1]" overwrites the first three bytes of v with the
+three-byte generic pointer before reading v. The same fault affects
+struct-member arrays such as "*st.names[1]" with a "char *names[2]"
+member, and overwrites one byte instead of three when the array elements
+are one-byte pointers into data memory. Because the element's address
+must be a rematerializable near pointer, the fault occurs by default
+under the small memory model and with --stack-auto, and under
+--model-medium or --model-large when the array or struct is declared
+__data.
 
-When the result of such an iCode becomes a pseudo symbol,
-ptrPseudoSymConvert changes the iCode into an assignment of the result
-to itself. It kept isaddr on the result, and an assignment whose result
-has isaddr set is a pointer set. The mcs51 code generator then generated
-a store of the pointer's bytes to the object that the pointer points to,
-ahead of the read. With 'long *a[2][2]' in data memory and
-'a[1][1] = &v', the code for 'return *a[1][1]' replaced three bytes of
-'v' with the pointer.
+When lowering unary '*', ast2iCode() in src/SDCCicode.c calls
+geniCodeDerefPtr() on the operand returned by geniCodeRValue(). When the
+pointer comes from an array nested inside another array or a struct,
+geniCodeRValue() emits a GET_VALUE_AT_ADDRESS iCode to load the pointer
+and returns that iCode's result operand directly rather than a copy.
+geniCodeDerefPtr() then sets isaddr on the returned operand, leaving
+isaddr set inside the GET_VALUE_AT_ADDRESS iCode. Later, when an iTemp's
+only definition is a read through a rematerializable near pointer, the
+mcs51 register allocator in src/mcs51/ralloc.c turns the iTemp into a
+pseudo symbol via ptrPseudoSymConvert() in src/SDCCptropt.c.
+ptrPseudoSymConvert() rewrites the GET_VALUE_AT_ADDRESS iCode into an
+'=' self-assignment for later removal, but leaves isaddr set on the
+result operand. Because POINTER_SET matches any '=' iCode with isaddr
+set on its result, the code generator emits a store through the pointer
+before the read.
 
-ptrPseudoSymConvert now clears isaddr on a copy of the result operand,
-as cseBBlock does where it changes a pointer read into an assignment.
+Clear isaddr on the result operand in ptrPseudoSymConvert() with
+SET_ISADDR, matching how cseBBlock() in src/SDCCcse.c clears the flag
+when turning a pointer read into an assignment. Because SET_ISADDR
+replaces the operand with a copy before setting the flag to zero, the
+pointer operand of the subsequent dereference iCode keeps its isaddr
+flag.
 
-Adds tests/deref-ptr-array-elem.c.
+Add support/regression/tests/deref-ptr-array-elem.c covering reads
+through generic and __data pointer elements of __data nested arrays and
+a __data struct-member array, verifying the returned value, the
+pointed-to object, and the pointer element after each read.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCptropt.c                              |  2 +
- .../regression/tests/deref-ptr-array-elem.c   | 90 +++++++++++++++++++
- 2 files changed, 92 insertions(+)
+ .../regression/tests/deref-ptr-array-elem.c   | 87 +++++++++++++++++++
+ 2 files changed, 89 insertions(+)
  create mode 100644 support/regression/tests/deref-ptr-array-elem.c
 
 diff --git a/src/SDCCptropt.c b/src/SDCCptropt.c
-index 7ddaa48c7..df4efc0ef 100644
+index 7ddaa48c7..d9658d7f9 100644
 --- a/src/SDCCptropt.c
 +++ b/src/SDCCptropt.c
 @@ -414,6 +414,8 @@ ptrPseudoSymConvert (symbol * sym, iCode * dic, const char *name)
    /* now this really is an assignment to itself, make it so;
       it will be optimized out later */
    dic->op = '=';
-+  /* an assignment whose result is marked as an address is a pointer set */
++  /* With isaddr set on the result, '=' becomes a POINTER_SET store. */
 +  SET_ISADDR (IC_RESULT (dic), 0);
    ReplaceOpWithCheaperOp (&IC_RIGHT (dic), IC_RESULT (dic));
    IC_LEFT (dic) = NULL;
  #endif
 diff --git a/support/regression/tests/deref-ptr-array-elem.c b/support/regression/tests/deref-ptr-array-elem.c
 new file mode 100644
-index 000000000..c7e7e05a3
+index 000000000..a014b4de7
 --- /dev/null
 +++ b/support/regression/tests/deref-ptr-array-elem.c
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,87 @@
 +/* deref-ptr-array-elem.c
-+   For a read through a pointer that is an element of an array of pointers,
-+   SDCC generated mcs51 code that first stored the bytes of the pointer in
-+   the object that the pointer points to. It did so for arrays in data
-+   memory that are themselves an element of an array or a member of a
-+   struct.
++   Test reading through pointers stored in __data nested arrays and a
++   __data struct-member array without overwriting the pointed-to object.
 + */
 +
 +#include <testfwk.h>
@@ -72,7 +92,7 @@ index 000000000..c7e7e05a3
 +
 +long * __data a[2][2];
 +__data struct s st;
-+int __data * __data np[2][2]; /* one-byte pointers on mcs51 */
++int __data * __data np[2][2]; /* 1-byte near pointers on mcs51 */
 +
 +long
 +readNested (void)

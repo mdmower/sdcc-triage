@@ -1,25 +1,67 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 23 Dec 2026 03:55:42 -0800
-Subject: [PATCH] [local #0094] Compare the condition with the first value of a
- case range after an unsigned case value
+Subject: [PATCH] [local #0094] Keep case-range lower-bound check after
+ unsigned cases
 
-geniCodeSwitch() omits the comparison of the condition with the first value of a case range when the condition cannot be below that value there. It decided that from the type of each case value as written. For case 0u on an int, the comparison of the condition with the case value is unsigned, so no value of the condition is below it. A case range from 1 to 5 after that case got no comparison with 1, and its statements were executed for each value of the condition below 0.
+In src/SDCCicode.c, geniCodeSwitch() tracks a noneBelow flag (added by
+the commit for feature request #1038) so geniCodeCaseRange() can omit a
+case range's lower-bound comparison when a case reaches the condition
+type's minimum and subsequent cases continue without a gap. To decide
+whether to set noneBelow, geniCodeSwitch() passes caseVals->etype (the
+case constant's type as written) to checkConstantRange() for a '<'
+comparison against the switch condition. When the condition is signed
+and a case has an unsigned constant such as "case 0u:", that comparison
+is unsigned and never true, so checkConstantRange() returns
+CCR_ALWAYS_FALSE and geniCodeSwitch() sets noneBelow. A consecutive case
+range that follows then skips its lower-bound check, causing negative
+condition values to match the range.
 
-geniCodeSwitch() now makes the test with a constant that has a signed type for a value that long has. That is the type that the first value of a case range has.
+For example, in
+
+    unsigned char k1 (int x)
+    {
+      switch (x)
+        {
+        case 0u:
+          return 1;
+        case 1 ... 5:
+          return 2;
+        default:
+          return 0;
+        }
+    }
+
+both k1 (-7) and k1 (-1) return 2 instead of 0, without any diagnostic.
+The same fault occurs on a signed char condition and when consecutive
+single-value cases sit between the unsigned case and the range (such as
+"case 0ul:", "case 1:", and "case 2 ... 100:" on a long).
+
+In geniCodeSwitch(), when a case value fits in a target long, build a
+constant with valueFromLit() and pass its type to checkConstantRange()
+rather than caseVals->etype. That constant has a signed type matching
+the lower bound that caseRangeVal() (from the first commit for bug
+#4383) creates for a case range, so the noneBelow test and the range
+comparison agree. Leave caseVals->etype unchanged for case values
+outside the range of a target long.
+
+Add support/regression/tests/case-range-after-unsigned-case.c with
+testIntRange(), testCharRange(), and testLongRange() covering case
+ranges after unsigned case constants on int, signed char, and long
+switch conditions, including an intervening single-value case on long.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCicode.c                               |  15 ++-
- .../tests/case-range-after-unsigned-case.c    | 110 ++++++++++++++++++
- 2 files changed, 123 insertions(+), 2 deletions(-)
+ src/SDCCicode.c                               |  12 +-
+ .../tests/case-range-after-unsigned-case.c    | 109 ++++++++++++++++++
+ 2 files changed, 120 insertions(+), 1 deletion(-)
  create mode 100644 support/regression/tests/case-range-after-unsigned-case.c
 
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index 036b19ee8..fe9d6afb5 100644
+index f51d02dfd..10b59a113 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
-@@ -4567,6 +4567,8 @@ geniCodeSwitch (ast * tree, int lvl)
+@@ -4565,6 +4565,8 @@ geniCodeSwitch (ast * tree, int lvl)
    struct dbuf_s dbuf;
    char *name;
    bool noneBelow = false;
@@ -28,18 +70,15 @@ index 036b19ee8..fe9d6afb5 100644
  
    /* If the condition is a literal, then just jump to the */
    /* appropriate case label. */
-@@ -4627,8 +4629,17 @@ geniCodeSwitch (ast * tree, int lvl)
- 
-       /* The condition cannot be below this case here if the case has */
-       /* the lowest value of the type, or if the cases before it have */
--      /* all the values below it.                                     */
+@@ -4625,7 +4627,15 @@ geniCodeSwitch (ast * tree, int lvl)
+       /* Cases are tested in ascending order, so cond cannot be below */
+       /* this case once a case reaches the type's minimum and later   */
+       /* cases continue without a gap.                                */
 -      if (checkConstantRange (operandType (cond), caseVals->etype, '<', false) == CCR_ALWAYS_FALSE)
-+      /* all the values below it. The test uses a constant that has a */
-+      /* signed type for a value that long has, as the first value of */
-+      /* a case range has. The comparison of a signed condition with  */
-+      /* an unsigned case value such as 0u is unsigned and does not   */
-+      /* find the values below 0, and a case range after that case    */
-+      /* compares the condition as signed.                            */
++      /* Use a signed type when the value fits in long, matching a    */
++      /* case range's lower bound. Comparing a signed cond with 0u    */
++      /* uses an unsigned '<' that is never true, whereas a following */
++      /* case range compares cond as signed.                          */
 +      lowType = caseVals->etype;
 +      low = (long long) ullFromVal (caseVals);
 +      if (low == (TYPE_TARGET_LONG) low && (low >= 0 || !SPEC_USIGN (lowType)))
@@ -47,17 +86,16 @@ index 036b19ee8..fe9d6afb5 100644
 +      if (checkConstantRange (operandType (cond), lowType, '<', false) == CCR_ALWAYS_FALSE)
          noneBelow = true;
  
-       /* a case range takes two comparisons, however many values it has */
+       /* Emit bound checks for a case range instead of per-value tests. */
 diff --git a/support/regression/tests/case-range-after-unsigned-case.c b/support/regression/tests/case-range-after-unsigned-case.c
 new file mode 100644
-index 000000000..a6fd7771f
+index 000000000..beff3c4f5
 --- /dev/null
 +++ b/support/regression/tests/case-range-after-unsigned-case.c
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,109 @@
 +/** case-range-after-unsigned-case.c
-+    A case range that follows a case with an unsigned constant, in a switch
-+    statement on a signed condition. The values of the condition below the
-+    unsigned constant are not values of the range.
++    Verify that a case range following an unsigned case constant on a
++    signed switch condition does not match negative condition values.
 + */
 +
 +#include <testfwk.h>
@@ -99,7 +137,7 @@ index 000000000..a6fd7771f
 +    }
 +}
 +
-+/* A case with one value is between the unsigned constant and the range */
++/* A single-value case separates the unsigned constant and the range. */
 +static unsigned char
 +longRange (long x)
 +{

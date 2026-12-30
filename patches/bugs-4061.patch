@@ -1,36 +1,55 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 9 Dec 2026 01:50:45 -0800
-Subject: [PATCH] [bugs #4061] Copy the inlined flag with the source location
- of an iCode
+Subject: [PATCH] [bugs #4061] Propagate the inlined flag when copying iCode
+ locations
 
-Since r12010, cdbWriteCLine() and dwWriteCLine() do not write a --debug
-line symbol for iCodes that have the inlined flag, because modules that
-include one header would define equal symbols such as
-C$someheader.h$9$2_0$8 and the link would fail with "Multiple
-definition". newiCode() sets the flag only while ast2iCode() converts an
-inlined function's tree. Optimizations that create an iCode afterwards
-gave it another iCode's file name and line and did not copy the flag.
-lospre did this for a subexpression of the function in the ticket. On
-mcs51, the conversions of multiplications, divisions, float operations,
-and casts to calls of support routines did it. The port then wrote the
-header's line symbol for these iCodes, and linking two such modules
-failed.
+Under --debug, cdbWriteCLine() in src/cdbFile.c and dwWriteCLine() in
+src/SDCCdwarf2.c skip emitting line symbols for iCodes with the inlined
+flag set. Introduced in r12010 as a partial fix for bug #3153, skipping
+inlined iCodes prevents modules that inline the same header function
+from defining colliding global line symbols such as
+C$someheader.h$9$2_0$8. However, newiCode() in src/SDCCicode.c sets
+inlined from inlinedActive, which is set only while ast2iCode()
+translates the AST of an inlined function. When later optimization
+passes create iCodes and copy filename and lineno from an existing iCode
+without copying inlined, a new iCode derived from an inlined header
+function gets the header's file name and line number with inlined
+cleared. sdcc then emits a header line symbol for that iCode, causing
+the trunk linker (without the commit for bug #3153) to fail with
+"Multiple definition" when linking two modules that inline the same
+function. Affected passes include lospre's split_edge() in
+src/SDCClospre.hpp (for subexpressions of inlined functions) and, on
+mcs51, the support-routine conversions in src/SDCCopt.c for int
+multiplication or division, long multiplication, float operations, and
+casts.
 
-Each place that gives an iCode the file name and line of another iCode
-now copies the flag too: addiCodeToeBBlock(), the conversions and casts
-in SDCCopt.c, the loop optimizations, the dummy reads of volatile
-operands in SDCCcse.c, findPrevUse(), and lospre's split_edge().
+Copy the inlined flag alongside filename and lineno at every site that
+assigns an iCode's source location from another iCode:
+addiCodeToeBBlock() and iCodeBreakDown() in src/SDCCBBlock.c,
+DUMMY_READ_VOLATILE creation in algebraicOpts() in src/SDCCcse.c, the
+loop optimizations in src/SDCCloop.c, split_edge() in
+src/SDCClospre.hpp, findPrevUse() in src/SDCClrange.c, and the
+transformations in src/SDCCopt.c (including cnvToFcall(), convilong(),
+cast conversions, and address-space switching). Because only
+cdbWriteCLine(), dwWriteCLine(), and five checks for W_CONTROL_FLOW and
+W_CODE_UNREACH read the inlined flag, generated instructions do not
+change.
 
-Line symbols of the calling function change in two cases. iCodes that
-the loop optimizations place in a preheader get the flag together with
-the location, so the calling function's line gets its symbol there.
-iCodes that an optimization inserts at the argument assignments of an
-inlined call have the flag, as these assignments do, and do not get a
-symbol.
+Keeping the inlined flag tied to the copied source location changes
+calling-function line symbols in two cases. First, loop optimizations
+assign the location of a preheader's last iCode to iCodes placed in that
+preheader; copying the flag clears inlined on an iCode originating from
+an inlined function whenever the preheader's last iCode is not inlined,
+so sdcc emits a line symbol for the caller's line at the preheader.
+Second, iCodes that an optimization inserts at the argument assignments
+of an inlined call inherit the inlined flag carried by those assignments
+since r12010, so sdcc no longer emits a line symbol for the call site at
+those inserted iCodes; if no other unflagged iCode carries that line,
+the call line has no line symbol.
 
-The regression suite does not pass --debug, so this change does not have
-a test there.
+No regression test is added because the regression suite does not pass
+--debug and links only one module per test.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
@@ -43,7 +62,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  6 files changed, 45 insertions(+)
 
 diff --git a/src/SDCCBBlock.c b/src/SDCCBBlock.c
-index ab4eb50de..b0e0246d0 100644
+index ff9dc3f36..f576bd851 100644
 --- a/src/SDCCBBlock.c
 +++ b/src/SDCCBBlock.c
 @@ -460,6 +460,7 @@ addiCodeToeBBlock (eBBlock *ebp, iCode *ic, iCode *ip)
@@ -187,7 +206,7 @@ index b30b47b14..b041fb8ae 100644
    newic->next = G[boost::target(e, G)].ic;
    newic->count = G[boost::source(e, G)].ic->count;
 diff --git a/src/SDCClrange.c b/src/SDCClrange.c
-index 54530c5f4..7131b8cf0 100644
+index 2425b2250..8278df4e7 100644
 --- a/src/SDCClrange.c
 +++ b/src/SDCClrange.c
 @@ -511,6 +511,7 @@ findPrevUse (eBBlock *ebp, iCode *ic, operand *op,
@@ -199,7 +218,7 @@ index 54530c5f4..7131b8cf0 100644
                    ebbs[blocknum]->defSet = bitVectSetBit (ebbs[blocknum]->defSet, newic->key);
                    freeBitVect (used);
 diff --git a/src/SDCCopt.c b/src/SDCCopt.c
-index 7f7dde32e..f7babccbb 100644
+index 8db041184..895cb0dc6 100644
 --- a/src/SDCCopt.c
 +++ b/src/SDCCopt.c
 @@ -162,6 +162,7 @@ cnvToFcall (iCode * ic, eBBlock * ebp)

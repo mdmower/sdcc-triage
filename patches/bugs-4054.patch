@@ -1,51 +1,79 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Thu, 12 Nov 2026 18:59:30 -0800
-Subject: [PATCH] [bugs #4054] Do not read through the pointer for a struct
- value
+Subject: [PATCH] [bugs #4054] Fix struct/union pointer dereference and memcpy
+ casts
 
-For *p with a pointer to a struct or union, geniCodeDerefPtr() generated
-the read through the pointer that a scalar needs. The users of a struct
-value take its operand for the address of the object, so f (*p) copied
-the argument from the address that the first bytes of *p form. The value
-of *p = y and an operand *p of a conditional expression were read in the
-same way. The value is now a copy of the pointer, with the type of the
-object and the output class of the pointer's kind. The value of a
-variable or of a member has that form.
+In src/SDCCicode.c, geniCodeDerefPtr() calls geniCodeRValue() to emit a
+load from the pointer whenever a dereferenced expression is used as an
+rvalue (!isLvaluereq (lvl)), even when the pointee is a struct or union.
+Downstream passes expect a struct- or union-typed operand to hold the
+address of the object, matching how struct variables and members are
+represented. Because geniCodeDerefPtr() emits that load, the object's
+leading bytes are fetched and then treated as the object's address. That
+spurious load corrupts struct and union arguments such as "*p" and
+"(e, *p)" as well as the value of assignments like "x = *p = y" across
+ports (seen on mcs51, stm8, and z80).
 
-geniCodeSEParms() replaced an argument p[i] with p + i to avoid the read.
-The replacement is removed. With it the pointer got the kind that belongs
-to the storage class of p, and mcs51 rejected f (p[i]) with error 129
-when p is a generic pointer.
+Skip geniCodeRValue() in geniCodeDerefPtr() when dereferencing a pointer
+to a struct or union as an rvalue. Copy the pointer into a fresh iTemp
+so setOperandType() does not alter the original pointer operand, assign
+the iTemp the pointee type with isaddr cleared, and update its output
+class (SPEC_OCLS) from the pointer kind with setOClass() so consumers
+such as geniCodeParms() recover the original pointer kind. As a
+consequence, an expression statement "*vp;" on a pointer to a volatile
+struct no longer emits a read (previously mcs51 in the large model read
+one byte); C leaves what constitutes a volatile access
+implementation-defined.
 
-For a function that is not reentrant, geniCodeParms() assigned the
-address of a struct argument to the second parameter of memcpy without a
-conversion. The mcs51 code generator then takes the address space of the
-generic pointer from the output class in the type of the address, which
-is wrong for a pointer that is not generic and for the value of a call.
-The address is now cast to the type of the parameter.
+In geniCodeSEParms(), a workaround from r13294 (for bug #3368) rewrites
+struct-typed subscript arguments "p[i]" to "p + i" to bypass the bogus
+load. geniCodeParms() then casts that pointer to the kind matching the
+storage class of p, causing mcs51 to reject "f (p[i])" with error 129
+(incompatible pointer assignment) when p is a generic pointer. Remove
+that rewrite from geniCodeSEParms() because the fix in
+geniCodeDerefPtr() handles "p[i]" directly.
 
-The test of bug #4054 is enabled, and bug-4054-2.c has the other forms.
+For non-reentrant functions (on mcs51, functions compiled without
+--stack-auto and not declared __reentrant), geniCodeParms() copies
+struct arguments via memcpy() without converting the source operand to
+the type of the second parameter of memcpy(). The mcs51 backend derives
+the generic pointer's address-space byte from SPEC_OCLS in the source
+operand's type, which chooses the wrong address space for non-generic
+pointers (__xdata, __data, __idata, __code), for struct-returning calls
+such as "f (g ())", and under --model-large or --model-huge for
+"c ? fa () : gk" when fa() returns a struct and gk is a const struct
+(r17387 places the selected operand in an xdata temporary, but memcpy()
+receives the temporary's address as a code pointer). Cast the source
+operand to the type of the second parameter of memcpy() with
+geniCodeCast().
+
+Enable the test body in support/regression/tests/bug-4054.c and add
+support/regression/tests/bug-4054-2.c covering dereferenced struct and
+union arguments (including indexed, comma, increment/decrement, and
+variadic forms), chained struct assignments through pointers,
+struct-returning call arguments, and mcs51 memory-space-qualified
+pointers.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCicode.c                       |  21 ++-
- support/regression/tests/bug-4054-2.c | 231 ++++++++++++++++++++++++++
+ support/regression/tests/bug-4054-2.c | 227 ++++++++++++++++++++++++++
  support/regression/tests/bug-4054.c   |   2 -
- 3 files changed, 247 insertions(+), 7 deletions(-)
+ 3 files changed, 243 insertions(+), 7 deletions(-)
  create mode 100644 support/regression/tests/bug-4054-2.c
 
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index 042a28fd3..d0db7e6ba 100644
+index 7d88f2ac6..8b69c5b02 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
-@@ -3161,13 +3161,18 @@ geniCodeDerefPtr (operand *op, int lvl)
+@@ -3162,13 +3162,18 @@ geniCodeDerefPtr (operand *op, int lvl)
        return op;
      }
  
 -  if (IS_TRUE_SYMOP (op) || IS_OP_LITERAL (op))
-+  /* The value of a struct or union is passed on as the address of its object, as the value
-+     of a variable or of a member is. The pointer is that address and is not read through. */
++  /* Struct and union rvalues are represented by the object's address, so keep
++     the pointer value instead of loading through it. */
 +  bool structval = IS_STRUCT (optype->next) && !isLvaluereq (lvl);
 +
 +  if (IS_TRUE_SYMOP (op) || IS_OP_LITERAL (op) || structval)
@@ -55,11 +83,11 @@ index 042a28fd3..d0db7e6ba 100644
        /* back and forth between lvalue and rvalue formats, replace   */
        /* the literal pointer with an iTemp and assign the literal    */
        /* value to the iTemp. */
-+      // The value of a struct or union needs the copy, since its iTemp gets the type of the object below.
++      // For a struct or union rvalue, copy into an iTemp so setOperandType() below does not overwrite the pointer's type.
        iCode *ic;
        operand *iop = newiTempOperand (optype, 0);
        SPEC_SCLS (OP_SYM_ETYPE (iop)) = S_AUTO;   /* remove S_LITERAL */
-@@ -3201,7 +3206,7 @@ geniCodeDerefPtr (operand *op, int lvl)
+@@ -3202,7 +3207,7 @@ geniCodeDerefPtr (operand *op, int lvl)
    op->isaddr = (IS_PTR (rtype) ||
                  IS_STRUCT (rtype) || IS_INT (rtype) || IS_BITINT (rtype) || IS_BOOL (rtype) || IS_CHAR (rtype) || IS_FLOAT (rtype) || IS_FIXED (rtype));
  
@@ -68,13 +96,13 @@ index 042a28fd3..d0db7e6ba 100644
      op = geniCodeRValue (op, true);
  
    if (IS_DECL (rtype))
-@@ -3216,6 +3221,13 @@ geniCodeDerefPtr (operand *op, int lvl)
+@@ -3217,6 +3222,13 @@ geniCodeDerefPtr (operand *op, int lvl)
      }
    setOperandType (op, rtype);
  
 +  if (structval)
 +    {
-+      /* The user of the value takes the kind of pointer from the output class. */
++      /* Consumers derive the pointer kind from the output class (SPEC_OCLS). */
 +      op->isaddr = 0;
 +      setOClass (optype, getSpec (operandType (op)));
 +    }
@@ -82,7 +110,7 @@ index 042a28fd3..d0db7e6ba 100644
    return op;
  }
  
-@@ -3699,9 +3711,6 @@ geniCodeSEParms (ast *parms, int lvl, sym_link *ftype)
+@@ -3700,9 +3712,6 @@ geniCodeSEParms (ast *parms, int lvl, sym_link *ftype)
    if (IS_CAST_OP (parms) && IS_PTR (parms->ftype) && IS_ADDRESS_OF_OP (parms->right))
      parms->right->left->lvalue = 1;
  
@@ -92,30 +120,26 @@ index 042a28fd3..d0db7e6ba 100644
    parms->opval.oprnd = geniCodeRValue (operandFromAst (parms, lvl, true), false);
    if (IFFUNC_ISDYNAMICC (ftype)) // Dynamic C passes first param both in register and on stack. Need an iTemp to avoid duplication (and double read of volatile, etc).
      {
-@@ -3785,6 +3794,8 @@ send:
+@@ -3786,6 +3795,8 @@ send:
   
                // Keep this one in mind in so we can move it later.
                operand *dstop = geniCodeCast (FUNC_ARGS(builtin_memcpy->type)->type, operandFromValue (argVals, true), false);
-+              // The source can be a pointer of another kind than the parameter of memcpy.
++              // Convert the source operand to the pointer kind expected by memcpy().
 +              pval = geniCodeCast (FUNC_ARGS(builtin_memcpy->type)->next->type, pval, false);
                castic_end = iCodeChainEnd;
                if (IS_REGPARM (FUNC_ARGS (builtin_memcpy->type)->etype))
                  {
 diff --git a/support/regression/tests/bug-4054-2.c b/support/regression/tests/bug-4054-2.c
 new file mode 100644
-index 000000000..9b48c572a
+index 000000000..73da8cd66
 --- /dev/null
 +++ b/support/regression/tests/bug-4054-2.c
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,227 @@
 +/* bug-4054-2.c
-+   A struct or union argument that is the target of a pointer, as in f (*p),
-+   was read through twice, so that the first bytes of the object were taken
-+   for its address. With an index, as in f (p[i]), mcs51 rejected the call
-+   (error 129). The value of an assignment to such a target, as in
-+   x = *p = y, was read through twice too. For a function that is not
-+   reentrant, mcs51 also copied the argument from the wrong address space
-+   when the address was a pointer that is not generic or the address of the
-+   value of a call.
++   Tests struct and union rvalues obtained by dereferencing or indexing
++   pointers, including function arguments, variadic arguments, chained
++   assignments, struct-returning call results, and (on mcs51) pointers to
++   specific memory spaces.
 + */
 +
 +#include <testfwk.h>
@@ -148,7 +172,7 @@ index 000000000..9b48c572a
 +struct s ra[2];
 +unsigned char cnt;
 +
-+/* the members of v are a and a * 0x101 */
++/* Check that v matches the test pattern {a, a * 0x101}. */
 +unsigned char
 +is (struct s v, unsigned char a)
 +{
@@ -229,7 +253,7 @@ index 000000000..9b48c572a
 +  ASSERT (variadic (0x41, *q));
 +  ASSERT (variadic (0x22, p[i]));
 +
-+  /* with an index */
++  /* Test subscripted pointers and arrays. */
 +  ASSERT (is (p[i], 0x22));
 +  ASSERT (is (p[0], 0x21));
 +  ASSERT (is (ca[i], 0x21));
@@ -248,7 +272,7 @@ index 000000000..9b48c572a
 +  ASSERT (isUnion (*px));
 +}
 +
-+/* the value of an assignment to the target of a pointer */
++/* Chained assignment uses the struct value assigned through an index or pointer. */
 +void
 +testAssign (void)
 +{
@@ -281,7 +305,7 @@ index 000000000..9b48c572a
 +const struct s __code *cp;
 +#endif
 +
-+/* pointers that are not generic */
++/* Non-generic mcs51 pointers pass dereferenced and indexed structs as arguments. */
 +void
 +testSpace (void)
 +{
@@ -323,7 +347,7 @@ index 000000000..9b48c572a
 +}
 +#endif
 +
-+/* the value of a call */
++/* Struct return values from function calls are passed directly as arguments. */
 +void
 +testCall (void)
 +{

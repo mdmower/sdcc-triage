@@ -1,69 +1,83 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Thu, 12 Nov 2026 12:31:45 -0800
-Subject: [PATCH] [bugs #4159] Read identifiers after a struct or union tag as
- declarator names
+Subject: [PATCH] [bugs #4159] Keep typedef lookup disabled after a struct or
+ union tag
 
-The action of struct_or_union sets ignoreTypedefType, so that the lexer
-returns the tag as an identifier when a typedef of the same name is
-visible. The action of stag cleared the flag. The parser reads the
-token after the tag before it reduces the specifier, because the choice
-between a specifier with a member list and one without depends on that
-token. The lexer therefore returned TYPE_NAME for an identifier after
-the tag when a typedef of that name was visible, and mergeSpec()
-reported error 141 (two or more data types in declaration) for
+In src/SDCC.y, the struct_or_union action sets ignoreTypedefType so that
+check_type() in src/SDCC.lex does not return TYPE_NAME for a tag sharing
+a name with an in-scope typedef. The stag action then clears
+ignoreTypedefType. Before reducing the specifier, the parser reads one
+lookahead token after the tag to decide whether a member list follows.
+Because ignoreTypedefType is clear when that token is scanned,
+check_type() returns TYPE_NAME if the identifier after the tag matches
+an in-scope typedef. The type_specifier action sets ignoreTypedefType
+only after reducing the specifier, which is too late for that lookahead
+token. mergeSpec() in src/SDCCsymt.c then sees two type specifiers and
+emits error 141 ("two or more data types in declaration").
+
+As a result, SDCC rejects two valid forms: repeating a typedef for the
+same type as allowed since C11,
 
     typedef struct s s_t;
     typedef struct s s_t;
 
-which C11 allows, and for `struct s t;` in the scope of a typedef
-named t.
+and declaring an object, parameter, or member that shadows a typedef
+name, such as "struct s t;" when t is a typedef in scope.
 
-The action of stag now sets the flag. Identifiers after the tag are
-declarator names, and the lexer clears the flag when it reads the '{'
-of a member list. For a second typedef that gives the name a different
-type, the compiler reports error 0 (Duplicate symbol) and error 51
-where it reported error 141.
+Set ignoreTypedefType to 1 in the stag action in src/SDCC.y so the
+lookahead token after a struct or union tag is not lexed as TYPE_NAME.
+The lexer in src/SDCC.lex already clears ignoreTypedefType on '{' and
+'(', so typedef names inside a member list still lex as TYPE_NAME, and
+the existing grammar actions clear ignoreTypedefType at the end of
+declarations, parameter declarations, member declarations, and type
+names.
 
-Adds support/regression/tests/bug-4159.c and
-support/valdiag/tests/bug-4159.c.
+Two invalid forms remain errors with different diagnostics: redeclaring
+a typedef with a different type triggers error 0 (Duplicate symbol) and
+error 51 (typedef name duplicate) instead of error 141, and
+"struct s t x;" when t is a typedef triggers a syntax error instead of
+error 141 because t is parsed as the declarator name.
+
+Add regression tests in support/regression/tests/bug-4159.c for repeated
+struct and union typedefs and declarations shadowing typedef names, and
+add diagnostic tests in support/valdiag/tests/bug-4159.c for valid C11
+redeclarations, conflicting typedefs, pre-C11 rejection under
+--std-sdcc99, and invalid trailing identifiers.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCC.y                          |  5 +-
- support/regression/tests/bug-4159.c | 79 +++++++++++++++++++++++++++++
- support/valdiag/tests/bug-4159.c    | 36 +++++++++++++
- 3 files changed, 119 insertions(+), 1 deletion(-)
+ src/SDCC.y                          |  4 +-
+ support/regression/tests/bug-4159.c | 77 +++++++++++++++++++++++++++++
+ support/valdiag/tests/bug-4159.c    | 34 +++++++++++++
+ 3 files changed, 114 insertions(+), 1 deletion(-)
  create mode 100644 support/regression/tests/bug-4159.c
  create mode 100644 support/valdiag/tests/bug-4159.c
 
 diff --git a/src/SDCC.y b/src/SDCC.y
-index bc6fc74d9..057e52473 100644
+index 2e95607a5..a4c17b85d 100644
 --- a/src/SDCC.y
 +++ b/src/SDCC.y
-@@ -3007,7 +3007,10 @@ opt_stag
+@@ -3007,7 +3007,9 @@ opt_stag
  stag
     : identifier
          {  /* add name to structure table */
 -          ignoreTypedefType = 0;
-+          /* Identifiers that follow the tag are declarator names, even when
-+             typedefs of those names are visible. The lexer clears the flag
-+             at '{'. */
++          /* Disable typedef lookup for the lookahead token after the tag;
++             the lexer clears ignoreTypedefType on '{'. */
 +          ignoreTypedefType = 1;
            $$ = newStruct($1->name);
            $$->level = NestLevel;
            $$->block = currBlockno;
 diff --git a/support/regression/tests/bug-4159.c b/support/regression/tests/bug-4159.c
 new file mode 100644
-index 000000000..dff22d812
+index 000000000..a56dde203
 --- /dev/null
 +++ b/support/regression/tests/bug-4159.c
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,77 @@
 +/* bug-4159.c
-+   An identifier after a struct or union tag was read as a typedef name when
-+   a typedef of that name was visible. Error 141 was given for a typedef that
-+   repeats an earlier typedef of the tag and for an object that hides a
-+   typedef name.
++   Tests repeated struct and union typedefs and declarations of objects
++   and members whose names shadow typedef names.
 + */
 +
 +#include <testfwk.h>
@@ -92,7 +106,7 @@ index 000000000..dff22d812
 +struct s { unsigned char a; };
 +union u { unsigned char a; unsigned char b; };
 +
-+/* Members named like typedefs, followed by members of those types. */
++/* Members t and d_t shadow typedefs that x and y still use as types. */
 +struct o { struct s t; union u d_t; t x; d_t y; };
 +
 +s_t gs;
@@ -140,16 +154,14 @@ index 000000000..dff22d812
 +}
 diff --git a/support/valdiag/tests/bug-4159.c b/support/valdiag/tests/bug-4159.c
 new file mode 100644
-index 000000000..cbcec9e67
+index 000000000..37fd8f09d
 --- /dev/null
 +++ b/support/valdiag/tests/bug-4159.c
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,34 @@
 +/* bug-4159.c
 +
-+   An identifier after a struct or union tag was read as a typedef name when
-+   a typedef of that name was visible, so error 141 was given for a typedef
-+   that repeats an earlier typedef of the tag. C11 allows such a typedef when
-+   it denotes the same type.
++   Tests diagnostics for repeated struct and union typedefs and for
++   identifiers following a struct tag when a matching typedef is in scope.
 + */
 +
 +#ifdef TEST1
@@ -168,13 +180,13 @@ index 000000000..cbcec9e67
 +typedef struct r s_t;	/* ERROR */
 +#endif
 +
-+/* Standards before C11 do not allow a second typedef of a name. */
++/* Repeated typedefs for the same type are disallowed before C11. */
 +#ifdef TEST3_C99
 +typedef struct s s_t;	/* IGNORE */
 +typedef struct s s_t;	/* ERROR(SDCC) */ /* IGNORE(GCC) */
 +#endif
 +
-+/* A typedef name after the tag is a second type specifier. */
++/* A struct tag followed by a typedef name and another identifier is invalid. */
 +#ifdef TEST4
 +typedef unsigned char t;
 +struct s { unsigned char a; };

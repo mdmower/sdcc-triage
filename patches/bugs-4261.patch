@@ -1,51 +1,68 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 2 Dec 2026 11:43:56 -0800
-Subject: [PATCH] [bugs #4261] mcs51: do not give a bool cast result the
- registers of its operand
+Subject: [PATCH] [bugs #4261] mcs51: skip operand register reuse for REG_BIT
+ cast results
 
-serialRegAssign lets the result of a cast take the registers of its
-operand. It also did so for results with the register type REG_BIT,
-which then were in a general-purpose register. The checks before the
-allocation of a general-purpose register do not run for REG_BIT
-results. One of these checks spills results that are live after their
-block while a live range is pushed for the rest of that block. With
---stack-auto, a bool took the register of such a live range. The pop
-at the end of the block replaced the bool. When the allocator pushed
-the live range again in a later block, it gave the register to another
-value while the bool was live:
+In src/mcs51/ralloc.c, serialRegAssign() handles CAST iCodes by trying
+to reuse the operand's registers for the result so that no copy is
+needed. The reuse condition checks that the operand is not spilt, has a
+register, and is not REG_BIT, but it does not check whether the result
+has register type REG_BIT. A REG_BIT cast result can therefore take a
+non-bit register from its operand.
+
+Earlier in serialRegAssign(), a group of pre-allocation spill checks is
+skipped for REG_BIT symbols. One of those checks spills any result that
+remains live past the end of its basic block whenever _G.blockSpil is
+set (meaning another live range has been pushed for the rest of the
+block and will be popped on exit). Because a REG_BIT cast result
+bypasses that check yet can still inherit a register from its operand,
+under --stack-auto a bool result can take the register freed by a
+block-level push. The matching pop at the end of the block overwrites
+the bool, and a later block can push that live range again and allocate
+the same register to an unrelated value while the bool is still live:
 
     const bool kp = current & mask;
     dprintf ("key c%02x r%02x %s\r\n", col, row, kp ? "down" : "up");
-    process (row, col, kp);   /* passed the top byte of the string pointer */
+    process (row, col, kp);
 
-REG_BIT results of casts now get a bit register or are spilt, which is
-what REG_BIT results of other operations get. Functions that are not
-reentrant do not have bit registers, so there these results are spilt.
+Here kp takes the register freed by pushing a pointer for the block.
+Popping the pointer at block exit overwrites kp, and the next block
+pushes the pointer again and loads that register with the top byte of
+the string pointer for dprintf(); process() then receives that byte as
+its third argument.
 
-Adds tests/bug-4261.c.
+Require sym->regType != REG_BIT before reusing an operand's register in
+the CAST branch of serialRegAssign(). REG_BIT cast results then fall
+through to getRegBit() and receive a bit register or are spilt, matching
+REG_BIT results of other iCodes. In non-reentrant functions, no bit
+registers are available, so these cast results are spilt. Leave
+fillGaps() unchanged because it already handles REG_BIT symbols in a
+separate branch before its CAST check.
+
+Add support/regression/tests/bug-4261.c to test a bool cast result that
+remains live past its basic block and is passed to a later call.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/mcs51/ralloc.c                  |  8 ++-
- support/regression/tests/bug-4261.c | 91 +++++++++++++++++++++++++++++
- 2 files changed, 97 insertions(+), 2 deletions(-)
+ src/mcs51/ralloc.c                  |  7 ++-
+ support/regression/tests/bug-4261.c | 89 +++++++++++++++++++++++++++++
+ 2 files changed, 94 insertions(+), 2 deletions(-)
  create mode 100644 support/regression/tests/bug-4261.c
 
 diff --git a/src/mcs51/ralloc.c b/src/mcs51/ralloc.c
-index 2e6af78d8..7b79a017a 100644
+index 9a971338a..565a9055c 100644
 --- a/src/mcs51/ralloc.c
 +++ b/src/mcs51/ralloc.c
-@@ -1463,8 +1463,12 @@ serialRegAssign (eBBlock ** ebbs, int count)
+@@ -1463,8 +1463,11 @@ serialRegAssign (eBBlock ** ebbs, int count)
                            symbol *right = OP_SYMBOL (IC_RIGHT (ic));
  
                            /* A spilt operand can still carry the registers it once had. They mean
 -                             nothing now, and taking r0 or r1 from them would bypass mcs51_ptrRegReq. */
 -                          if (!right->isspilt && right->regs[j] && (right->regType != REG_BIT))
 +                             nothing now, and taking r0 or r1 from them would bypass mcs51_ptrRegReq.
-+                             REG_BIT results do not take their operands' registers. The checks above
-+                             for general-purpose registers, such as the check for a block-level
-+                             spill, do not run for them. */
++                             Also exclude REG_BIT results, which skip the spill checks above (including
++                             _G.blockSpil) and must not inherit a non-bit register. */
 +                          if (!right->isspilt && right->regs[j] && (right->regType != REG_BIT) &&
 +                              (sym->regType != REG_BIT))
                              sym->regs[j] = allocThisReg (right->regs[j]);
@@ -53,15 +70,13 @@ index 2e6af78d8..7b79a017a 100644
                        if (!sym->regs[j])
 diff --git a/support/regression/tests/bug-4261.c b/support/regression/tests/bug-4261.c
 new file mode 100644
-index 000000000..87259c8a5
+index 000000000..2ac18d78b
 --- /dev/null
 +++ b/support/regression/tests/bug-4261.c
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,89 @@
 +/* bug-4261.c
-+   With --stack-auto, the mcs51 register allocator placed the bool result of
-+   a cast in the general-purpose register of the operand while the pointer
-+   from that register was pushed for the rest of the block. The pop at the
-+   end of the block replaced the bool, which the code reads after the block.
++   Test that a bool cast result remains intact across a block-level register
++   spill and an intervening call before being passed to a later call.
 + */
 +
 +#include <testfwk.h>

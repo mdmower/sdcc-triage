@@ -1,57 +1,71 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Thu, 3 Dec 2026 09:40:48 -0800
-Subject: [PATCH] [feature-requests #342] mcs51: do not emit initial data or
- code for all-zero initializers
+Subject: [PATCH] [feature-requests #342] mcs51: omit XINIT and GSINIT for zero
+ initializers
 
-The mcs51 start-up code clears the internal RAM (crtclear.s), and PSEG
-and XSEG (crtxclear.s), before the initialization code of the modules
-runs. An object with static storage duration whose initializer has only
-zero values is zero without that initializer when it is allocated in
-this memory.
+On mcs51, SDCC emits XINIT data and allocates XISEG space for
+file-scope xdata objects with explicit initializers, and emits GSINIT
+code for initialized file-scope objects in data, idata, pdata, and bit
+memory as well as block-scope static objects. SDCC does this without
+inspecting the initializer values, even though the mcs51 startup code
+clears internal RAM (crtclear.s) and PSEG and XSEG (crtxclear.s)
+before module GSINIT code runs.
 
-emitRegularMap() does not add the copy of such a file-scope xdata
-object to XINIT, and it allocates the object in XSEG instead of XISEG.
-For file-scope objects in data, idata, pdata, or bit memory, it does
-not generate GSINIT code. gatherAutoInit() does not generate GSINIT
-code for block-scope static objects.
+Add clearedAtStartup() in src/SDCCmem.c and storesOnlyZero() in
+src/SDCCast.c to omit redundant zero initialization by default on
+mcs51 without adding a new option:
 
-storesOnlyZero() tests the assignment tree that initAggregates() makes
-for the initializer, or the assignment to a scalar. Each assignment in
-it must store a constant whose bytes are all zero. Initializers keep
-their data or code when they have an address, a value that is not zero,
-or -0.0. A string literal that initializes a pointer is an address.
+- clearedAtStartup() checks whether the mcs51 startup code clears a
+  symbol's memory. It returns false for all other ports, and rejects
+  absolute objects (__at), named address spaces, and constexpr
+  objects. It also returns false when SDCC_NOGENRAMCLEAR is set in the
+  environment, and rejects pdata, xdata, and xidata objects when
+  port->genXINIT is unset (as with --no-xinit-opt), because the module
+  defining main() omits the corresponding clear routines in those
+  cases.
+- storesOnlyZero() inspects the assignment tree from initAggregates()
+  or a scalar initializer assignment and returns true only when every
+  assignment stores a non-array literal whose bytes are all zero
+  according to byteOfVal(). Non-zero literals, addresses (including
+  string literals initializing pointers), and -0.0 still emit data or
+  code.
 
-clearedAtStartup() names the memory that the start-up code clears. It
-returns false for absolute objects, objects in a named address space,
-and constexpr objects. It returns false when SDCC_NOGENRAMCLEAR is in
-the environment, and for xdata and pdata with --no-xinit-opt, because
-the module that has main() then does not request the code that clears
-that memory. It returns false for the other ports, so their output
-stays as it is.
+In emitRegularMap() (src/SDCCglue.c), when both predicates hold for an
+xidata object, skip adding the __xinit_ copy to XINIT and write the
+object's allocation to xdata->oBuf instead of XISEG, placing the
+object at the end of the module's XSEG; for other initialized
+file-scope objects, skip generating GSINIT code. In gatherAutoInit()
+(src/SDCCast.c), skip appending qualifying block-scope static
+initializers to staticAutos. Keep all existing initializer checks in
+place.
 
-A program that replaces the start-up code and does not clear XSEG or
-the internal RAM no longer gets zero in these objects.
+Programs that replace the default startup code without clearing
+internal RAM, PSEG, or XSEG can no longer rely on XINIT or GSINIT to
+zero these objects. Because SDCC_NOGENRAMCLEAR and --no-xinit-opt are
+checked per translation unit, a module compiled without them relies on
+the main module to request the startup clear routines. Omitting the
+__xinit_ copy also suppresses the duplicate warning 147 (excess
+elements in initializer) for all-zero file-scope xdata objects.
 
-The second warning for an initializer with excess elements, which
-named the __xinit_ copy of the object, is not printed for these
-objects.
-
-Adds regression test zero-initializer.c.
+Add support/regression/tests/zero-initializer.c to test file-scope and
+block-scope zero and non-zero initializers across memory spaces and to
+verify on mcs51 that a zero-initialized xdata object is not placed in
+XISEG.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCast.c                               |  31 +++
  src/SDCCast.h                               |   1 +
  src/SDCCglue.c                              |  27 ++-
- src/SDCCmem.c                               |  27 +++
+ src/SDCCmem.c                               |  26 +++
  src/SDCCmem.h                               |   1 +
- support/regression/tests/zero-initializer.c | 223 ++++++++++++++++++++
- 6 files changed, 301 insertions(+), 9 deletions(-)
+ support/regression/tests/zero-initializer.c | 221 ++++++++++++++++++++
+ 6 files changed, 298 insertions(+), 9 deletions(-)
  create mode 100644 support/regression/tests/zero-initializer.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 9d8778e65..7711d5c5f 100644
+index 7b7bb2d85..3a53e6c98 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
 @@ -2168,6 +2168,34 @@ prepareInitTemporaries (ast *init, ast *block, int *stack)
@@ -59,24 +73,24 @@ index 9d8778e65..7711d5c5f 100644
  }
  
 +/*-----------------------------------------------------------------*/
-+/* storesOnlyZero - true if the initialization code in tree, which */
-+/*                  is from initAggregates() or is the assignment  */
-+/*                  to a scalar, stores nothing but constants      */
-+/*                  whose bytes are all zero                       */
++/* storesOnlyZero - returns true if tree (from initAggregates() or */
++/*                  a scalar initializer assignment) assigns only  */
++/*                  all-zero literal values                        */
 +/*-----------------------------------------------------------------*/
 +bool
 +storesOnlyZero (ast *tree)
 +{
 +  int i;
 +
-+  /* the left operand of a NULLOP is the code for the parts ahead */
++  /* initAggregates() chains assignments on the left of NULLOP nodes. */
 +  for (; IS_AST_OP (tree) && tree->opval.op == NULLOP; tree = tree->left)
 +    if (!storesOnlyZero (tree->right))
 +      return false;
 +  if (!tree)
 +    return true;
 +
-+  /* -0.0 has a byte that is not zero, and a string literal is an address */
++  /* Reject string literals (array-typed addresses) and check all bytes
++     so non-zero representations like -0.0 are not treated as zero. */
 +  if (!IS_AST_OP (tree) || tree->opval.op != '=' || !IS_AST_LIT_VALUE (tree->right) ||
 +      IS_ARRAY (AST_VALUE (tree->right)->type))
 +    return false;
@@ -93,14 +107,14 @@ index 9d8778e65..7711d5c5f 100644
            setAstFileLine (work, sym->fileDef, sym->lineDef);
  
            sym->ival = NULL;
-+          /* the object is zero without code when the start-up code clears it */
++          /* Startup code already zeroes this object, so skip GSINIT code. */
 +          if (clearedAtStartup (sym) && storesOnlyZero (work))
 +            continue;
            if (staticAutos)
              staticAutos = newNode (NULLOP, staticAutos, work);
            else
 diff --git a/src/SDCCast.h b/src/SDCCast.h
-index 0b35f09df..f69b03ad9 100644
+index f40f630c8..3c4dc0919 100644
 --- a/src/SDCCast.h
 +++ b/src/SDCCast.h
 @@ -251,6 +251,7 @@ symbol *funcOfType (const char *name, sym_link *rtype, sym_link *argtype, int nA
@@ -112,7 +126,7 @@ index 0b35f09df..f69b03ad9 100644
  bool hasSEFcalls (ast *);
  void addSymToBlock (symbol *, ast *);
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index e726fa589..0f2ff49ad 100644
+index d202f97d3..22bc5a496 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
 @@ -175,6 +175,7 @@ emitRegularMap (memmap *map, bool addPublics, bool arFlag)
@@ -127,9 +141,9 @@ index e726fa589..0f2ff49ad 100644
                      }
                  }
  
-+              /* An object whose initializer is all zero does not get XINIT data
-+                 when the start-up code clears xdata. It is allocated at the end
-+                 of xdata, which emitMaps() emits ahead of xidata. */
++              /* Redirect an all-zero object to xdata so it needs no XINIT
++                 data. emitMaps() emits xdata before xidata, placing the
++                 object at the end of XSEG. */
 +              if (clearedAtStartup (sym) && storesOnlyZero (ival))
 +                oBuf = &xdata->oBuf;
 +
@@ -142,7 +156,7 @@ index e726fa589..0f2ff49ad 100644
  
 -              // add it to the "XINIT (CODE)" segment
 -              addSet ((SPEC_OCLS (sym->etype) == xidata) ? &xinit->syms : &initializer->syms, newSym);
-+              // add it to the "XINIT (CODE)" segment, unless sym is allocated in xdata
++              // add it to the "XINIT (CODE)" segment unless redirected to xdata
 +              if (oBuf == &map->oBuf)
 +                addSet ((SPEC_OCLS (sym->etype) == xidata) ? &xinit->syms : &initializer->syms, newSym);
  
@@ -153,7 +167,7 @@ index e726fa589..0f2ff49ad 100644
                        // Don't try to do it anyway, as this is likely to result in a segfault in codegen later, especially if the expression contains function calls.
                      }
 -                  else
-+                  /* the object is zero without code when the start-up code clears it */
++                  /* Skip GSINIT code when startup already zeroes the object. */
 +                  else if (!clearedAtStartup (sym) || !storesOnlyZero (ival))
                      {
                        allocInfo = 0;
@@ -185,37 +199,36 @@ index e726fa589..0f2ff49ad 100644
  
        sym->ival = NULL;
 diff --git a/src/SDCCmem.c b/src/SDCCmem.c
-index 5aebe6dfa..18fa01c41 100644
+index 5aebe6dfa..bb636181e 100644
 --- a/src/SDCCmem.c
 +++ b/src/SDCCmem.c
-@@ -515,6 +515,33 @@ defaultOClass (symbol *sym)
+@@ -515,6 +515,32 @@ defaultOClass (symbol *sym)
    return true;
  }
  
 +/*-----------------------------------------------------------------*/
-+/* clearedAtStartup - true if the start-up code clears the memory  */
-+/*                    of sym when sym is allocated without initial */
-+/*                    data, so that sym is zero when main() starts */
++/* clearedAtStartup - returns true if startup code zeroes sym's    */
++/*                    memory when allocated without initial data   */
 +/*-----------------------------------------------------------------*/
 +bool
 +clearedAtStartup (symbol *sym)
 +{
 +  memmap *map = SPEC_OCLS (sym->etype);
 +
-+  /* Only the mcs51 start-up code is known to clear all of this memory. */
++  /* Restrict to mcs51; startup clearing on other ports is unverified. */
 +  if (!TARGET_IS_MCS51)
 +    return false;
 +  if (SPEC_ABSA (sym->etype) || SPEC_ADDRSPACE (sym->etype) || IS_CONSTEXPR (sym->etype))
 +    return false;
-+  /* crtclear.s clears the internal RAM, and crtxclear.s clears PSEG and
-+     XSEG. The module that has main() requests them: none of them when
-+     SDCC_NOGENRAMCLEAR is in the environment, and crtxclear.s only
-+     together with the copy of XINIT (see _mcs51_genInitStartup()). */
++  /* crtclear.s zeroes internal RAM and crtxclear.s zeroes PSEG and XSEG.
++     The module containing main() omits both when SDCC_NOGENRAMCLEAR is
++     set, and requests crtxclear.s only when XINIT copying is enabled
++     (see _mcs51_genInitStartup()). */
 +  if (getenv ("SDCC_NOGENRAMCLEAR"))
 +    return false;
 +  if (map == data || map == idata || map == bit)
 +    return true;
-+  /* an xidata object that does not get XINIT data is allocated in xdata */
++  /* Qualifying xidata objects move to xdata (XSEG), which crtxclear.s clears. */
 +  return port->genXINIT && (map == pdata || map == xdata || map == xidata);
 +}
 +
@@ -236,18 +249,16 @@ index 4e21af89c..f2fdcb8dc 100644
  void allocParms (struct value *, struct sym_link *ftype);
 diff --git a/support/regression/tests/zero-initializer.c b/support/regression/tests/zero-initializer.c
 new file mode 100644
-index 000000000..12addd0dd
+index 000000000..a849d1e6f
 --- /dev/null
 +++ b/support/regression/tests/zero-initializer.c
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,221 @@
 +/** zero-initializer.c
-+    Objects with static storage duration whose initializers have only zero
-+    values. The mcs51 start-up code clears the memory of objects without an
-+    initializer, so the compiler allocates these objects in that memory and
-+    emits neither initial data in code memory nor initialization code for
-+    them. An object keeps its initializer when it has another value or an
-+    address in it. In this test, such an object follows each object that is
-+    zero.
++    Tests static-duration objects initialized exclusively to zero, which on
++    mcs51 can rely on startup RAM clearing instead of XINIT data or GSINIT
++    code. Objects with a z prefix have all-zero initializers; companion
++    objects with a v prefix carry non-zero bytes or addresses and must keep
++    their initializers.
 + */
 +
 +#include <testfwk.h>
@@ -283,7 +294,7 @@ index 000000000..12addd0dd
 +
 +unsigned char target = 0x5a;
 +
-+/* The memory model selects the memory of these objects. */
++/* Unqualified objects follow the active memory model. */
 +unsigned char zArray[3] = {0};
 +unsigned char vArray[3] = {0, 0, 3};
 +unsigned long zLong = 0;
@@ -329,8 +340,8 @@ index 000000000..12addd0dd
 +__bit zBit = 0;
 +__bit vBit = 1;
 +
-+/* The objects in xdata that have initial values in code memory are one
-+   block, in the order of their definitions. */
++/* Initialized xdata objects with XINIT data are laid out contiguously in
++   XISEG in definition order. */
 +__xdata unsigned char vxAhead = 1;
 +__xdata unsigned char zxBetween = 0;
 +__xdata unsigned char vxBehind = 2;
@@ -446,7 +457,7 @@ index 000000000..12addd0dd
 +  ASSERT (allZero (&zReal, sizeof (zReal)));
 +  ASSERT (!allZero (&vReal, sizeof (vReal)));
 +
-+  /* The object is zero once, when the program starts. */
++  /* Verify the block-scope static starts at zero and persists across calls. */
 +  ASSERT (calls () == 1);
 +  ASSERT (calls () == 2);
 +  ASSERT (calls () == 3);
@@ -459,7 +470,7 @@ index 000000000..12addd0dd
 +  ASSERT (vxAhead == 1);
 +  ASSERT (zxBetween == 0);
 +  ASSERT (vxBehind == 2);
-+  /* zxBetween does not have initial data, so it is not in the block. */
++  /* zxBetween has no XINIT data, so its address cannot lie between vxAhead and vxBehind. */
 +  ASSERT ((&vxAhead < &zxBetween) != (&zxBetween < &vxBehind));
 +#endif
 +}

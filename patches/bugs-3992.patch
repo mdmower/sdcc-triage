@@ -1,68 +1,79 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Thu, 12 Nov 2026 08:26:04 -0800
-Subject: [PATCH] [bugs #3992] Limit the scope exemption of bug #3289 to
- enumeration constants
+Subject: [PATCH] [bugs #3992] Mark enum objects and typedefs out of scope at
+ block end
 
-leaveBlockScope() marks the symbols of a block as out of scope when
-the parser reaches the end of the block. Since the fix for bug #3289
-it skipped every symbol whose type has the enum flag. That flag is set
-for enumeration constants and for enumerated types, so objects and
-typedef names of an enumerated type stayed in scope until the end of
-the function. addSymChain() found such a symbol when a later block
-declared the same name at a level that differs only in the sublevel,
-which is the case after a declaration that follows a statement. For
+When the parser finishes a block, leaveBlockScope() in src/SDCCsymt.c
+clears isinscope for that block's symbols. Since r13002 (the fix for
+bug #3289), leaveBlockScope() skips any symbol carrying the SPEC_ENUM
+flag on its type. Because SPEC_ENUM is set on objects and typedef names
+of an enumerated type as well as on enumeration constants, those objects
+and typedef names remain in scope for the rest of the function.
+
+A declaration that follows a statement opens a new sublevel. If a later
+block declares the same name, findSymWithLevel() still returns the
+symbol from the earlier block because its isinscope flag remains set,
+and addSymChain() reports a duplicate because the two symbols match in
+level except for the sublevel. For example, when Foo_t is an enumerated
+type:
 
     for (Foo_t i = a; i < d; i++) { }
     int x = 0;
     for (Foo_t i = a; i < d; i++) x++;
 
-the second loop got error 0 (Duplicate symbol 'i') and error 20
-(Undefined identifier 'i').
+the second loop triggers error 0 ("Duplicate symbol 'i'") on the
+declaration and error 20 ("Undefined identifier 'i'") on the subsequent
+uses of i.
 
-leaveBlockScope() now skips only enumeration constants, which are the
-symbols that have the enum flag and the storage class of a literal.
-BLOCK nodes do not list them, so resolveSymbols() cannot mark them as
-in scope again. Two enumeration constants of the same name in such
-blocks still get error 0, which is bug #3495.
+Also check IS_LITERAL in leaveBlockScope() so that only enumeration
+constants stay in scope. Enumeration constants are the only symbols that
+combine SPEC_ENUM with the literal storage class; objects and typedef
+names of an enumerated type fall through to clear isinscope like other
+symbols. Keep enumeration constants in scope because BLOCK nodes in the
+syntax tree do not list them, so resolveSymbols() cannot mark
+enumeration constants back in scope after parsing. Redeclaring the same
+enumeration constant name in two blocks separated by a declaration after
+a statement still produces error 0 (bug #3495).
 
-Adds tests/bug-3992.c.
+Add support/regression/tests/bug-3992.c with the two-loop reproducer
+and a function whose inner blocks reuse an outer variable name as
+enum tag and long.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCsymt.c                      |  7 +++-
+ src/SDCCsymt.c                      |  6 ++-
  support/regression/tests/bug-3992.c | 61 +++++++++++++++++++++++++++++
- 2 files changed, 67 insertions(+), 1 deletion(-)
+ 2 files changed, 66 insertions(+), 1 deletion(-)
  create mode 100644 support/regression/tests/bug-3992.c
 
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index dcf619693..0d9d18213 100644
+index 17c239bd1..bf0650de3 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
-@@ -2760,7 +2760,12 @@ leaveBlockScope (int block)
+@@ -2760,7 +2760,11 @@ leaveBlockScope (int block)
                /* Temporary fix for bug #3289 - leave enums in scope. */
                /* This is also buggy but compatible with 4.1.0 and    */
                /* earlier behavior and less likely to trigger errors. */
 -              if (sym->etype && SPEC_ENUM(sym->etype))
-+              /* It applies to enumeration constants only. BLOCK     */
-+              /* nodes do not list them, so resolveSymbols() cannot  */
-+              /* mark them as in scope again. Objects and typedef    */
-+              /* names of an enumerated type are marked out of scope */
-+              /* like the symbols of other types.                    */
++              /* Only enumeration constants need this workaround:    */
++              /* BLOCK nodes do not list them, so resolveSymbols()   */
++              /* cannot mark them back in scope. Enum objects and    */
++              /* typedef names fall through to clear isinscope.      */
 +              if (sym->etype && SPEC_ENUM(sym->etype) && IS_LITERAL(sym->etype))
                  continue;
                /* Everything else, mark as out of scope. */
                sym->isinscope = 0;
 diff --git a/support/regression/tests/bug-3992.c b/support/regression/tests/bug-3992.c
 new file mode 100644
-index 000000000..a66fc32f6
+index 000000000..33eeb7381
 --- /dev/null
 +++ b/support/regression/tests/bug-3992.c
 @@ -0,0 +1,61 @@
 +/* bug-3992.c
-+   Objects of an enumerated type stayed in scope after the end of their
-+   block. A declaration of the same name in a later block, after a
-+   declaration that follows a statement, was rejected as a duplicate symbol.
++   Test that objects of an enumerated type leave scope at block end,
++   allowing a later block to declare the same name after an intervening
++   declaration that follows a statement.
 + */
 +
 +#include <testfwk.h>
@@ -72,7 +83,7 @@ index 000000000..a66fc32f6
 +
 +static unsigned char n;
 +
-+/* The code of the bug report. */
++/* Redeclare an enum variable in a second for loop after a declaration. */
 +static int
 +twoLoops (void)
 +{

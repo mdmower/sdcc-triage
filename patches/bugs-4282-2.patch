@@ -1,18 +1,22 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 22 Dec 2026 02:41:03 -0800
-Subject: [PATCH] [bugs #4282] Use the type's range for a left shift whose
- upper bound does not fit in the result type
+Subject: [PATCH] [bugs #4282] Reset left-shift range on overflow in
+ valinfoLeft()
 
-For a known shift count, valinfoLeft() shifts both bounds of the left
-operand's range. When the upper bound did not fit in the result type,
-the function replaced that bound with the type's maximum. It replaced
-the lower bound with the type's minimum only when the lower bound did
-not fit either. Otherwise it kept the lower bound, and results that
-lose their upper bits can be below that bound.
+When the shift count is known and the left operand has a range,
+valinfoLeft() in src/SDCCgenconstprop.cc shifts both bounds of that
+range. When the shifted upper bound exceeds result->max, valinfoLeft()
+clamps max to result->max, but resets min to result->min only when min
+also exceeds result->max (the case fixed in r17518). If only max
+overflows the result type while min still fits, valinfoLeft() keeps the
+shifted lower bound even though truncating the shifted value to the
+result type can yield values below that bound. Generalized constant
+propagation then folds comparisons against that lower bound to a
+constant.
 
-The compiler gives a left shift the type of a cast to a narrower type
-that follows it, so the shift in
+Because optimizeOpWidth() narrows a left shift to the type of a
+following cast, the shift in
 
     uint8_t f (uint8_t a)
     {
@@ -21,22 +25,29 @@ that follows it, so the shift in
       return (y >= 2u) ? 1u : 0u;
     }
 
-has an 8-bit result. x is in the range 1 to 200, and the range of y
-was 2 to 255. The compiler took y >= 2 as true, so f returned 1 for
-a = 127, where x is 128 and y is 0.
+has an 8-bit result type. Here x has the range 1 to 200, so shifting by
+1 gives bounds 2 and 400. Clamping 400 to 255 while keeping 2 yields the
+range 2 to 255 for y. SDCC therefore treats "y >= 2u" as always true, so
+f() returns 1 when a is 127 even though x is 128 and y is 0.
 
-valinfoLeft() now gives the result the range of its type when the
-upper bound does not fit. A result type of 64 bits does not have a
-range, and the function compared the lower bound with 0 for it, so a
-positive lower bound became 0. Such results now keep both bounds.
+In valinfoLeft(), reset both min and max to result->min and result->max
+whenever the result type has a range (!result->anything) and the shifted
+max exceeds result->max. Guard this overflow check with
+!result->anything so that result types without a range (such as 64-bit
+integer types, where result->max is 0) keep both shifted bounds instead
+of having a positive min reset to 0.
 
-Adds functions for such shifts to tests/bug-4282.c.
+Add testShift() and four helper functions to
+support/regression/tests/bug-4282.c covering 8-bit unsigned and 16-bit
+signed left shifts where only the upper bound overflows, a 16-bit
+unsigned shift where both bounds overflow, and an 8-bit shift that stays
+within the result type.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCgenconstprop.cc             |  9 +++--
- support/regression/tests/bug-4282.c | 63 +++++++++++++++++++++++++++++
- 2 files changed, 68 insertions(+), 4 deletions(-)
+ support/regression/tests/bug-4282.c | 60 +++++++++++++++++++++++++++++
+ 2 files changed, 65 insertions(+), 4 deletions(-)
 
 diff --git a/src/SDCCgenconstprop.cc b/src/SDCCgenconstprop.cc
 index be6e6e0bc..5e3bd654d 100644
@@ -59,23 +70,22 @@ index be6e6e0bc..5e3bd654d 100644
        result->min = min;
        result->max = max;
 diff --git a/support/regression/tests/bug-4282.c b/support/regression/tests/bug-4282.c
-index ff0d20352..af0f5e181 100644
+index ff0d20352..b9f8a0ba8 100644
 --- a/support/regression/tests/bug-4282.c
 +++ b/support/regression/tests/bug-4282.c
 @@ -1,5 +1,7 @@
  /* bug-4282.c
     Constant propagation miscompiled a shifted constant and its addition.
-+   It also computed a wrong range for the result of a left shift that moves
-+   bits out of the result type.
++   Additional tests cover left-shift range computation for shifts that
++   overflow the result type and for one whose result fits in the type.
   */
  
  #include <testfwk.h>
-@@ -14,6 +16,41 @@ static uint16_t f(uint16_t a, uint16_t b)
+@@ -14,6 +16,38 @@ static uint16_t f(uint16_t a, uint16_t b)
      return (uint16_t)((uint16_t)((uint32_t)x << (x & 15u)) + x);
  }
  
-+/* The operand of the shift is 0xd9b7 or 0xd9b8, and x is 0xc000 for an even a
-+   and 0 for an odd a. */
++/* Shift of 0xd9b7 (even a) or 0xd9b8 (odd a) yields x = 0xc000 or 0. */
 +static uint16_t shift16(uint16_t a, uint16_t b)
 +{
 +    uint16_t x = (uint16_t)(22968u ^ (uint16_t)(1u & a));
@@ -83,8 +93,7 @@ index ff0d20352..af0f5e181 100644
 +    return (x >= a) ? b : a;
 +}
 +
-+/* The operand of the shift is in the range 1 to 200, and y is less than 2
-+   for the operand 128. */
++/* Unsigned 8-bit shift of x in 1 to 200; y wraps to 0 when x is 128. */
 +static uint8_t shift8(uint8_t a)
 +{
 +    uint8_t x = (uint8_t)(a % 200u + 1u);
@@ -92,8 +101,7 @@ index ff0d20352..af0f5e181 100644
 +    return (y >= 2u) ? 1u : 0u;
 +}
 +
-+/* The operand of the shift is in the range 1 to 20000, and y is negative
-+   for operands from 16384. */
++/* Signed 16-bit shift of x in 1 to 20000; y is negative for x >= 16384. */
 +static uint8_t shift16Signed(uint16_t a)
 +{
 +    int16_t x = (int16_t)(a % 20000u + 1u);
@@ -101,7 +109,7 @@ index ff0d20352..af0f5e181 100644
 +    return (y >= 2) ? 1u : 0u;
 +}
 +
-+/* The operand of the shift is 4 or 5, and the result is in the result type. */
++/* Unsigned 8-bit shift of x = 4 or 5 yields 0x40 or 0x50 without overflow. */
 +static uint8_t shift8InRange(uint8_t a)
 +{
 +    uint8_t x = (uint8_t)((a & 1u) + 4u);
@@ -112,7 +120,7 @@ index ff0d20352..af0f5e181 100644
  void
  testBug (void)
  {
-@@ -22,3 +59,29 @@ testBug (void)
+@@ -22,3 +56,29 @@ testBug (void)
  #endif
  }
  

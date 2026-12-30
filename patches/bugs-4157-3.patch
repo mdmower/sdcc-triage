@@ -1,33 +1,42 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 22 Dec 2026 02:12:08 -0800
-Subject: [PATCH] [bugs #4157] Test struct returns of a constexpr object and of
- compound literals with an int member
+Subject: [PATCH] [bugs #4157] Add test for returning constexpr structs and
+ compound literals
 
-tests/bug-4157-2.c returns a constexpr object of struct type by its
-name, and it returns compound literals of a struct with an int and a
-char member from two return statements of one function.
-tests/bug-4157.c returns compound literals of a struct with two char
-members, and tests/constexpr.c initializes a constexpr struct from
-another one.
+Trunk r17551 changed propagateConstExpr() to leave struct and union
+operands unchanged, fixing returns of constexpr struct objects and
+implicitly constexpr compound literals. Following that fix, r17552
+added support/regression/tests/bug-4157.c, which returns compound
+literals of a struct with two char members, while
+support/regression/tests/constexpr.c initializes one constexpr struct
+from another.
+
+Add support/regression/tests/bug-4157-2.c to cover two cases absent from
+trunk's tests: returning a C23 constexpr struct object by name, and
+returning compound literals of a struct with an int member and a char
+member from two return statements in one function. The file also tests
+two-char struct compound literals with constant and non-constant first
+initializers. The constexpr case uses #pragma std_c23 for SDCC and is
+compiled on a host compiler only when __STDC_VERSION__ is at least
+202311L.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- support/regression/tests/bug-4157-2.c | 105 ++++++++++++++++++++++++++
- 1 file changed, 105 insertions(+)
+ support/regression/tests/bug-4157-2.c | 104 ++++++++++++++++++++++++++
+ 1 file changed, 104 insertions(+)
  create mode 100644 support/regression/tests/bug-4157-2.c
 
 diff --git a/support/regression/tests/bug-4157-2.c b/support/regression/tests/bug-4157-2.c
 new file mode 100644
-index 000000000..2ea59894e
+index 000000000..4e6037bcf
 --- /dev/null
 +++ b/support/regression/tests/bug-4157-2.c
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,104 @@
 +/* bug-4157-2.c
-+   A function returned a wrong value for a compound literal of struct type
-+   whose first initializer is a constant, and for a constexpr object of
-+   struct type. The return statement replaced its operand by the value of
-+   the first initializer.
++   Test returning struct compound literals with constant and
++   non-constant first initializers, and returning a C23 constexpr
++   struct object.
 + */
 +
 +#include <testfwk.h>

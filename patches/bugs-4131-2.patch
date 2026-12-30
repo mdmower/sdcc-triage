@@ -1,34 +1,60 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Thu, 12 Nov 2026 18:43:04 -0800
-Subject: [PATCH] [bugs #4131] Test conditional expressions of struct type with
- operands in different address spaces
+Subject: [PATCH] [bugs #4131] Add tests for struct and union conditional
+ expressions
 
-bug-4131-2.c has conditional expressions whose operands are calls, objects
-in different address spaces, and values of the forms *p and a[i]. The
-functions return them, assign them, and read their members. bug-4163.c and
-bug-3857.c have the programs of those two tickets.
+Since r17387, geniCodeConditional() in src/SDCCicode.c evaluates
+struct- and union-valued conditional expressions by allocating an
+automatic object and copying the selected operand into it. That change
+also covers the dereferenced-pointer cases from bug #3857 and bug
+#4163. Trunk's support/regression/tests/bug-4131.c only compiles its
+large-aggregate cases on mcs51 with --model-huge and without
+--stack-auto.
+
+Add three regression tests that run across all mcs51 variants:
+
+- support/regression/tests/bug-4131-2.c.in, a template split into
+  return, assign, and use parts so each generated test fits in mcs51
+  small-model memory. The parts cover struct and union conditional
+  expressions in returns, assignments, initializers, function
+  arguments, member accesses, and nested conditionals, with parameters,
+  variables, struct-returning calls, a const object in mcs51 code
+  memory, and a local automatic object as operands. The test body is
+  guarded off on hc08, s08, and mos.
+- support/regression/tests/bug-3857.c, covering struct assignment from
+  a conditional expression that dereferences a pointer or a call
+  returning a pointer, alongside equivalent pointer-conditional and
+  if-statement forms.
+- support/regression/tests/bug-4163.c, covering local struct
+  initialization from a conditional expression whose operands are
+  dereferenced pointers, array elements, and variables.
+
+In the use part of support/regression/tests/bug-4131-2.c.in, the
+argument() assertions ("return getB (c ? fa () : gk);") require the
+commit for bug #4054 under --model-large and --model-huge. Without that
+commit, memcpy() reads the argument from code memory instead of the
+xdata temporary that geniCodeConditional() allocates.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- support/regression/tests/bug-3857.c      |  86 ++++++++
- support/regression/tests/bug-4131-2.c.in | 242 +++++++++++++++++++++++
- support/regression/tests/bug-4163.c      |  90 +++++++++
- 3 files changed, 418 insertions(+)
+ support/regression/tests/bug-3857.c      |  85 ++++++++
+ support/regression/tests/bug-4131-2.c.in | 239 +++++++++++++++++++++++
+ support/regression/tests/bug-4163.c      |  89 +++++++++
+ 3 files changed, 413 insertions(+)
  create mode 100644 support/regression/tests/bug-3857.c
  create mode 100644 support/regression/tests/bug-4131-2.c.in
  create mode 100644 support/regression/tests/bug-4163.c
 
 diff --git a/support/regression/tests/bug-3857.c b/support/regression/tests/bug-3857.c
 new file mode 100644
-index 000000000..51b276e8d
+index 000000000..6a31b62ab
 --- /dev/null
 +++ b/support/regression/tests/bug-3857.c
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,85 @@
 +/* bug-3857.c
-+   A struct assigned from a conditional expression whose third operand
-+   dereferences the pointer that a function returns got a wrong value when
-+   that operand was selected. The pointer was dereferenced twice.
++   Test assigning a struct from a conditional expression whose operands
++   dereference pointers, including a pointer returned by a function call.
 + */
 +
 +#include <testfwk.h>
@@ -48,7 +74,7 @@ index 000000000..51b276e8d
 +  return &room1;
 +}
 +
-+/* the reported case */
++/* Assign through a pointer from a conditional that dereferences a call. */
 +void
 +positionAdjust (const maths_point_u4 *room, maths_point_u4 *room_new)
 +{
@@ -61,7 +87,7 @@ index 000000000..51b276e8d
 +  result = p ? *p : *roomGet ();
 +}
 +
-+/* controls, a conditional expression of pointer type and an if statement */
++/* Equivalent forms using a pointer conditional and an if statement. */
 +void
 +g2 (const maths_point_u4 *p)
 +{
@@ -113,21 +139,18 @@ index 000000000..51b276e8d
 +}
 diff --git a/support/regression/tests/bug-4131-2.c.in b/support/regression/tests/bug-4131-2.c.in
 new file mode 100644
-index 000000000..aac040fcb
+index 000000000..34d0a6e8b
 --- /dev/null
 +++ b/support/regression/tests/bug-4131-2.c.in
-@@ -0,0 +1,242 @@
-+/* bug-4131-2.c
-+   A conditional expression with operands of struct or union type was
-+   evaluated to one address, and the kind of that address was derived from the
-+   type of the expression instead of from the objects. Returning such an
-+   expression gave an internal error in the code generator (z80, stm8). For
-+   mcs51 the value was read from a wrong address space when an operand was a
-+   call, or when the objects of the two operands were in different address
+@@ -0,0 +1,239 @@
++/* bug-4131-2.c.in
++   Test struct- and union-valued conditional expressions in returns,
++   assignments, initializers, arguments, member accesses, and nested
++   conditionals, with operands from calls and different mcs51 address
 +   spaces.
 +
-+   The test has three parts, because the mcs51 small model does not have the
-+   memory for all of it.
++   Split into three parts so each generated test fits in mcs51 small-model
++   memory.
 +
 +   part: return, assign, use
 + */
@@ -170,7 +193,7 @@ index 000000000..aac040fcb
 +}
 +
 +#ifdef PART_return
-+/* the reported case */
++/* Return a conditional expression with struct parameters. */
 +struct s
 +choose (unsigned char c, struct s a, struct s b)
 +{
@@ -217,7 +240,7 @@ index 000000000..aac040fcb
 +  r = l;
 +}
 +
-+/* gk is in code memory for mcs51, and l is on the stack with --stack-auto */
++/* Test different mcs51 spaces: gk in code, l on the stack under --stack-auto. */
 +void
 +assignSpaces (unsigned char c, unsigned char d)
 +{
@@ -361,14 +384,13 @@ index 000000000..aac040fcb
 +}
 diff --git a/support/regression/tests/bug-4163.c b/support/regression/tests/bug-4163.c
 new file mode 100644
-index 000000000..d5562e8ee
+index 000000000..6cb926cf8
 --- /dev/null
 +++ b/support/regression/tests/bug-4163.c
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,89 @@
 +/* bug-4163.c
-+   A struct initialized from a conditional expression whose operands are
-+   dereferenced pointers or array elements got its bytes from the address
-+   that the first bytes of the selected object formed.
++   Test initializing a local struct from a conditional expression whose
++   operands are dereferenced pointers, array elements, or variables.
 + */
 +
 +#include <testfwk.h>
@@ -389,7 +411,7 @@ index 000000000..d5562e8ee
 +  return &room1;
 +}
 +
-+/* the reported case */
++/* Initialize a struct from a conditional dereferencing a pointer or call. */
 +void
 +initialiser (const point *room)
 +{

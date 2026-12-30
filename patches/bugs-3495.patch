@@ -1,44 +1,78 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 23 Dec 2026 01:31:53 -0800
-Subject: [PATCH] [bugs #3495] Ignore enumeration constants of blocks that have
- ended in the duplicate symbol check
+Subject: [PATCH] [bugs #3495] Exclude closed-block enum constants from
+ duplicate checks
 
-leaveBlockScope() leaves enumeration constants in scope at the end of
-their block, because BLOCK nodes do not list them and resolveSymbols()
-cannot mark them as in scope again. findSymWithLevel() therefore
-returned such a constant for a declaration of the same name in a later
-block. addSymChain() treated the two as declarations in one scope when
-their levels differed only in the sublevel, which is the case after a
-declaration that follows a statement. For
+Because BLOCK nodes do not list enumeration constants, resolveSymbols()
+cannot mark those constants back in scope after parsing, so
+leaveBlockScope() in src/SDCCsymt.c keeps isinscope set on enumeration
+constants after their block closes (as described in the commit for
+bug #3992). When a declaration follows a statement, the
+declaration_after_statement rule in src/SDCC.y opens a new sublevel,
+giving a subsequent declaration or block a higher level than an earlier
+block at the same nesting depth. If that later block or declaration
+reuses the name, findSymWithLevel() returns the earlier enumeration
+constant because the constant's level is lower and its isinscope flag
+is still set. Since the two levels differ only in the sublevel
+(csym->level / LEVEL_UNIT == sym->level / LEVEL_UNIT), addSymChain()
+rejects the new declaration as a duplicate.
+
+In code such as
 
     { enum { BLA = 2 }; }
     volatile int a = 3;
     { enum { BLA = 2 }; }
 
-the second constant got error 0 (Duplicate symbol 'BLA'). The error
-also occurred for an object of that name in the second block, and for a
-declaration after a statement in a later function when an earlier
-function declares an enumeration constant of that name.
+sdcc rejects the second enumeration with error 0 ("Duplicate symbol
+'BLA', symbol IGNORED") and points error 177 ("previously defined
+here") at the first. Without the intervening declaration after a
+statement, the two blocks compile. The same error occurs when the
+second block declares an object named BLA (such as "{ int BLA = 5; }"),
+or when a later function contains a declaration after a statement
+reusing the name of a block-scope enumeration constant from an earlier
+function, because enumeration constants remain in scope past the end of
+their function as well.
 
-addSymChain() now ignores a block-scope enumeration constant whose
-block does not contain the block of the new declaration in the block
-tree. Expressions that name such a constant after the end of its block
-still get its value.
+In addSymChain(), discard the symbol returned by findSymWithLevel()
+when it is a block-scope enumeration constant (non-zero csym->level
+with SPEC_ENUM and IS_LITERAL) whose block does not contain the new
+declaration's block according to btree_lowest_common_ancestor() in
+src/SDCCbtree.cc. A constant declared in an enclosing block still
+conflicts with a redeclaration in that scope.
 
-Adds tests/bug-3495.c to the regression tests and to valdiag.
+This change only filters the duplicate check; enumeration constants
+still stay in scope after their block ends, so an expression following
+a closed block resolves to that block's constant without error. As a
+further trade-off, sdcc no longer reports a duplicate between an
+enumeration constant in a function parameter list and a redeclaration
+after a statement in the function body, as in
+
+    int f (enum { A = 3 } x) { g = 1; enum { A = 4 } y = A; return y + x; }
+
+because the parameter list's block does not contain the body's block in
+the block tree. (Without "g = 1;", sdcc does not report that duplicate
+either way.)
+
+Add support/regression/tests/bug-3495.c with the bug report's
+dummy123() function and runtime checks covering repeated block-scope
+constants, a constant followed by an object of the same name, three
+blocks separated by declarations, and inner blocks shadowing an outer
+constant. Add support/valdiag/tests/bug-3495.c to verify that reusing a
+closed-block constant's name compiles while redeclaring the name within
+the constant's scope produces an error.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCsymt.c                      | 11 +++-
+ src/SDCCsymt.c                      | 10 +++-
  support/regression/tests/bug-3495.c | 79 +++++++++++++++++++++++++++++
  support/valdiag/tests/bug-3495.c    | 69 +++++++++++++++++++++++++
- 3 files changed, 158 insertions(+), 1 deletion(-)
+ 3 files changed, 157 insertions(+), 1 deletion(-)
  create mode 100644 support/regression/tests/bug-3495.c
  create mode 100644 support/valdiag/tests/bug-3495.c
 
 diff --git a/src/SDCCsymt.c b/src/SDCCsymt.c
-index f32d3a2e4..b97fab63f 100644
+index 3145db612..ffb39313e 100644
 --- a/src/SDCCsymt.c
 +++ b/src/SDCCsymt.c
 @@ -26,6 +26,7 @@
@@ -49,14 +83,13 @@ index f32d3a2e4..b97fab63f 100644
  
  value *aggregateToPointer (value * val);
  void printTypeChainRaw (sym_link * start, FILE * of);
-@@ -1728,8 +1729,16 @@ addSymChain (symbol **symHead)
+@@ -1727,8 +1728,15 @@ addSymChain (symbol **symHead)
              }
          }
  
 +      csym = findSymWithLevel (SymbolTab, sym);
-+      /* leaveBlockScope() leaves enumeration constants in scope. Those whose block
-+         does not contain this declaration's block are from blocks that have ended,
-+         and they do not conflict with this declaration. */
++      /* Enumeration constants keep isinscope set after leaveBlockScope(), so
++         skip any block-scope constant whose block does not enclose sym->block. */
 +      if (csym && csym->level && csym->etype && SPEC_ENUM (csym->etype) && IS_LITERAL (csym->etype) &&
 +        btree_lowest_common_ancestor (csym->block, sym->block) != csym->block)
 +        csym = NULL;
@@ -65,23 +98,23 @@ index f32d3a2e4..b97fab63f 100644
 -      if ((csym = findSymWithLevel (SymbolTab, sym)) && csym->level / LEVEL_UNIT == sym->level / LEVEL_UNIT)
 +      if (csym && csym->level / LEVEL_UNIT == sym->level / LEVEL_UNIT)
          {
-           /* if not formal parameter and not in file scope
-              then show symbol redefined error
+           /* Reject redefinitions at block scope, except for parameters and
+              redeclarations with linkage that have no initializer; otherwise
 diff --git a/support/regression/tests/bug-3495.c b/support/regression/tests/bug-3495.c
 new file mode 100644
-index 000000000..37dc4b72e
+index 000000000..67c9ff125
 --- /dev/null
 +++ b/support/regression/tests/bug-3495.c
 @@ -0,0 +1,79 @@
 +/* bug-3495.c
-+   Enumeration constants stay in scope in the symbol table after the end of
-+   their block. A declaration of the same name in a later block, after a
-+   declaration that follows a statement, was rejected as a duplicate symbol.
++   Test reusing a block-scope enumeration constant's name in later blocks
++   separated by declarations after statements, both as another enumeration
++   constant and as an object, as well as shadowing an outer constant.
 + */
 +
 +#include <testfwk.h>
 +
-+/* The code of the bug report. */
++/* Two blocks separated by a declaration reuse an enum constant name. */
 +static void
 +dummy123 (void)
 +{
@@ -154,22 +187,22 @@ index 000000000..37dc4b72e
 +}
 diff --git a/support/valdiag/tests/bug-3495.c b/support/valdiag/tests/bug-3495.c
 new file mode 100644
-index 000000000..36dd8ef9b
+index 000000000..7d5b92ce5
 --- /dev/null
 +++ b/support/valdiag/tests/bug-3495.c
 @@ -0,0 +1,69 @@
 +/* bug-3495.c
 +
-+   Enumeration constants stay in scope in the symbol table after the end of
-+   their block. A declaration of the same name in a later block, after a
-+   declaration that follows a statement, was rejected as a duplicate symbol.
-+   A second declaration of the name in the scope of the first one is an error.
++   Reusing the name of a block-scope enumeration constant in a later block
++   after an intervening declaration is valid, both as another enumeration
++   constant and as an object. Redeclaring the name within the constant's
++   own scope must be rejected.
 + */
 +
 +volatile int g;
 +
 +#ifdef TEST1
-+/* The code of the bug report. */
++/* Two blocks separated by a declaration reuse an enum constant name. */
 +void dummy123 (void)
 +{
 +  { enum { BLA = 2 }; };

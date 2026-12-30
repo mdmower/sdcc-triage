@@ -1,61 +1,76 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Mon, 21 Dec 2026 20:18:57 -0800
-Subject: [PATCH] [bugs #4288] Set the type operand of a cast that
- optimizeOpWidth() narrows
+Subject: [PATCH] [bugs #4288] Update target type of narrowed casts in
+ optimizeOpWidth()
 
-For a cast whose only use is a cast to a narrower integer type,
-optimizeOpWidth() gives the first cast's result the narrower type and
-changes the second cast into an assignment. The left operand of a cast
-is the type that it converts to, and the function left the wide type
-there. cseBBlock() converts a literal operand of a cast to the type in
-the left operand, and genCast() of mcs51 masks a _BitInt result by it.
+When optimizeOpWidth() in src/SDCCopt.c narrows an operation whose
+single-use iTemp result is cast to a narrower integer type, it updates
+the operation's result type and replaces the following cast with an '='
+assignment. If the narrowed operation is itself a CAST iCode, its target
+type is stored in IC_LEFT, which optimizeOpWidth() leaves set to the
+original wider type. Downstream passes still read IC_LEFT:
+algebraicOpts() in src/SDCCcse.c (called by cseBBlock()) converts a
+literal operand of a CAST to the type in IC_LEFT, and genCast() in
+src/mcs51/gen.c masks the top byte of a _BitInt result according to
+IC_LEFT.
 
-In
+In the function
 
     uint32_t r (uint16_t a) { int32_t y = 7; return (uint32_t)((int64_t)a * y); }
 
-optimizeOpWidth() narrows the multiplication to 32 bits and then the
-cast of y. The literal 7 kept the type long long and replaced the
-multiplication's right operand, and convilong() stopped with an
-internal error because the operand types differ. Other operators
-computed with the wide value. For an int16_t x that is known to be -1,
-(uint16_t)(int32_t)x / 2 gave 0xffff, and the correct result is 0x7fff.
-The remainder and the right shift of that operand were wrong too. For
-mcs51, (unsigned _BitInt(7))(unsigned int)x kept bit 7 of an unsigned
-char x.
+optimizeOpWidth() first narrows the multiplication to 32 bits and
+inserts casts on its operands, then narrows the cast of y on the next
+pass. Because y has the known value 7, algebraicOpts() folds the literal
+operand to the stale 64-bit type in IC_LEFT. That 64-bit literal
+replaces the right operand of the 32-bit multiplication, and convilong()
+in src/SDCCopt.c hits assert(0) because the operand types differ. Other
+operations silently produce wrong values on mcs51 with --model-large.
+When a local variable has a known constant value, the wide literal
+causes "(uint16_t)(int32_t)x / 2" and "(uint16_t)(int32_t)x >> 1" with
+int16_t x = -1 to yield 0xffff instead of 0x7fff, "(uint16_t)(int32_t)x
+% 7" with int16_t x = -2 to yield 2 instead of 0, and
+"(uint16_t)(int32_t)x / 2" with float x = 70000.0f to yield 35000
+instead of 2232. In the same configuration, "(unsigned
+_BitInt(7))(unsigned int)x" for an unsigned char parameter x of 0xff
+leaves bit 7 unmasked and yields 0xff instead of 0x7f.
 
-optimizeOpWidth() now sets the left operand to the narrower type. It
-does not narrow a cast from a floating or fixed-point type, because the
-type of that cast selects the support function. For a float outside the
-narrower type's range, the function for the narrower type gives another
-result. __fs2uint() returns 65535 for 70000, and the low 16 bits of the
-__fs2slong() result are 4464. Before this change the wide type in the
-left operand selected the function for the wide type, and cseBBlock()
-converted a literal operand to the wide type. For a float x that is
-known to be 70000, (uint16_t)(int32_t)x / 2 gave 35000, and the correct
-result is 2232.
+Set IC_LEFT to the narrower type when optimizeOpWidth() narrows a CAST
+iCode, matching what the same block already does when converting an
+intermediate assignment into a CAST. Also skip narrowing any CAST whose
+right operand has a floating-point or fixed-point type.
+cnvFromFloatCast() in src/SDCCopt.c selects the library conversion
+helper from IC_LEFT, and converting a floating-point value directly to a
+narrower integer type is undefined in C when the value fits in the wide
+integer type but not the narrow one. For 70000.0f, __fs2uint() returns
+65535, whereas converting to int32_t via __fs2slong() and truncating to
+uint16_t gives 4464 (70000 modulo 65536). Without excluding
+floating-point and fixed-point sources, updating IC_LEFT would cause
+cnvFromFloatCast() to select __fs2uint() instead of __fs2slong() when
+converting a non-constant float.
 
-Enables the ticket's program in tests/bug-4288.c with assertions, and
-adds functions for these expressions to the file.
+Enable the reproducer in support/regression/tests/bug-4288.c with
+assertions, and add test functions covering narrowed multiplication,
+division, remainder, right shift, float-to-integer casts, and _BitInt
+casts.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCopt.c                       | 10 ++++
- support/regression/tests/bug-4288.c | 82 +++++++++++++++++++++++++++--
- 2 files changed, 88 insertions(+), 4 deletions(-)
+ support/regression/tests/bug-4288.c | 77 +++++++++++++++++++++++++++--
+ 2 files changed, 83 insertions(+), 4 deletions(-)
 
 diff --git a/src/SDCCopt.c b/src/SDCCopt.c
-index f7babccbb..3e5c7e9d7 100644
+index 895cb0dc6..985add20c 100644
 --- a/src/SDCCopt.c
 +++ b/src/SDCCopt.c
 @@ -2728,6 +2728,12 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
                    continue;
                  }
  
-+              /* A cast from a floating or fixed-point type keeps its type. A value in the */
-+              /* wide type's range can be outside the narrower type's range, where the */
-+              /* conversion to the narrower type is undefined. */
++              /* Do not narrow casts from floating-point or fixed-point types: a value
++                 representable in the wider integer type may lie outside the narrower
++                 type's range, where direct conversion gives a different result. */
 +              if (ic->op == CAST && (IS_FLOAT (operandType (IC_RIGHT (ic))) || IS_FIXED (operandType (IC_RIGHT (ic)))))
 +                continue;
 +
@@ -66,7 +81,7 @@ index f7babccbb..3e5c7e9d7 100644
                sym = OP_SYMBOL (IC_RESULT (ic));
                sym->type = nextresulttype;
  
-+              /* The left operand of a cast is the type of its result */
++              /* Update the target type in IC_LEFT to match the narrowed result. */
 +              if (ic->op == CAST)
 +                IC_LEFT (ic) = operandFromLink (copyLinkChain (nextresulttype));
 +
@@ -74,18 +89,14 @@ index f7babccbb..3e5c7e9d7 100644
                if (ic->op != CAST)
                  {
 diff --git a/support/regression/tests/bug-4288.c b/support/regression/tests/bug-4288.c
-index 04f5d22ac..09bda218e 100644
+index 04f5d22ac..26c6c2b31 100644
 --- a/support/regression/tests/bug-4288.c
 +++ b/support/regression/tests/bug-4288.c
-@@ -1,23 +1,97 @@
+@@ -1,23 +1,92 @@
  /* bug-4288.c
 -   Compilation regression reproducer for bug 4288.
-+   optimizeOpWidth() gave the result of a cast a narrower type and left the
-+   wide type in the cast's left operand, so a literal operand of the cast got
-+   the wide type. A multiplication with that literal stopped the compiler with
-+   an internal error, and a division, a remainder, and a right shift computed
-+   with the wide value. For mcs51, a cast to a _BitInt type kept the bits
-+   above the type's width.
++   Tests narrowing integer casts on multiplication, division, remainder,
++   right shift, float-to-integer conversions, and _BitInt conversions.
   */
  
  #include <testfwk.h>
@@ -131,8 +142,7 @@ index 04f5d22ac..09bda218e 100644
 +  return (uint16_t)(int32_t)x >> 1;
 +}
 +
-+/* The cast from float stays a conversion to 32 bits. The library's conversion
-+   from float to a 16-bit type does not give 70000 modulo 65536. */
++/* Keep the int32_t conversion so 70000.0f wraps to 4464 instead of 65535. */
 +static uint16_t
 +fromFloat (void)
 +{

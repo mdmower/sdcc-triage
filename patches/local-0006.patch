@@ -1,20 +1,23 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 11 Nov 2026 16:59:26 -0800
-Subject: [PATCH] [local #0006] mcs51 peephole: count sjmp as 3 bytes in range
- checks
+Subject: [PATCH] [local #0006] mcs51 peephole: report sjmp as 3 bytes in
+ instructionSize()
 
-Rule 257.c replaces "sjmp %5" by "ljmp %6" when the instruction at the
-label %5 is an unconditional jump to %6 and %6 is out of range for sjmp.
-The ljmp is 1 byte longer than the sjmp.
+In the mcs51 peephole optimizer, peepHole() in src/SDCCpeeph.c applies
+each rule across a whole function before moving to the next rule and
+never rechecks short jumps once created. Early in src/mcs51/peeph.def,
+rule 112.b shortens an ljmp (3 bytes) to an sjmp (2 bytes) whenever
+labelInRange() accepts the branch distance, and rules 108.a through
+108.e then fold an sjmp into a preceding conditional jump. Later in the
+file, rule 257.c replaces "sjmp %5" with "ljmp %6" when label %5 holds
+an unconditional jump to %6 and %6 is out of range for rule 257.b to
+keep as an sjmp. Each replacement by rule 257.c adds 1 byte without
+rechecking enclosing short jumps. When enough sjmp instructions inside
+a short jump's span expand to ljmp, the short jump goes out of range
+and the assembler fails with "Branching Range Exceeded".
 
-The optimizer applies one rule to all lines before it applies the next
-rule. Rule 112.b is earlier in the file and replaces an ljmp by an sjmp
-when labelInRange() accepts the distance. Rules 108.a to 108.e then
-join the sjmp with the conditional jump before it. The optimizer does
-not check these jumps again. Each line that rule 257.c replaced
-afterward between such a jump and its label added 1 byte to the
-distance. In
+For example, under the default small model of sdcc -mmcs51, compiling
 
     void h (unsigned char x, unsigned char y) __reentrant
     {
@@ -35,41 +38,51 @@ distance. In
       ...
     }
 
-each break is a jump to the return statement, and the return statement
-is a jump to the end of the function. Rule 112.b replaced the ljmp of
-10 breaks by sjmp, and the loop was then short enough for a jb back to
-its start. Rule 257.c replaced the 10 sjmp by ljmp to the end of the
-function, and the assembler reported "Branching Range Exceeded" for the
-jb, which was 130 bytes from its label.
+fails when trailing code pushes the end of h() beyond sjmp range. Each
+break jumps to the return statement, which jumps to the end of the
+function; because h() is __reentrant with a stack parameter, the end of
+h() contains more than a plain ret, so those jumps are not folded into
+ret. Rule 112.b shortens 10 of the break jumps to sjmp, bringing the
+loop's backward branch to 120 bytes from its label so it folds into a
+jb. Rule 257.c then widens those 10 sjmp instructions to ljmp to the
+end of the function, adding 10 bytes so the jb ends 130 bytes after its
+label and triggers "Branching Range Exceeded".
 
-instructionSize() now returns 3 for an sjmp, which is the size of the
-ljmp that can replace it. labelInRange() and labelJTInRange() are the
-users of this size. They now accept a distance only if it is still in
-range when rule 257.c replaces every sjmp in it. The rules are not
-changed.
+Return 3 instead of 2 for sjmp in instructionSize() in src/mcs51/main.c
+so every sjmp is budgeted at the size of a replacement ljmp. Because
+instructionSize() feeds pcDistance() for labelInRange() and
+labelJTInRange() alone, those range checks accept a short jump only if
+the target remains in range even after rule 257.c widens every
+intervening sjmp. Leave the peephole rules unchanged; emitted sjmp
+instructions are still 2 bytes.
 
-A jump stays long when its distance is in range with 2 bytes per sjmp
-and out of range with 3. That costs 1 byte for an ljmp that could be an
-sjmp and 3 bytes for a conditional jump over an ljmp.
+This conservative budget keeps a jump long whenever its span fits at 2
+bytes per sjmp but overflows at 3 bytes. Keeping such a jump long costs
+1 byte for an ljmp that cannot become an sjmp, or 3 bytes for a
+conditional branch that must jump around an ljmp instead of branching
+directly to the target.
 
-Rule 250.a makes a jbc and an sjmp from a jnb and a clr of the same
-total size, so the third byte of that sjmp is not counted at the range
-checks before the rule is applied. Rule 257.c does not replace that
-sjmp, because notInJumpTable() is false for its line, which does not
-have an iCode.
+Rule 250.a introduces a new sjmp after earlier range checks have
+already run, rewriting jnb and clr into jbc and sjmp of the same total
+size without a third byte having been budgeted for that sjmp. Leaving
+that sjmp unbudgeted remains safe only because rule 257.c requires
+notInJumpTable(), which returns false for lines that lack an iCode, and
+the sjmp created by rule 250.a has no iCode.
 
-Adds tests/jump-range.c.
+Add support/regression/tests/jump-range.c with three reentrant
+loop-and-switch functions spaced 6 bytes apart in loop length to catch
+out-of-range branches after sjmp-to-ljmp expansion.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/mcs51/main.c                      |  5 +-
- src/mcs51/peeph.def                   |  2 +
- support/regression/tests/jump-range.c | 81 +++++++++++++++++++++++++++
- 3 files changed, 87 insertions(+), 1 deletion(-)
+ src/mcs51/peeph.def                   |  3 +
+ support/regression/tests/jump-range.c | 79 +++++++++++++++++++++++++++
+ 3 files changed, 86 insertions(+), 1 deletion(-)
  create mode 100644 support/regression/tests/jump-range.c
 
 diff --git a/src/mcs51/main.c b/src/mcs51/main.c
-index b8173bccd..238d52e47 100644
+index b8173bccd..85c31b3f6 100644
 --- a/src/mcs51/main.c
 +++ b/src/mcs51/main.c
 @@ -560,7 +560,10 @@ instructionSize(char *inst, char *op1, char *op2)
@@ -77,37 +90,36 @@ index b8173bccd..238d52e47 100644
    if (ISINST ("ret")) return 1;
    if (ISINST ("ljmp")) return 3;
 -  if (ISINST ("sjmp")) return 2;
-+  /* An sjmp is 2 bytes long. Peephole rule 257.c can replace it by an ljmp
-+     after labelInRange() has accepted a short jump across it, so it counts
-+     with the size of the ljmp. */
++  /* Report 3 instead of the actual 2 bytes: peephole rule 257.c can widen
++     an sjmp to an ljmp after labelInRange() has already checked enclosing
++     short jumps. */
 +  if (ISINST ("sjmp")) return 3;
    if (ISINST ("rlc")) return 1;
    if (ISINST ("rrc")) return 1;
    if (ISINST ("rl")) return 1;
 diff --git a/src/mcs51/peeph.def b/src/mcs51/peeph.def
-index 0d1231f4e..d94dd9834 100644
+index 0d1231f4e..ff7df36ed 100644
 --- a/src/mcs51/peeph.def
 +++ b/src/mcs51/peeph.def
-@@ -4266,6 +4266,8 @@ replace restart {
+@@ -4266,6 +4266,9 @@ replace restart {
  	; peephole 257.b jumped to %6 directly instead of via %5.
  } if label5IsUncondJumpTo6(), labelInRange(%6), notSame(%5 %6), labelRefCountChange(%5 -1), labelRefCountChange(%6 +1)
  
-+// The ljmp is 1 byte longer than the sjmp. For this rule, instructionSize()
-+// in main.c counts an sjmp as 3 bytes.
++// Widening sjmp to ljmp adds 1 byte, so instructionSize() in main.c
++// reports sjmp as 3 bytes. Rule 250.a's sjmp has no iCode and is
++// excluded here only because notInJumpTable() rejects such lines.
  replace restart {
  	sjmp	%5
  } by {
 diff --git a/support/regression/tests/jump-range.c b/support/regression/tests/jump-range.c
 new file mode 100644
-index 000000000..b1a116d13
+index 000000000..0853d2802
 --- /dev/null
 +++ b/support/regression/tests/jump-range.c
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,79 @@
 +/* jump-range.c
-+   mcs51 assembler error "Branching Range Exceeded". The peephole optimizer
-+   replaced a 2-byte sjmp to a label at which an ljmp is by a 3-byte ljmp to
-+   the target of that ljmp. It had accepted a short jump across such places
-+   for the smaller code, and the jump was then out of range.
++   Verify that short branches stay within assembler range on mcs51 when
++   peephole rule 257.c widens intervening sjmp instructions to ljmp.
 + */
 +
 +#include <testfwk.h>
@@ -125,12 +137,12 @@ index 000000000..b1a116d13
 +#define CASE(n) case n: last = n; break;
 +#define CALL8 fn (); fn (); fn (); fn (); fn (); fn (); fn (); fn ();
 +
-+/* Each break jumps to the return statement, and the return statement is a
-+   jump to the end of the function. The 40 calls put the end of the function
-+   out of the range of a short jump. The parameter on the stack gives the
-+   function more than a ret instruction at its end. The jump at the end of
-+   the loop goes back across the breaks. The loop is about 120 bytes long on
-+   mcs51, and PAD adds 3 bytes per statement. */
++/* Define a function whose loop back-edge spans the switch breaks. Each
++   break jumps to the return statement, which jumps to the end of the
++   function; the 40 calls push that target beyond sjmp range, and the
++   reentrant stack parameter ensures the function ends with more than a
++   plain ret. On mcs51 the loop is roughly 120 bytes long, and each
++   assignment in PAD adds 3 bytes. */
 +#define FIND(name, PAD) \
 +static void \
 +name (unsigned char x, unsigned char other) __reentrant \
@@ -153,14 +165,14 @@ index 000000000..b1a116d13
 +  last = other; \
 +}
 +
-+/* The jump was out of range for 6 consecutive loop lengths, so the three
-+   loops are 6 bytes apart. */
++/* Space the three loops 6 bytes apart so one falls in the 6-byte
++   out-of-range window even if codegen shifts the loop size slightly. */
 +FIND (find0, )
 +FIND (find2, pad = 1; pad = 2;)
 +FIND (find4, pad = 1; pad = 2; pad = 3; pad = 4;)
 +
-+/* 43 is a case value, 103 is the first case value from 94 upward, and the
-+   values from 104 to 255 are not case values. */
++/* Exercise an immediate match (43), incrementing to the next case (94 to
++   103), and wrapping past the last case to exit the loop (104). */
 +#define CHECK(find) \
 +  do \
 +    { \

@@ -1,17 +1,19 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 2 Dec 2026 11:50:18 -0800
-Subject: [PATCH] [local #0034] Treat __data as part of __idata and __pdata as
- part of __xdata in alias checks
+Subject: [PATCH] [local #0034] Account for __data/__idata and __pdata/__xdata
+ aliasing
 
-On mcs51, __data is the first 128 bytes of __idata, and __pdata is one
-page of __xdata. An __idata pointer can point to an object in __data,
-and the compiler converts a __data pointer to an __idata pointer
-without a cast. Three functions decide whether a write through a
-pointer can change an object. They compared the pointer type with the
-memory space of the object and took two different types as memory
-spaces that do not overlap, so code after the write used the value that
-the object had before it:
+On mcs51, __data occupies the first 128 bytes of the 256-byte internal
+RAM addressed by __idata, and __pdata is a single page of the external
+RAM addressed by __xdata. An __idata pointer can therefore address a
+__data object (SDCC accepts the conversion without a cast or
+diagnostic), and an __xdata pointer can address a __pdata object (with a
+cast). Three pointer-aliasing checks compare pointer declarator types
+and treat any two distinct non-generic (GPOINTER) types as disjoint
+memory spaces. As a result, a read or cached value of an object in the
+smaller space can be reused across a write through a pointer to the
+enclosing space:
 
     __data struct { unsigned char c; unsigned char m; } nst;
     __data unsigned char g, h, a;
@@ -19,32 +21,50 @@ the object had before it:
 
     x = nst.m;      /* ip == &nst.m */
     *ip = 5;
-    g = x;          /* mov _g,(_nst + 0x0001), so g was 5 */
+    g = x;          /* mov _g,(_nst + 0x0001); g gets 5 */
     h = x;
 
     a = 3;          /* ip == &a */
     *ip = 5;
-    return a;       /* returned 3 */
+    return a;       /* returns 3 */
 
-ptrPseudoSymSafe returned 1 for a read through a rematerializable
-__data pointer when a write through an __idata pointer follows it.
-regTypeNum then made the iTemp a pseudo symbol, and the code for each
-use of the iTemp reads the object. In cseBBlock, a write through an
-__idata pointer did not delete the definitions of objects in __data or
-the definitions that are computed from them, because
-ifDefGlobalAliasableByPtr and ifFromGlobalAliasableByPtr returned 0. A
-write through an __xdata pointer did not delete them for objects in
-__pdata.
+In src/SDCCptropt.c, ptrPseudoSymSafe() checks whether an iTemp loaded
+through a rematerializable __data pointer can safely be turned into a
+pseudo symbol by regTypeNum(), causing each use of the iTemp to read the
+object directly without copying it to a register. When a later
+POINTER_SET writes through a non-rematerializable pointer,
+ptrPseudoSymSafe() returns 0 only if both pointer types match or either
+is GPOINTER. Because POINTER (__data) and IPOINTER (__idata) differ,
+ptrPseudoSymSafe() returns 1 for the first example above, so the
+assignments to g and h read nst.m after "*ip = 5".
 
-ptrPseudoSymSafe now returns 0 when the read is through a __data
-pointer and the write is through an __idata pointer.
-ifDefGlobalAliasableByPtr and ifFromGlobalAliasableByPtr now return 1
-for an __idata pointer and an object in __data, and for an __xdata
-pointer and an object in __pdata. ifAnyUnrestrictedGetPointer has both
-conditions for a read through a pointer that follows a write to an
-object.
+In src/SDCCcse.c, cseBBlock() calls ifDefGlobalAliasableByPtr() and
+ifFromGlobalAliasableByPtr() at a pointer write to invalidate cached
+definitions of globals and expressions derived from globals. Both
+functions treat IPOINTER as disjoint from POINTER and FPOINTER (__xdata)
+as disjoint from PPOINTER (__pdata). In the second example above,
+cseBBlock() keeps the definition of a across "*ip = 5" and returns 3;
+the same happens for a __pdata object written through an __xdata
+pointer, and for expressions derived from those objects such as "a + 1".
 
-Adds tests/pointer-space-alias.c, which runs for mcs51 and on the host.
+Update ptrPseudoSymSafe() to return 0 when a read through a POINTER is
+followed by a write through an IPOINTER. The mcs51, ds390, and pic16
+callers of ptrPseudoSymSafe() invoke it only for reads through __data
+pointers, so the __pdata/__xdata pair cannot arise there. Update
+ifDefGlobalAliasableByPtr() and ifFromGlobalAliasableByPtr() to return 1
+for IPOINTER against POINTER and for FPOINTER against PPOINTER, matching
+the checks that ifAnyUnrestrictedGetPointer() and
+ifAnyUnrestrictedSetPointer() already perform in the opposite direction
+when a direct write to an object invalidates cached pointer accesses.
+These changes cover a pointer to the wider space aliasing an object in
+its subspace, and do not cover casts in the reverse direction (such as a
+__data pointer cast from the address of an __idata object).
+
+Add support/regression/tests/pointer-space-alias.c covering reads,
+stores, and derived expressions across __idata/__data and
+__xdata/__pdata pointer writes. Enable the test only for mcs51 and the
+host, as the memory-space inclusion is specific to mcs51 and four
+assertions fail on stm8 due to an unrelated stm8 port bug.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
@@ -81,7 +101,7 @@ index dcee002e4..a1a464f23 100644
  
  /*-------------------------------------------------------------------*/
 diff --git a/src/SDCCptropt.c b/src/SDCCptropt.c
-index d9d3ac7fe..f2d491272 100644
+index e758d459b..c69bb9e45 100644
 --- a/src/SDCCptropt.c
 +++ b/src/SDCCptropt.c
 @@ -386,6 +386,9 @@ ptrPseudoSymSafe (symbol * sym, iCode * dic)
@@ -96,22 +116,22 @@ index d9d3ac7fe..f2d491272 100644
            else if (IC_RESULT (ic))
 diff --git a/support/regression/tests/pointer-space-alias.c b/support/regression/tests/pointer-space-alias.c
 new file mode 100644
-index 000000000..d489d4c06
+index 000000000..9e2e8630d
 --- /dev/null
 +++ b/support/regression/tests/pointer-space-alias.c
 @@ -0,0 +1,196 @@
 +/** pointer-space-alias.c
-+    An object is read or written, the object is then written through a
-+    pointer to a memory space that includes the memory space of the
-+    object, and the value of the object is used. For mcs51, near data is
-+    a part of internal data, and paged data is a part of external data.
++    Tests aliasing when an object is read or written and then modified
++    through a pointer to an enclosing memory space. On mcs51, __data lies
++    within __idata and __pdata lies within __xdata.
 + */
 +
 +#include <testfwk.h>
 +
-+/* The memory spaces are those of mcs51, so the test runs for mcs51 and on
-+   the host. In readMember, readElement, readSum, and readPagedSum, the
-+   stm8 port stores the value of x through the pointer, and not 5. */
++/* These memory spaces belong to mcs51, so enable the test only for mcs51
++   and the host. On stm8, four assertions fail in readMember, readElement,
++   readSum, and readPagedSum due to an unrelated stm8 bug (in readMember,
++   stm8 stores x through the pointer instead of 5). */
 +#if defined (__SDCC_mcs51) || defined (PORT_HOST)
 +#define TEST_SPACES
 +#endif
@@ -123,13 +143,13 @@ index 000000000..d489d4c06
 +  unsigned char m;
 +};
 +
-+/* objects in near data, and a pointer to internal data */
++/* Objects in __data with an __idata pointer. */
 +__data struct n nst;
 +__data unsigned char arr[4];
 +__data unsigned char g, h, a;
 +unsigned char __idata *ip;
 +
-+/* objects in paged data, and a pointer to external data */
++/* Objects in __pdata with an __xdata pointer. */
 +__pdata unsigned char pg, pa;
 +unsigned char __xdata *xp;
 +

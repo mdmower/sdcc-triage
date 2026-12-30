@@ -1,55 +1,72 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 22 Dec 2026 02:12:08 -0800
-Subject: [PATCH] [local #0081] Do not declare a constexpr object with typeof
- or auto from a computed expression
+Subject: [PATCH] [local #0081] Clear constexpr flags for non-symbol operands
+ in typeofOp()
 
-The constexpr marker is kept in the type specifier, so an expression
-computed from a constexpr object inherits the marker through its type,
-as 'x + c' and 'x ? 4 : c' do. A compound literal with a constant
-initializer is constexpr implicitly, so 'x + (int){3}' has the marker
-too. typeofOp() copied the marker to the type that it returns, and an
-object declared with typeof or auto from such an expression was a
-constexpr object:
+SDCC tracks C23 constexpr objects with SPEC_CONSTEXPR in the type
+specifier, and marks compound literals that have constant initializers
+with SPEC_IMPLICIT_CONSTEXPR. Because these flags live in the type
+specifier, a non-constant expression computed from a constexpr object or
+such a compound literal (for example, "x + c", "x ? 4 : c", or
+"x + (int){3}") can inherit the constexpr flag in its result type.
+
+In src/SDCCast.c, typeofOp() computes the type for both typeof
+expressions and C23 auto declarations by copying the operand's type
+chain without clearing these flags. As a result, declaring an object
+with typeof or auto from a computed expression (here with a non-constant
+x) produces a constexpr object with a non-constant initializer:
 
     constexpr int c = 3;
     typeof (x + c) y = x;
     auto z = x + c;
 
-Both declarations got error 2, "Initializer element is not a constant
-expression", and an assignment to y or z got error 33. For a later use
-of z, constExprValue() did not get a value from the initializer, and
-the compiler stopped with SIGSEGV. 'sizeof (typeof (x + c))' got
-error 198.
+Both declarations fail with error 2 ("Initializer element is not a
+constant expression"), assigning to y or z fails with error 33
+(assignment to a constant), and "sizeof (typeof (x + c))" fails with
+error 198. Furthermore, although r17507 (the fix for bug #4145) guards
+constExprValue() and propagateConstExpr() so that those functions only
+read values from symbol nodes, a subsequent read of z is itself a symbol
+node carrying the propagated flag. That read passes the guards;
+constExprValue() then finds no constant value in the initializer and
+passes a null pointer on, crashing sdcc with SIGSEGV. Declarations
+using a constant-initialized compound literal, such as
+"typeof (x + (int){3}) y = x;" and "auto z = x + (int){3};", trigger the
+same fault even when no constexpr object is present.
 
-r17507 fixed the programs of bug #4145 with guards in constExprValue()
-and propagateConstExpr(), which these declarations do not reach.
+Clear SPEC_CONSTEXPR and SPEC_IMPLICIT_CONSTEXPR in typeofOp() when the
+resulting type is a plain specifier (IS_SPEC) and the operand is not a
+symbol node (IS_AST_SYM_VALUE). Declarations whose operand is a
+constexpr symbol itself, such as "typeof (c) y = x;", remain unchanged.
 
-typeofOp() now clears the marker unless its operand is a symbol.
-
-Adds tests/bug-4145-2.c and valdiag/tests/bug-4145-2.c. The regression
-test also checks expressions with compound literals, which
-tests/bug-4145.c does not have.
+Add support/regression/tests/bug-4145-2.c to test auto and typeof
+declarations from computed expressions, constexpr-object expressions,
+and compound-literal expressions (which
+support/regression/tests/bug-4145.c does not cover). Add
+support/valdiag/tests/bug-4145-2.c to check that non-constant
+expressions built from a constexpr object are still rejected where C
+requires a constant expression, while typeof, auto, and
+"sizeof (typeof (x + c))" compile without diagnostics.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCast.c                         |   7 +
- support/regression/tests/bug-4145-2.c | 193 ++++++++++++++++++++++++++
+ support/regression/tests/bug-4145-2.c | 191 ++++++++++++++++++++++++++
  support/valdiag/tests/bug-4145-2.c    |  52 +++++++
- 3 files changed, 252 insertions(+)
+ 3 files changed, 250 insertions(+)
  create mode 100644 support/regression/tests/bug-4145-2.c
  create mode 100644 support/valdiag/tests/bug-4145-2.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index b0595867e..c4f880917 100644
+index 3779d0993..d3f7f0784 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -7640,6 +7640,13 @@ typeofOp (ast *tree)
+@@ -7633,6 +7633,13 @@ typeofOp (ast *tree)
    SPEC_SCLS (spec_type) = 0;
    SPEC_STAT (spec_type) = 0;
    SPEC_EXTR (spec_type) = 0;
-+  /* A value computed from a constexpr object can inherit the object's marker
-+     through its type. That does not make what is declared here constexpr. */
++  /* Non-symbol expressions can carry constexpr flags inherited from an
++     operand's type specifier. Do not propagate them into a declaration. */
 +  if (IS_SPEC (type) && !IS_AST_SYM_VALUE (tree))
 +    {
 +      SPEC_CONSTEXPR (spec_type) = 0;
@@ -60,16 +77,14 @@ index b0595867e..c4f880917 100644
  
 diff --git a/support/regression/tests/bug-4145-2.c b/support/regression/tests/bug-4145-2.c
 new file mode 100644
-index 000000000..d13a3c2e4
+index 000000000..f72fef6fe
 --- /dev/null
 +++ b/support/regression/tests/bug-4145-2.c
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,191 @@
 +/* bug-4145-2.c
-+   An expression computed from a C23 constexpr object, or from a compound
-+   literal that has a constant initializer, inherits the internal constexpr
-+   marker of the object through its type. The compiler took such an
-+   expression for the object, and it took what auto or typeof declares from
-+   the expression for a constexpr object.
++   Test expressions computed from C23 constexpr objects or compound
++   literals with constant initializers, along with auto and typeof
++   declarations taking their type from those expressions.
 + */
 +
 +#include <testfwk.h>
@@ -259,14 +274,14 @@ index 000000000..d13a3c2e4
 +}
 diff --git a/support/valdiag/tests/bug-4145-2.c b/support/valdiag/tests/bug-4145-2.c
 new file mode 100644
-index 000000000..2f2284afe
+index 000000000..c5daeb423
 --- /dev/null
 +++ b/support/valdiag/tests/bug-4145-2.c
 @@ -0,0 +1,52 @@
 +/* bug-4145-2.c
-+   An expression computed from a constexpr object and a run-time value is not
-+   a constant expression, and what is declared with its type is not a
-+   constexpr object.
++   Check that expressions combining a C23 constexpr object with a run-time
++   value are rejected in constant-expression contexts, while typeof and
++   auto declarations from those expressions compile without diagnostics.
 + */
 +
 +#ifdef __SDCC

@@ -1,32 +1,51 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 2 Dec 2026 10:41:01 -0800
-Subject: [PATCH] [local #0045] Keep an unsigned int or long literal unsigned
- for &, |, and ^
+Subject: [PATCH] [local #0045] Preserve unsignedness of int-or-wider literals
+ for &, |, ^
 
-For '&', '|', and '^' with a literal right operand that has the size of
-the left operand, syncLitSignedness() gives the literal the signedness
-of the left operand. With a signed left operand of int size or larger,
-an unsigned literal became signed, and computeType() gave the result
-the signed type. C converts the signed operand to the unsigned type, so
-the result is unsigned. The bits of the result were right, and its
-value was wrong in a comparison, a right shift, a division, or a
-conversion to a wider type.
+For '&', '|', and '^', decorateType() in src/SDCCast.c moves a literal
+operand on either side to the right and calls syncLitSignedness(). When
+the literal has the same size as the left operand, syncLitSignedness()
+copies SPEC_USIGN from LTYPE to RTYPE so computeType() in
+src/SDCCsymt.c can avoid a cast. For an unsigned left operand and a
+signed literal, making the literal unsigned matches C's usual arithmetic
+conversions. For a signed left operand of int size or larger (short,
+int, long, or long long) and an unsigned literal of the same size,
+however, copying SPEC_USIGN turns the literal signed. Both operands are
+then signed, so computeType() types the bitwise expression as signed
+instead of unsigned. Although the resulting bit pattern is right, any
+subsequent operation that depends on signedness produces the wrong
+value, including comparisons, right shifts, divisions, and conversions
+to wider types.
+
+For example, on a target with 16-bit int:
 
     volatile int vi = -1;
 
-    int a = (vi & 0xff00u) >> 8;    /* 0xffff, and 0x00ff is correct */
-    int b = (vi & 0xf000u) > 0;     /* 0, and 1 is correct */
-    long c = vi & 0xf000u;          /* 0xfffff000, and 0xf000 is correct */
+    int a = (vi & 0xff00u) >> 8;    /* 0xffff instead of 0x00ff */
+    int b = (vi & 0xf000u) > 0;     /* 0 instead of 1 */
+    long c = vi & 0xf000u;          /* 0xfffff000 instead of 0xf000 */
 
-A hexadecimal constant that does not fit in int, such as 0xff00, is
-unsigned without a suffix and had the same fault.
+Hexadecimal constants that exceed the range of int, such as 0xff00 on a
+16-bit target, are unsigned even without a u suffix and fail in the same
+way.
 
-An unsigned literal of int size or larger now stays unsigned. A signed
-literal still becomes unsigned for an unsigned left operand, as C
-converts it.
+Return early from syncLitSignedness() when the right-hand literal is
+unsigned and has size at least INTSIZE, leaving SPEC_USIGN intact so
+computeType() produces the unsigned result type. Signed literals with an
+unsigned left operand still adopt the left operand's unsignedness, and
+char-sized literals remain handled by the existing check from the commit
+for local #0031. As a trade-off, expressions such as "(j & 7UL) >= 6UL"
+on a signed long j no longer carry a cast from signed to unsigned long
+that generalized constant propagation can narrow to 8 bits; those
+comparisons compile at full width, as they already do when j is unsigned
+long.
 
-Adds regression test bitwise-unsigned-const.c.
+Add support/regression/tests/bitwise-unsigned-const.c covering '&', '|',
+and '^' on signed int, short, long, and long long objects with unsigned
+constants (including unsuffixed hex constants), along with control cases
+for signed constants and unsigned objects.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
@@ -36,16 +55,16 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/bitwise-unsigned-const.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 43e9622de..9d8778e65 100644
+index 551c7a44c..7b7bb2d85 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
-@@ -4490,6 +4490,12 @@ syncLitSignedness (ast *tree, RESULT_TYPE resultType)
+@@ -4492,6 +4492,12 @@ syncLitSignedness (ast *tree, RESULT_TYPE resultType)
          return;
      }
  
-+  /* The usual arithmetic conversions convert a signed operand of int size
-+     or larger to the unsigned type of that size, so an unsigned literal
-+     stays unsigned, and computeType() gives an unsigned result. */
++  /* At int size or larger, usual arithmetic conversions convert a signed
++     left operand to unsigned. Leave an unsigned literal unsigned so
++     computeType() gives the expression an unsigned type. */
 +  if (getSize (RTYPE (tree)) >= INTSIZE && SPEC_USIGN (RTYPE (tree)))
 +    return;
 +
@@ -54,14 +73,14 @@ index 43e9622de..9d8778e65 100644
  
 diff --git a/support/regression/tests/bitwise-unsigned-const.c b/support/regression/tests/bitwise-unsigned-const.c
 new file mode 100644
-index 000000000..5298f7988
+index 000000000..37f72920c
 --- /dev/null
 +++ b/support/regression/tests/bitwise-unsigned-const.c
 @@ -0,0 +1,163 @@
 +/* bitwise-unsigned-const.c
-+   The bitwise operators &, |, and ^ between a signed object and an
-+   unsigned constant of the same size. The usual arithmetic conversions
-+   convert the object to the unsigned type, and the result is unsigned.
++   Test bitwise &, |, and ^ combining a signed operand with a same-sized
++   unsigned constant, where usual arithmetic conversions make the result
++   unsigned.
 + */
 +
 +#include <testfwk.h>
@@ -116,27 +135,27 @@ index 000000000..5298f7988
 +  ASSERT (((vi & 0xf000u) % 7) == 1);
 +  ASSERT (((vi & 0xff00u & 0xf000u) >> 4) == 0x0f00);
 +
-+  /* a hexadecimal constant that does not fit in int is unsigned */
++  /* Unsuffixed hex literals outside the range of signed int are unsigned. */
 +  ASSERT (((vi & 0xff00) >> 8) == 0x00ff);
 +  ASSERT ((vmin & 0x8000) > 0);
 +
-+  /* an object that is not volatile */
++  /* Test non-volatile int operands, including a function parameter. */
 +  ASSERT (((ni & 0xf000u) >> 4) == 0x0f00);
 +  ASSERT ((ni ^ 0x0fffu) > 0);
 +  ASSERT (shiftParam (-1) == 0x0f00);
 +
-+  /* a short object */
++  /* Test a volatile short operand. */
 +  ASSERT (((vs & 0xf000u) >> 4) == 0x0f00);
 +  ASSERT ((vs & 0xf000u) > 0);
 +
-+  /* the result as a long */
++  /* Verify zero-extension when the bitwise result widens to long. */
 +  l = vi & 0xf000u;
 +  ASSERT (l == 0xf000L);
 +  ASSERT (retAnd () == 0xf000L);
 +  ASSERT (passLong (vi & 0xf000u) == 0xf000L);
 +  ASSERT (passLong (vi ^ 0x0fffu) > 0);
 +
-+  /* the result in the size of the object or in 8 bits */
++  /* Store the expression result into int and unsigned char variables. */
 +  i = (vi & 0xf000u) >> 4;
 +  ASSERT (i == 0x0f00);
 +  c = (vi & 0xff00u) >> 8;
@@ -176,7 +195,7 @@ index 000000000..5298f7988
 +#endif
 +}
 +
-+/* A local object with a value that the compiler can propagate */
++/* Non-volatile locals hold values known at compile time. */
 +void
 +testKnownValue (void)
 +{
@@ -191,7 +210,7 @@ index 000000000..5298f7988
 +  ASSERT ((l ^ 0x0ffffffful) > 0);
 +}
 +
-+/* A signed constant does not make the result unsigned. */
++/* Signed operands combined with signed constants keep a signed type. */
 +void
 +testSignedConst (void)
 +{
@@ -206,7 +225,7 @@ index 000000000..5298f7988
 +  ASSERT (IS_INT (vi ^ 0x0fff));
 +}
 +
-+/* An unsigned object and a negative constant */
++/* Unsigned operands combined with negative constants stay unsigned. */
 +void
 +testUnsignedObject (void)
 +{

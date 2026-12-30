@@ -1,45 +1,65 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 11 Nov 2026 17:16:16 -0800
-Subject: [PATCH] [local #0008] The address of an element of a nested array of
- function pointers is a pointer to the element
+Subject: [PATCH] [local #0008] Fix address type of function-pointer array
+ elements
 
-For an array of function pointers that is an array element, a structure
-member, or the target of a pointer, geniCodeArray gives the operand for
-an element the type of the array and marks it with aggr2ptr.
-geniCodeRValue and geniCodeCall read the element through an operand of
-that type. geniCodeAddressOf made a pointer to the type of the operand,
-so '&a[i][j]' was a pointer to the array.
+When an array of function pointers is an element of another array, a
+struct member, or the target of a pointer, geniCodeArray() in
+src/SDCCicode.c gives the iTemp for an element the type of the array
+instead of the element's function-pointer type and sets aggr2ptr on
+that operand. This representation comes from the
+IS_ARRAY (ltype) && IS_FUNCPTR (ltype->next) case added in r9456 for
+bug #2455, and geniCodeRValue() and geniCodeCall() expect an
+array-typed operand when reading the element. geniCodeAddressOf(),
+however, does not unwrap the array type. Its initial shortcut applies
+only to pointer-type iTemps (so the commit for bug #2691, which handles
+nested arrays of object pointers in that branch, does not affect these
+array-typed operands), and the remainder of the function builds a
+pointer to optype. Taking the address of an element, such as
+"&fp[i][j]", therefore yields a pointer to the array instead of a
+pointer to the function-pointer element.
 
-Arithmetic on such an address was scaled by the size of the array, and
-the difference of two such addresses was divided by it. '(&a[i][j])[k]'
-also had the type of the array. A read or a call used the address of
-that element in place of the pointer that is stored there, and the
-compiler rejected a comparison of that element with a function with
-error 78.
+Because the address has type pointer to array, pointer arithmetic on
+the address scales by the size of the whole array (for
+"void (*fp[2][2]) (void)", "&fp[1][0] + 1" advances by a full row), and
+subtracting two such addresses divides by the array size. Subscripting
+the address, as in "(&fp[1][0])[k]", also gives an expression of array
+type: a store to "(&fp[1][0])[1]" writes past the end of fp, a read
+evaluates to the element's address instead of the stored pointer, a
+call jumps to that address, and a comparison with a function is
+rejected with error 78 (incompatible types).
 
-geniCodeAddressOf now makes a pointer to the element type for these
-operands.
+In geniCodeAddressOf(), advance optype to optype->next when op is an
+iTemp with aggr2ptr set and an array optype, so the function builds a
+pointer to the element type instead of a pointer to the array.
+Addresses of an entire array or row, such as "&st.m" and "&fp[i]", do
+not have aggr2ptr set and still yield pointers to the array. Leave
+geniCodeArray(), geniCodeRValue(), and geniCodeCall() unchanged.
 
-Adds tests/funptr-array-address.c.
+Add support/regression/tests/funptr-array-address.c covering stores,
+pointer arithmetic, pointer subtraction, loads, and indirect calls
+through element addresses of nested, struct-member, and pointed-to
+arrays of function pointers.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCicode.c                               |   5 +
- .../regression/tests/funptr-array-address.c   | 101 ++++++++++++++++++
+ src/SDCCicode.c                               |   6 ++
+ .../regression/tests/funptr-array-address.c   | 100 ++++++++++++++++++
  2 files changed, 106 insertions(+)
  create mode 100644 support/regression/tests/funptr-array-address.c
 
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index ddaf28ee8..042a28fd3 100644
+index e6a16edd0..7d88f2ac6 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
-@@ -3058,6 +3058,11 @@ geniCodeAddressOf (operand *op)
+@@ -3058,6 +3058,12 @@ geniCodeAddressOf (operand *op)
  /*  return op; */
  /*     } */
  
-+  /* geniCodeArray gives an element of function pointer type the type
-+     of its array. The address is a pointer to the element. */
++  /* For function-pointer array elements, geniCodeArray() leaves the
++     array type on the aggr2ptr iTemp. Unwrap to the element type so
++     the result points to the element rather than the array. */
 +  if (IS_ITEMP (op) && op->aggr2ptr && IS_ARRAY (optype))
 +    optype = optype->next;
 +
@@ -48,17 +68,16 @@ index ddaf28ee8..042a28fd3 100644
    /* set the pointer depending on the storage class */
 diff --git a/support/regression/tests/funptr-array-address.c b/support/regression/tests/funptr-array-address.c
 new file mode 100644
-index 000000000..b921b785d
+index 000000000..de34405cc
 --- /dev/null
 +++ b/support/regression/tests/funptr-array-address.c
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,100 @@
 +/* funptr-array-address.c
-+   The address of an element of an array of function pointers had the type
-+   pointer to the array when the array was itself an array element, a struct
-+   member, or the target of a pointer. The compiler scaled arithmetic on
-+   such an address by the size of the array. It also took the element at
-+   an index from such an address for an array, so that a read or a call
-+   used the address of the element instead of the pointer stored there.
++   Tests taking the address of an element in an array of function pointers
++   when that array is nested in another array, a struct member, or reached
++   through a pointer. Checks stores, pointer arithmetic, pointer
++   subtraction, loads, and indirect calls through the resulting pointer to
++   element.
 + */
 +
 +#include <testfwk.h>
@@ -132,7 +151,7 @@ index 000000000..b921b785d
 +#endif
 +}
 +
-+/* The elements have the values that testStore gave them. */
++/* Read elements populated by testStore(), which must run first. */
 +void
 +testLoad (void)
 +{

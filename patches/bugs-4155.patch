@@ -1,28 +1,43 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Tue, 10 Nov 2026 01:53:15 -0800
-Subject: [PATCH] [bugs #4155] No warning 127 for a cast from an integer as
- wide as a generic pointer
+Subject: [PATCH] [bugs #4155] Limit warning 127 to integers smaller than a
+ generic pointer
 
-Warning 127 says that a non-pointer is cast to a generic pointer whose
-storage cannot be set. That is true for an integer narrower than the
-pointer, but uintptr_t holds all of a generic pointer including its storage
-byte, and the round trip through it is exactly what uintptr_t is for.
+On ports where GPTRSIZE > FARPTRSIZE, a generic object pointer carries
+an extra byte for the memory space it points into. In src/SDCCast.c,
+checkPtrCast() handles conversions from integers (other than a literal
+zero) to generic object pointers, emitting warning 88
+(W_LITERAL_GENERIC) for nonzero literals and warning 127
+(W_NONPTR2_GENPTR) for all other integers without inspecting the integer
+type's size. On mcs51, where a generic pointer is 3 bytes and uintptr_t
+is a 4-byte unsigned long, even an explicit cast from uintptr_t to
+void * triggers warning 127, although uintptr_t is large enough to hold
+all 3 bytes of the generic pointer.
 
-Keep the warning for narrower integers and for literals (warning 88), and
-keep diagnosing the conversion when it is done without a cast.
+Restrict warning 127 in checkPtrCast() to integer types whose size from
+getSize() is smaller than GPTRSIZE. For integer types with at least
+GPTRSIZE bytes, allow explicit casts without a diagnostic and emit
+warning 154 (W_INTEGRAL2PTR_NOCAST) instead of warning 127 for implicit
+conversions. Leave warning 88 unchanged for nonzero literals. Because
+the check compares type sizes in bytes, casts from long and long long
+are also accepted without warning 127 on mcs51, not only casts from
+uintptr_t and intptr_t.
 
-Adds valdiag/tests/bug-4155.c.
+Add support/valdiag/tests/bug-4155.c covering explicit casts from
+uintptr_t to void *, pointer round trips through uintptr_t, casts from
+unsigned char to void * on mcs51, and implicit conversions from
+uintptr_t to void *.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/SDCCast.c                    |  7 +++++-
- support/valdiag/tests/bug-4155.c | 38 ++++++++++++++++++++++++++++++++
- 2 files changed, 44 insertions(+), 1 deletion(-)
+ support/valdiag/tests/bug-4155.c | 39 ++++++++++++++++++++++++++++++++
+ 2 files changed, 45 insertions(+), 1 deletion(-)
  create mode 100644 support/valdiag/tests/bug-4155.c
 
 diff --git a/src/SDCCast.c b/src/SDCCast.c
-index 52aff56b0..43c3c082b 100644
+index 927394a61..092d26355 100644
 --- a/src/SDCCast.c
 +++ b/src/SDCCast.c
 @@ -3714,10 +3714,15 @@ checkPtrCast (sym_link *newType, sym_link *orgType, bool implicit, bool orgIsNul
@@ -36,7 +51,7 @@ index 52aff56b0..43c3c082b 100644
                          }
 +                      else if (implicit)
 +                        {
-+                          // an integer as wide as a generic pointer (uintptr_t) carries the storage itself
++                          // The integer can hold the storage byte, so only flag implicit conversions.
 +                          errors += werror (W_INTEGRAL2PTR_NOCAST);
 +                        }
                      }
@@ -44,15 +59,16 @@ index 52aff56b0..43c3c082b 100644
                      {
 diff --git a/support/valdiag/tests/bug-4155.c b/support/valdiag/tests/bug-4155.c
 new file mode 100644
-index 000000000..3d5fbf73a
+index 000000000..7f0d8c666
 --- /dev/null
 +++ b/support/valdiag/tests/bug-4155.c
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,39 @@
 +/* bug-4155.c
 +
-+   A cast from an integer to a generic pointer warned that the storage of the
-+   pointer cannot be set (warning 127) even for uintptr_t, which is wide
-+   enough to hold a generic pointer including its storage byte.
++   Check diagnostics for converting integers to generic object pointers.
++   Explicit casts from uintptr_t (including pointer round trips) produce no
++   warning, casts from smaller integer types warn on mcs51, and implicit
++   conversions warn on every port.
 + */
 +
 +#include <stdint.h>
@@ -72,7 +88,7 @@ index 000000000..3d5fbf73a
 +#endif
 +
 +#ifdef TEST3
-+/* An integer narrower than a generic pointer cannot say where it points. */
++/* On mcs51, unsigned char lacks room for a generic pointer's storage byte. */
 +void *h (unsigned char c)
 +{
 +  return (void *)c; /* WARNING(SDCC_mcs51) */
@@ -80,7 +96,7 @@ index 000000000..3d5fbf73a
 +#endif
 +
 +#ifdef TEST4
-+/* Without a cast the conversion still deserves a diagnostic. */
++/* Converting uintptr_t to void * without a cast produces a warning. */
 +void *i (uintptr_t u)
 +{
 +  return u; /* WARNING(SDCC) */ /* IGNORE(GCC) */

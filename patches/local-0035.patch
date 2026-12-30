@@ -1,29 +1,50 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 2 Dec 2026 16:11:34 -0800
-Subject: [PATCH] [local #0035] Multiply a constant that is subtracted from a
- pointer constant by the element size
+Subject: [PATCH] [local #0035] Scale integer constant subtracted from a
+ pointer constant
 
-geniCodeSubtract() returned the difference of two literal operands
-before the block that multiplies the right operand by the size of the
-type that the left operand points to. The compiler therefore subtracted
-an integer constant from a pointer constant as a number of bytes:
+In src/SDCCicode.c, geniCodeSubtract() checks for two literal operands
+and folds them directly with valMinus() before reaching the block that
+scales the right operand by the element size. As a result, subtracting
+an integer constant from a pointer constant subtracts a raw byte offset
+instead of scaling the integer by the size of the pointed-to type. On
+targets with a 2-byte int (with the second statement using mcs51
+__xdata):
 
     int *ip;
 
-    ip = (int *) 0xc000 - 0x100;    /* 0xbf00, and 0xbe00 is right */
-    *((unsigned int __xdata *) 0xca48 - 1) = 0x1234;    /* wrote to 0xca47 */
+    /* assigns 0xbf00 instead of 0xbe00 */
+    ip = (int *) 0xc000 - 0x100;
+    /* writes to 0xca47 instead of 0xca46 */
+    *((unsigned int __xdata *) 0xca48 - 1) = 0x1234;
 
-The addition was right, and so was a subtraction with an operand that
-is not a constant.
+Pointer addition is unaffected because geniCodeAdd() has no early
+literal-folding return, and subtracting an integer from a pointer works
+when either operand is not a constant.
 
-For a left operand that is a pointer, geniCodeSubtract() now returns
-the difference after the multiplication, as geniCodeAdd() does. The
-subtraction of a constant from a constant pointer to void now has
-warning 178 (size of void is taken as 1), which the addition has.
+Exclude pointer and array left operands from the early literal fold in
+geniCodeSubtract() so that constant operands enter the
+pointer-arithmetic block, where geniCodeMultiply() scales the right
+operand. Once the right operand is scaled, fold the two literals with
+valMinus() so the result remains a literal operand, matching
+geniCodeAdd().
 
-Adds tests/pointer-constant-subtract.c to the regression tests and to
-the valdiag tests.
+Routing constant operands through the pointer-arithmetic block applies
+the block's diagnostics to constant subtractions as well: subtracting an
+integer constant from a constant void * emits warning 178 ("size of void
+is taken as 1" after the commit for local #0028), matching void *
+addition, and a scaled product that overflows int (such as
+"(int *) 0xc000 - 0x4000" for a 2-byte int) emits warning 165 ("integer
+overflow in expression"), matching subtraction from a non-constant
+pointer.
+
+Add regression tests in
+support/regression/tests/pointer-constant-subtract.c covering constant
+pointer subtraction across types, integer signs, non-constant
+equivalents, and mcs51 memory spaces, and add a diagnostic test for
+constant void * subtraction in
+support/valdiag/tests/pointer-constant-subtract.c.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
@@ -35,7 +56,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/pointer-constant-subtract.c
 
 diff --git a/src/SDCCicode.c b/src/SDCCicode.c
-index 0ec3b9c34..ebd23a33b 100644
+index 541fdc84d..5f4dcdcbd 100644
 --- a/src/SDCCicode.c
 +++ b/src/SDCCicode.c
 @@ -2424,8 +2424,10 @@ geniCodeSubtract (operand * left, operand * right, RESULT_TYPE resultType)
@@ -44,8 +65,8 @@ index 0ec3b9c34..ebd23a33b 100644
  
 -  /* if they are both literal then we know the result */
 -  if (IS_LITERAL (letype) && IS_LITERAL (retype) && left->isLiteral && right->isLiteral)
-+  /* if they are both literal then we know the result. For a left */
-+  /* that is a pointer, the right is multiplied by the size first */
++  /* Fold literal operands directly unless left is a pointer or array;
++     pointer subtraction must scale right by the element size first. */
 +  if (IS_LITERAL (letype) && IS_LITERAL (retype) && left->isLiteral && right->isLiteral &&
 +      !IS_PTR (ltype) && !IS_ARRAY (ltype))
      return operandFromValue (valMinus (OP_VALUE (left), OP_VALUE (right), true), false);
@@ -65,13 +86,13 @@ index 0ec3b9c34..ebd23a33b 100644
          SPEC_OPTIONAL (resType->next) = false;
 diff --git a/support/regression/tests/pointer-constant-subtract.c b/support/regression/tests/pointer-constant-subtract.c
 new file mode 100644
-index 000000000..2360724e4
+index 000000000..20d27f183
 --- /dev/null
 +++ b/support/regression/tests/pointer-constant-subtract.c
 @@ -0,0 +1,129 @@
 +/** pointer-constant-subtract.c
-+    An integer constant that is subtracted from a pointer constant counts
-+    elements of the type that the pointer points to.
++    Verify that subtracting an integer constant from a pointer constant
++    scales the integer by the size of the pointed-to type.
 + */
 +
 +#include <testfwk.h>
@@ -79,7 +100,7 @@ index 000000000..2360724e4
 +#include <stdint.h>
 +
 +#ifdef __SDCC
-+/* warning 88 is for the cast of a literal to a generic pointer */
++/* Suppress warning 88 (W_LITERAL_GENERIC) when casting literals to generic pointers. */
 +#pragma disable_warning 88
 +#endif
 +
@@ -124,7 +145,7 @@ index 000000000..2360724e4
 +  ASSERT ((int *) BASE - 0x100 == (int *) BASE + -0x100);
 +}
 +
-+/* the types and the signs of the integer constant */
++/* Integer constant types, negative offsets, zero, and chained arithmetic. */
 +void
 +testConstant (void)
 +{
@@ -146,7 +167,7 @@ index 000000000..2360724e4
 +  ASSERT ((uintptr_t) ip == BASE - 0x20 * sizeof (int));
 +}
 +
-+/* the constants give the pointers that operands in objects give */
++/* Constant results match non-constant operands and pointer differences. */
 +void
 +testObject (void)
 +{
@@ -157,7 +178,7 @@ index 000000000..2360724e4
 +  ASSERT ((int *) BASE - ((int *) BASE - 0x10) == 0x10);
 +}
 +
-+/* pointers of 1 and 2 bytes to the memory spaces of mcs51 */
++/* Constant subtraction on 1- and 2-byte mcs51 memory-space pointers. */
 +void
 +testSpace (void)
 +{
@@ -178,7 +199,7 @@ index 000000000..2360724e4
 +#endif
 +}
 +
-+/* reads and writes through the pointers */
++/* Reads and writes through constant pointer subtraction on mcs51. */
 +void
 +testAccess (void)
 +{
@@ -200,19 +221,19 @@ index 000000000..2360724e4
 +}
 diff --git a/support/valdiag/tests/pointer-constant-subtract.c b/support/valdiag/tests/pointer-constant-subtract.c
 new file mode 100644
-index 000000000..fe9c252ab
+index 000000000..486db7529
 --- /dev/null
 +++ b/support/valdiag/tests/pointer-constant-subtract.c
 @@ -0,0 +1,21 @@
 +/* pointer-constant-subtract.c
 +
-+   An integer constant that is subtracted from a pointer constant gets the
-+   checks of an integer constant that is added. For a pointer to void the
-+   compiler warns that it takes the size of void as 1.
++   Subtracting an integer constant from a constant void * runs the same
++   pointer-arithmetic checks as addition and emits warning 178 for the
++   size of void.
 + */
 +
 +#ifdef __SDCC
-+/* warning 88 is for the cast of a literal to a generic pointer */
++/* Suppress warning 88 (W_LITERAL_GENERIC) when casting literals to generic pointers. */
 +#pragma disable_warning 88
 +#endif
 +

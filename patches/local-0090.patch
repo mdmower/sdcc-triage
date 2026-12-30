@@ -1,24 +1,73 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 23 Dec 2026 01:05:35 -0800
-Subject: [PATCH] [local #0090] Insert the cast for a use of a narrowed loop
- counter into the block of the use
+Subject: [PATCH] [local #0090] Fix eBBlock passed to prependCast() in
+ optimizeOpWidth()
 
-When optimizeOpWidth() gives a wide loop counter a 16-bit type, it
-inserts a cast to the old type before each other use of the counter. It
-gave prependCast() the block of the loop body for each use. For a use
-that is the first iCode of another block, addiCodeToeBBlock() made the
-cast the first iCode of the loop body. The loop body lost its own iCodes
-and continued with those of the other block. sdcc stopped with a
-segmentation fault when the use was after the loop, and it did not end
-when the use was before the loop.
+In src/SDCCopt.c, the wide loop counter optimization in
+optimizeOpWidth() narrows an unsigned loop counter wider than 16 bits
+to an unsigned 16-bit type when an array access in the loop body
+indexes by the counter. After changing the counter's type,
+optimizeOpWidth() walks the counter's uses in OP_USES. Any use other
+than the loop increment (inc), the multiplication (mul), a CAST, the
+loop comparison, or an assignment to a variable gets a CAST back to the
+original wide type via prependCast (uic, IC_LEFT (ic), oldcountertype,
+ebbs[i + 1]). Passing ebbs[i + 1] (the loop body's eBBlock) fails when
+uic is the first iCode of a different eBBlock. prependCast() calls
+addiCodeToeBBlock() in src/SDCCBBlock.c to link the new CAST before
+uic; when uic has no preceding iCode (ip->prev is null),
+addiCodeToeBBlock() also sets the passed eBBlock's sch pointer to the
+new CAST. Because optimizeOpWidth() passes ebbs[i + 1], the loop body's
+sch is redirected to the CAST followed by the other eBBlock's iCodes:
+the loop body loses its own iCodes, while the other eBBlock still
+begins at uic without the cast.
 
-The cast goes to the block that starts with the use.
+The failure depends on where the use lies. When the use is after the
+loop, sdcc crashes with SIGSEGV (for example, on mcs51, stm8, and z80):
 
-The test loop-counter-use-after-loop.c has two functions with a sum of
-the counter and a constant as the first operation after an if statement
-behind the loop. The test does not have the form with the use before the
-loop, because a compiler with the fault does not end for it.
+    uint32_t buf[4];
+    uint32_t sumAfterLoop (uint8_t first, uint8_t c)
+    {
+      uint32_t i;
+      for (i = first; i < 4; i++)
+        buf[i] = 7;
+      if (c)
+        return i + 5;
+      return 0;
+    }
+
+Here "i + 5" is the first iCode of the eBBlock following the branch on
+c.
+
+When the use is before the loop, sdcc can fail to terminate. For
+example, on mcs51 with the default options or with --model-large
+--stack-auto, compilation does not finish (under --model-large alone,
+sdcc compiles the function):
+
+    void f (uint8_t a, uint8_t c)
+    {
+      uint32_t i = a;
+      if (c)
+        g = i + 5;
+      for (; i < 4; i++)
+        buf[i] = 7;
+    }
+
+Before calling prependCast() for a counter use, search ebbs[] for an
+eBBlock whose first iCode (sch) is uic and pass that eBBlock instead of
+ebbs[i + 1]. When uic is not the first iCode of any eBBlock,
+addiCodeToeBBlock() leaves sch untouched, so falling back to
+ebbs[i + 1] has no effect. Passing the matching eBBlock preserves the
+16-bit counter for these loops instead of suppressing narrowing
+whenever a use falls outside the loop body.
+
+Add support/regression/tests/loop-counter-use-after-loop.c with two
+cases where "i + 5" is the first operation inside an if statement after
+the loop: returning the sum (sumAfterLoop()) and storing the sum to a
+global (storeAfterLoop()). Omit the before-loop form from the
+regression test because the test harness limits simulation time rather
+than compile time, so an unpatched compiler would never finish
+compiling the test.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
@@ -28,16 +77,16 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/regression/tests/loop-counter-use-after-loop.c
 
 diff --git a/src/SDCCopt.c b/src/SDCCopt.c
-index 1e2031421..28360fd36 100644
+index e172e2837..d0f3997d7 100644
 --- a/src/SDCCopt.c
 +++ b/src/SDCCopt.c
-@@ -2806,8 +2806,14 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
+@@ -2808,8 +2808,14 @@ optimizeOpWidth (eBBlock ** ebbs, int count)
                    continue;
                  }
  
 -              // Need to insert cast.
 -              prependCast (uic, IC_LEFT (ic), oldcountertype, ebbs[i + 1]);
-+              // Need to insert cast. A use outside of the loop body can be the first iCode of another block.
++              // Need to insert cast. When uic starts an eBBlock, prependCast() updates the passed block's sch.
 +              eBBlock *uebb = ebbs[i + 1];
 +
 +              for (int j = 0; j < count; j++)
@@ -50,14 +99,14 @@ index 1e2031421..28360fd36 100644
            // Insert cast for comparison.
 diff --git a/support/regression/tests/loop-counter-use-after-loop.c b/support/regression/tests/loop-counter-use-after-loop.c
 new file mode 100644
-index 000000000..c0e9fbcca
+index 000000000..ca5816b44
 --- /dev/null
 +++ b/support/regression/tests/loop-counter-use-after-loop.c
 @@ -0,0 +1,63 @@
 +/* loop-counter-use-after-loop.c
-+   A loop counter that is wider than 16 bits gets a 16-bit type, and each
-+   other use of the counter gets a conversion to the wide type before it.
-+   Such a use can be the first operation of a block after the loop.
++   Narrowing a 32-bit loop counter inserts a widening cast before each
++   remaining use. Verify cases where that use starts a basic block
++   after the loop.
 + */
 +
 +#include <testfwk.h>
@@ -67,7 +116,7 @@ index 000000000..c0e9fbcca
 +static uint32_t buf[4];
 +static uint32_t g;
 +
-+/* The sum with the counter is the first operation after the test of c. */
++/* Return i + 5 as the first operation inside if (c) after the loop. */
 +static uint32_t
 +sumAfterLoop (uint8_t first, uint8_t c)
 +{
@@ -80,7 +129,7 @@ index 000000000..c0e9fbcca
 +    return 0;
 +}
 +
-+/* The sum is assigned to a variable. */
++/* Store i + 5 to g as the first operation inside if (c) after the loop. */
 +static void
 +storeAfterLoop (uint8_t first, uint8_t c)
 +{

@@ -1,55 +1,82 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Matt Mower <mdmower@cmphys.com>
 Date: Wed, 2 Dec 2026 11:06:32 -0800
-Subject: [PATCH] [bugs #2641] Accept address constants with casts and offsets
- in static initializers
+Subject: [PATCH] [bugs #2641] Evaluate general address constants in pointer
+ initializers
 
-For a pointer whose initial value is data, initPointer() and
-initValPointer() accept a list of expression forms, and initPointer()
-reported error 2 (initializer element is not a constant expression) for
-every other initializer. The list does not have the forms of these
-initializers, among others:
+When emitting static initialization data for a pointer, initPointer()
+and initValPointer() in src/SDCCglue.c recognize only a fixed list of
+expression shapes (such as a constExprValue() result, a symbol plus or
+minus a literal, the address of a symbol, array element, or struct
+member, or a cast around one of those forms) and reject everything else
+with error 2 (E_CONST_EXPECTED). Valid C11 address constants (C11 6.6
+paragraphs 7 and 9) outside that list fail to compile, including:
 
     struct s { unsigned char a; unsigned char b[4]; } st;
     unsigned char buf[8], rows[2][3];
 
     void *v = &st + 1;
+    void *u = (void *)(st.b + 1);
     unsigned char *p = (unsigned char *)buf + 3;
     unsigned char *q = &buf[1] + 1;
-    unsigned char *r = st.b + 1;
     unsigned char *t = rows[1];
 
-Each of these is an address constant (C11 6.6 paragraphs 7 and 9). On
-mcs51 the error occurred for const objects in every model and for
-initialized objects in xdata. On stm8 and z80 it occurred for objects
-at file scope.
+On mcs51, this error occurs for const objects in every memory model and
+for initialized objects in xdata (under --model-small, startup code
+computes initial values for near data). On stm8 and z80, the error
+occurs at file scope.
 
-For an initializer that the list does not have, initPointer() now calls
-valForAddrConst(). Its helper addrConstBase() reduces the expression to
-an object with static storage duration or a constant address, and an
-offset in bytes. It accepts pointer casts, + and - with an integer
-constant, &, *, [], ., and ->. The value has the type of the
-expression, and a generic pointer gets the pointer type of the object's
-memory. Initializers in the forms of the list give the same data as
-before.
+Separately, valForArray() and valForStructElem() in src/SDCCval.c fail
+to return NULL when a recursive lookup on an operator operand does not
+produce a value or symbol, and instead read a symbol from an operator or
+literal AST node. That dereference crashes the compiler with SIGSEGV on
+address constants such as "&(sa + 2)->b[1]", "&(sa + 1)[1].a", and
+"&((struct s __xdata *)0xc000 + 1)->a" (where sa is an array of
+structs), as well as on non-constant initializers such as "&sa[i].a"
+with a variable i.
 
-valForArray() and valForStructElem() read a symbol from a node that is
-an operator or a literal when they did not find the address of the
-operand. The compiler crashed for &(sa + 2)->b[1], &(sa + 1)[1].a, and
-&((struct s *)0x1200 + 1)->a, which are address constants, and for
-&sa[i].a with a variable i. Both functions now return NULL for such an
-operand. The three constants get their values, and the fourth
-initializer gets error 2.
+Add valForAddrConst() and its recursive helper addrConstBase() in
+src/SDCCglue.c, and call valForAddrConst() from initPointer() when
+toType is a pointer and the existing checks return NULL. Have
+addrConstBase() reduce an address constant to a base (a
+static-storage-duration object or an integer constant cast to a pointer)
+and a byte offset, supporting pointer casts, '+' and '-' with an integer
+constant, '&', '*', '[]', '.', and '->'. Reject expressions that read an
+object, reference an automatic object, or reference a function, so
+initPointer() still reports E_CONST_EXPECTED for those expressions (such
+as a function plus an offset). For pointer arithmetic on void *, emit
+warning 178 (W_SIZEOF_VOID) and take the element size as 1, matching the
+commit for local #0028.
 
-Adds tests/bug-2641.c to the regression tests and to the valdiag tests.
-Enables the program of tests/bug-2747.c, whose initializer is the
-address of a row of an array that is a struct member (bug #2747).
+Have valForAddrConst() keep the expression's type, resolve generic
+pointers (GPOINTER) to the pointer type of the base object's memory
+(CPOINTER for code memory, or the segment's pointer type), copy
+SPEC_OCLS from the base object, and record string literal symbols
+(isstrlit) so those literals are emitted. Leave already-supported
+initializer forms on the existing initPointer() and initValPointer()
+paths, restrict the fallback to pointer targets, and leave
+pic16_initPointer() in src/pic16/glue.c unchanged.
+
+Return NULL in valForArray() and valForStructElem() in src/SDCCval.c
+when an operator operand fails to resolve to a value or symbol, so valid
+forms such as "&(sa + 2)->b[1]" fall through to valForAddrConst() and
+non-constant forms such as "&sa[i].a" report error 2 instead of
+crashing.
+
+Add regression coverage in support/regression/tests/bug-2641.c for these
+address-constant forms across xdata, near data, code memory, string
+literals, and constant addresses, and add diagnostic checks in
+support/valdiag/tests/bug-2641.c for non-constant pointer initializers
+(including "&sa[idx].a"). Enable the reproducer in
+support/regression/tests/bug-2747.c (a struct-member array row
+initializer hitting the same bug, bug #2747) and replace its placeholder
+assertion with a pointer comparison.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/SDCCglue.c                      | 147 ++++++++++++++++++++++++
+ src/SDCCglue.c                      | 149 ++++++++++++++++++++++++
  src/SDCCval.c                       |   4 +
- support/regression/tests/bug-2641.c | 172 ++++++++++++++++++++++++++++
+ support/regression/tests/bug-2641.c | 170 ++++++++++++++++++++++++++++
  support/regression/tests/bug-2747.c |   4 +-
  support/valdiag/tests/bug-2641.c    |  48 ++++++++
  5 files changed, 372 insertions(+), 3 deletions(-)
@@ -57,18 +84,19 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  create mode 100644 support/valdiag/tests/bug-2641.c
 
 diff --git a/src/SDCCglue.c b/src/SDCCglue.c
-index f813f69d9..e726fa589 100644
+index cc8f116db..d202f97d3 100644
 --- a/src/SDCCglue.c
 +++ b/src/SDCCglue.c
-@@ -540,6 +540,149 @@ initValPointer (ast *expr)
+@@ -540,6 +540,151 @@ initValPointer (ast *expr)
    return NULL;
  }
  
 +/*-----------------------------------------------------------------*/
-+/* addrConstBase - returns the object or the constant address that */
-+/*                 an address constant is computed from, and adds  */
-+/*                 the distance from it in bytes to *offset. With  */
-+/*                 lvalue, expr is the object at the address       */
++/* addrConstBase - reduces an address constant to its base object  */
++/*                 or constant address and adds the byte offset    */
++/*                 to *offset, returning NULL on failure. When     */
++/*                 lvalue is true, expr designates an object;      */
++/*                 when false, expr is a pointer value.            */
 +/*-----------------------------------------------------------------*/
 +static ast *
 +addrConstBase (ast *expr, bool lvalue, long *offset)
@@ -80,16 +108,17 @@ index f813f69d9..e726fa589 100644
 +  if (!expr || !expr->ftype)
 +    return NULL;
 +
-+  /* an array is an object, and its value is the address of its first
-+     element. The sum of an array and an integer has the type of the array */
++  /* An array decays to the address of its first element, so treat it as an
++     lvalue. Exclude '+' and '-' because SDCC gives array + integer an array
++     type even though the result is a pointer value, not an object. */
 +  if (IS_ARRAY (expr->ftype) && !(IS_AST_OP (expr) && (expr->opval.op == '+' || expr->opval.op == '-')))
 +    lvalue = true;
 +
-+  /* an integer constant that was cast to a pointer */
++  /* Accept an integer literal cast to a pointer as a constant address. */
 +  if (IS_AST_LIT_VALUE (expr))
 +    return (!lvalue && IS_PTR (expr->ftype)) ? expr : NULL;
 +
-+  /* an object with static storage duration */
++  /* Accept an object with static storage duration as a base lvalue. */
 +  if (IS_AST_SYM_VALUE (expr))
 +    {
 +      if (!lvalue || IS_FUNC (expr->ftype) ||
@@ -121,7 +150,7 @@ index f813f69d9..e726fa589 100644
 +    case '+':
 +    case '-':
 +    case '[':
-+      /* a pointer and an integer constant */
++      /* Handle pointer arithmetic or subscripting with an integer constant. */
 +      if (lvalue != (expr->opval.op == '[') || !expr->right ||
 +          !IS_AST_LIT_VALUE (expr->right) || !IS_INTEGRAL (expr->right->ftype) ||
 +          !(IS_PTR (expr->left->ftype) || IS_ARRAY (expr->left->ftype)))
@@ -132,7 +161,7 @@ index f813f69d9..e726fa589 100644
 +      if (IS_VOID (expr->left->ftype->next))
 +        {
 +          werrorfl (expr->filename, expr->lineno, W_SIZEOF_VOID);
-+          size = 1; /* the size of void in GNU C */
++          size = 1; /* GNU C treats void as size 1 */
 +        }
 +      if (!size)
 +        return NULL;
@@ -155,9 +184,9 @@ index f813f69d9..e726fa589 100644
 +}
 +
 +/*-----------------------------------------------------------------*/
-+/* valForAddrConst - returns the value of an address constant that */
-+/*                   is the address of an object or a constant     */
-+/*                   address, plus or minus a constant             */
++/* valForAddrConst - builds a value for an address constant (an    */
++/*                   object or constant address with a constant    */
++/*                   byte offset), or returns NULL on failure.     */
 +/*-----------------------------------------------------------------*/
 +static value *
 +valForAddrConst (ast *expr)
@@ -188,7 +217,7 @@ index f813f69d9..e726fa589 100644
 +      return valCastLiteral (type, (double) addr, addr);
 +    }
 +
-+  /* a generic pointer gets the pointer type of the object's memory */
++  /* Resolve a generic pointer to the base object's address space. */
 +  if (IS_GENPTR (type))
 +    DCL_TYPE (type) = (SPEC_SCLS (base->etype) == S_CODE) ? CPOINTER : PTR_TYPE (SPEC_OCLS (base->etype));
 +
@@ -199,9 +228,9 @@ index f813f69d9..e726fa589 100644
 +    SNPRINTF (val->name, sizeof (val->name), "(%s + %ld)", AST_SYMBOL (base)->rname, offset);
 +  val->type = type;
 +  val->etype = getSpec (val->type);
-+  /* the segment of the object, as the value for the address of a symbol has it */
++  /* Record the base object's segment so initializer emission can inspect it. */
 +  SPEC_OCLS (val->etype) = SPEC_OCLS (base->etype);
-+  /* a string literal has to be emitted too */
++  /* Retain the string literal symbol so the literal is emitted as well. */
 +  if (AST_SYMBOL (base)->isstrlit)
 +    val->sym = AST_SYMBOL (base);
 +  return val;
@@ -210,11 +239,11 @@ index f813f69d9..e726fa589 100644
  /*-----------------------------------------------------------------*/
  /* initPointer - pointer initialization code massaging             */
  /*-----------------------------------------------------------------*/
-@@ -607,6 +750,10 @@ initPointer (initList *ilist, sym_link *toType, int showError)
+@@ -607,6 +752,10 @@ initPointer (initList *ilist, sym_link *toType, int showError)
    if (val)
      return val;
  
-+  /* every other form of address constant */
++  /* Fall back to the general address-constant evaluator for pointer targets. */
 +  if (IS_PTR (toType) && (val = valForAddrConst (expr)))
 +    return val;
 +
@@ -222,10 +251,10 @@ index f813f69d9..e726fa589 100644
      {
        if (expr)
 diff --git a/src/SDCCval.c b/src/SDCCval.c
-index d80a451d6..b0992f0a8 100644
+index c86d101c6..50ac37c4e 100644
 --- a/src/SDCCval.c
 +++ b/src/SDCCval.c
-@@ -3974,6 +3974,8 @@ valForArray (ast * arrExpr)
+@@ -3975,6 +3975,8 @@ valForArray (ast * arrExpr)
          }
        else
          return NULL;
@@ -234,7 +263,7 @@ index d80a451d6..b0992f0a8 100644
      }
    else if (!IS_AST_SYM_VALUE (arrExpr->left))
      return NULL;
-@@ -4069,6 +4071,8 @@ valForStructElem (ast * structT, ast * elemT)
+@@ -4070,6 +4072,8 @@ valForStructElem (ast * structT, ast * elemT)
          }
        else
          return NULL;
@@ -245,16 +274,14 @@ index d80a451d6..b0992f0a8 100644
    if (!IS_AST_SYM_VALUE (elemT))
 diff --git a/support/regression/tests/bug-2641.c b/support/regression/tests/bug-2641.c
 new file mode 100644
-index 000000000..9c147dce3
+index 000000000..d8e7097e9
 --- /dev/null
 +++ b/support/regression/tests/bug-2641.c
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,170 @@
 +/* bug-2641.c
-+   Address constants as initializers of pointers whose initial values are
-+   data, in forms that initPointer() does not list, such as &s + 1,
-+   (char *)array + 3, &array[1] + 1, s.member + 1, and a row of a
-+   two-dimensional array. The compiler reported that they are not
-+   constant, and three of them crashed it.
++   Static pointer initializers using general address constants, including
++   casts, integer offsets, array elements, struct members, rows of
++   multidimensional arrays, string literals, and constant addresses.
 + */
 +
 +#include <testfwk.h>
@@ -280,7 +307,7 @@ index 000000000..9c147dce3
 +unsigned char inData[3];
 +const unsigned char fixed[4] = {10, 11, 12, 13};
 +
-+/* the forms of the ticket */
++/* Pointer-to-struct and member-array offsets assigned to void *. */
 +void *v1 = &st + 1;
 +void *v2 = (void *)(st.b + 1);
 +void *v3 = (st.b + 1);
@@ -446,15 +473,15 @@ index 1295a86a8..5268012f5 100644
  }
 diff --git a/support/valdiag/tests/bug-2641.c b/support/valdiag/tests/bug-2641.c
 new file mode 100644
-index 000000000..cc6816878
+index 000000000..d39ec9775
 --- /dev/null
 +++ b/support/valdiag/tests/bug-2641.c
 @@ -0,0 +1,48 @@
 +/* bug-2641.c
 +
-+   An initializer that reads an object is not an address constant, and an
-+   object with static storage duration cannot have it. The initializer of
-+   TEST5 crashed the compiler.
++   Static pointer initializers that read an object, use a non-constant
++   index as in TEST5 below, or take the address of an automatic array
++   are not address constants and must be rejected.
 + */
 +
 +struct s
